@@ -2645,6 +2645,9 @@ class RingClient:
     async def _async_listen(self) -> None:
         from ring_doorbell import RingEventListener, RingEventListenerConfig
 
+        from halo_gtk.fcm_compat import install_fcm_header_compatibility
+
+        install_fcm_header_compatibility()
         # Let the SDK retry briefly within one connection. Halo owns longer
         # outages so backoff never grows inside an invisible SDK retry loop.
         config = RingEventListenerConfig.default_config()
