@@ -282,13 +282,12 @@ class ChimeDetails(Adw.Dialog):
             self._test_buttons[kind] = button
         self._operation = _label()
         content.append(self._operation)
-        self._ack = Gtk.Button(label="The sound has stopped")
+        self._ack = Gtk.Button(label="No sound is playing")
         self._ack.connect("clicked", self._acknowledge)
         content.append(self._ack)
         content.append(
             _label(
-                "This acknowledgment only clears Halo's local sound gate after you check "
-                "the device. Halo cannot confirm that a sound played or finished.",
+                "Check the Chime for sound before enabling another test or changing its settings.",
                 css_classes=["caption", "dim-label"],
             )
         )

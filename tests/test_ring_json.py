@@ -63,7 +63,7 @@ async def test_shared_recovery_priority_and_fifo_between_history_and_chime():
         assert core._active == 2 and core._background_active == 1
         gates[entered[-1]].set()
         await until(lambda: len(entered) == 5)
-        assert entered[-1].endswith("/chimes/123/play_sound")
+        assert entered[-1].endswith("/chimes/123/play_sound?kind=ding")
         assert core._active == 2 and core._background_active == 1
     finally:
         await alarm.close()

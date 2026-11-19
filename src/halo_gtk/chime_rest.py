@@ -67,10 +67,11 @@ class RingChimeRestGateway:
         url = _device_url(api_id) + "play_sound"
         if not isinstance(kind, str) or kind not in {"ding", "motion"}:
             raise ChimeRestError("invalid-request")
+        # The pinned Ring SDK sends the selected tone as a query parameter.
         return await self._write(
-            url,
+            f"{url}?kind={kind}",
             "POST",
-            {"kind": kind},
+            None,
             timeout=timeout,
             admission=admission,
             on_admitted=on_admitted,

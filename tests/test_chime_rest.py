@@ -13,7 +13,7 @@ from tests.test_alarm_rest import Response, fake_auth
 from tests.test_ring_json import until
 
 
-async def test_fixed_inventory_health_and_minimal_volume_sound_json():
+async def test_fixed_inventory_health_volume_json_and_sound_query():
     auth, calls, _ = fake_auth(
         Response(b'{"chimes":[]}'),
         Response(b'{"device_health":{}}'),
@@ -31,11 +31,13 @@ async def test_fixed_inventory_health_and_minimal_volume_sound_json():
         ("GET", "https://api.ring.com/clients_api/ring_devices"),
         ("GET", "https://api.ring.com/clients_api/chimes/123/health"),
         ("PUT", "https://api.ring.com/clients_api/chimes/123/"),
-        ("POST", "https://api.ring.com/clients_api/chimes/123/play_sound"),
-        ("POST", "https://api.ring.com/clients_api/chimes/123/play_sound"),
+        ("POST", "https://api.ring.com/clients_api/chimes/123/play_sound?kind=ding"),
+        ("POST", "https://api.ring.com/clients_api/chimes/123/play_sound?kind=motion"),
     ]
     assert calls[2][2]["json"] == {"chime": {"settings": {"volume": 0}}}
-    assert calls[3][2]["json"] == {"kind": "ding"} and calls[4][2]["json"] == {"kind": "motion"}
+    for _method, _url, tone_options in calls[3:]:
+        assert tone_options["json"] is None
+        assert "Content-Type" not in tone_options["headers"]
     for _method, _url, options in calls:
         assert "params" not in options and options["allow_redirects"] is False
         assert options["auto_decompress"] is False and options["ssl"].check_hostname

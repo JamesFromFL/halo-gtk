@@ -14,7 +14,7 @@ polling, and these reads do not start camera streams.
 - **Sound tests:** Ring and Motion are separate explicit requests. Acceptance
   means Ring accepted the request; it does not prove playback or completion.
   After an admitted request, volume and further tests stay locked until the user
-  confirms **The sound has stopped**. The lock survives closing and reopening a
+  confirms **No sound is playing**. The lock survives closing and reopening a
   device dialog within the same running account session.
 - **Read-only details:** account-reported model, connection, volume and available
   firmware/health values remain distinct from missing or stale data. Missing
@@ -79,6 +79,9 @@ Node/MQTT dependencies. Real account reads, writes and audible tests require a
 separate supervised validation before declaring live support.
 
 ## Protocol reference and qualification
+
+Sound tests send an empty POST with `kind=ding` or `kind=motion` in the query,
+matching the pinned [Python Ring SDK’s Chime adapter](https://github.com/python-ring-doorbell/python-ring-doorbell/blob/master/ring_doorbell/chime.py).
 
 The fixed snooze POST and automatic-nightlight PATCH routes follow
 [ring-client-api's Chime adapter](https://github.com/dgreif/ring/blob/main/packages/ring-client-api/ring-chime.ts)
