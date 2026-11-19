@@ -7,7 +7,7 @@ device list cannot grant access.
 | Current media | Required Ring settings |
 | --- | --- |
 | Live video | `live_view_disabled` is explicitly `false` |
-| Camera previews and notification images | Live video allowed and `motion_detection_enabled` explicitly `true` |
+| New camera previews and notification images | Live video allowed and `motion_detection_enabled` explicitly `true` |
 | Live listening and microphone talkback | Live video allowed and `enable_audio_recording` explicitly `true` |
 
 The audio setting remains independent of motion detection. Missing audio
@@ -30,6 +30,13 @@ privacy is disabled and re-enabled. Unchanged fresh receipts preserve active
 sessions. Revocation flushes queued live media, suppresses queued microphone
 samples, clears displayed current imagery, and closes the stream. A stream can be
 started again once its required settings are verified.
+
+When Ring confirms that live view is allowed and motion detection is off, the
+Cameras page displays **Motion Disabled** over a blurred copy of the last
+preview Halo was allowed to show. Halo keeps that copy in memory for the same
+camera and account and displays a blank background if it has no earlier preview.
+Halo hides the copy while Ring’s settings are pending or stale and discards it
+when live view is disabled or the camera or account changes.
 
 A desktop camera alert captures its account and preview grant when the push event
 arrives. Both the alert and its View action expire with that ownership. Halo

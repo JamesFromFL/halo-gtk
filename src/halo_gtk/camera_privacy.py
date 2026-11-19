@@ -301,7 +301,8 @@ def acquire_current(device, purpose):
     return client.camera_privacy.acquire(device, purpose)
 
 
-def lease_is_current(lease) -> bool:
+def lease_owner_is_current(lease) -> bool:
+    """Check session ownership independent of a lease’s permission revision."""
     from halo_gtk.ring_client import get_client
 
     client = get_client()
@@ -311,8 +312,11 @@ def lease_is_current(lease) -> bool:
         and client._preview_is_current()
         and isinstance(lease, PrivacyLease)
         and lease.policy is client.camera_privacy
-        and lease.policy.valid(lease)
     )
+
+
+def lease_is_current(lease) -> bool:
+    return lease_owner_is_current(lease) and lease.policy.valid(lease)
 
 
 class PrivacyWatch:

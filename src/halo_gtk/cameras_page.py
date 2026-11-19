@@ -45,11 +45,6 @@ _PREVIEW_BLUR_REFERENCE_SHORT_EDGE = 360
 _PREVIEW_BLUR_REFERENCE_RADIUS = 9
 _PREVIEW_BLUR_PASSES = 3
 _PREVIEW_BLUR_BRIGHTNESS = 0.75
-_MOTION_OFF_TEXT = "Motion Detection Off"
-_MOTION_OFF_FONT_RATIO = 0.18
-_MOTION_OFF_MAX_WIDTH_RATIO = 0.86
-_MOTION_OFF_MAX_HEIGHT_RATIO = 0.26
-_MOTION_OFF_STROKE_RATIO = 0.035
 
 # Density presets intentionally keep the persisted size names semantic. Saved
 # layouts therefore remain compatible when users choose a denser camera wall.
@@ -98,75 +93,6 @@ def _reorder_ids(order: list[int], available_ids: set[int], src_id: int, dst_id:
 # ---------------------------------------------------------------------------
 
 
-def _apply_motion_off_overlay(png_bytes: bytes) -> bytes:
-    try:
-        from PIL import Image, ImageDraw, ImageFont  # noqa: PLC0415
-
-        img = Image.open(io.BytesIO(_apply_preview_blur(png_bytes))).convert("RGB")
-        draw = ImageDraw.Draw(img)
-        w, h = img.size
-        font, font_size = _fit_motion_off_font(draw, ImageFont, w, h)
-        bbox = draw.textbbox((0, 0), _MOTION_OFF_TEXT, font=font)
-        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-        x, y = (w - tw) // 2, (h - th) // 2
-        stroke = max(1, round(font_size * _MOTION_OFF_STROKE_RATIO))
-        for dx, dy in ((-stroke, -stroke), (stroke, -stroke), (-stroke, stroke), (stroke, stroke)):
-            draw.text((x + dx, y + dy), _MOTION_OFF_TEXT, fill=(0, 0, 0), font=font)
-        draw.text((x, y), _MOTION_OFF_TEXT, fill=(255, 255, 255), font=font)
-        out = io.BytesIO()
-        img.save(out, format="PNG")
-        return out.getvalue()
-    except Exception as exc:
-        _log.debug("motion overlay failed: %s", exc)
-        return png_bytes
-
-
-def _motion_off_base_font_size(width: int, height: int) -> int:
-    return max(12, round(min(width, height) * _MOTION_OFF_FONT_RATIO))
-
-
-def _fit_motion_off_font(draw, image_font_module, width: int, height: int):
-    font_path = _sans_bold_font_path()
-    size = _motion_off_base_font_size(width, height)
-    max_width = width * _MOTION_OFF_MAX_WIDTH_RATIO
-    max_height = height * _MOTION_OFF_MAX_HEIGHT_RATIO
-
-    while size > 12:
-        font = _load_motion_off_font(image_font_module, font_path, size)
-        bbox = draw.textbbox((0, 0), _MOTION_OFF_TEXT, font=font)
-        text_width = bbox[2] - bbox[0]
-        text_height = bbox[3] - bbox[1]
-        if text_width <= max_width and text_height <= max_height:
-            return font, size
-        size -= 2
-    return image_font_module.load_default(), 12
-
-
-def _load_motion_off_font(image_font_module, font_path: str | None, size: int):
-    if font_path:
-        try:
-            return image_font_module.truetype(font_path, size)
-        except Exception:
-            pass
-    return image_font_module.load_default()
-
-
-def _sans_bold_font_path() -> str | None:
-    try:
-        import subprocess  # noqa: PLC0415
-
-        result = subprocess.run(
-            ["fc-match", "--format=%{file}", "sans-serif:bold"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-        font_path = result.stdout.strip()
-        return font_path or None
-    except Exception:
-        return None
-
-
 def _preview_blur_radius(width: int, height: int) -> float:
     short_edge = max(1, min(width, height))
     return max(
@@ -175,8 +101,8 @@ def _preview_blur_radius(width: int, height: int) -> float:
     )
 
 
-def _apply_preview_blur(png_bytes: bytes) -> bytes:
-    """Return a consistently blurred preview image for inactive camera tiles."""
+def _apply_preview_blur(png_bytes: bytes) -> bytes | None:
+    """Obscure a previously allowed preview for the motion-disabled state."""
     try:
         from PIL import Image, ImageEnhance, ImageFilter
 
@@ -190,21 +116,7 @@ def _apply_preview_blur(png_bytes: bytes) -> bytes:
         return out.getvalue()
     except Exception as exc:
         _log.debug("preview blur failed: %s", exc)
-        return png_bytes
-
-
-def _make_dark_placeholder() -> bytes:
-    """1280×720 near-black placeholder for motion-off cameras with no event frame."""
-    try:
-        from PIL import Image
-
-        img = Image.new("RGB", (1280, 720), color=(26, 26, 26))
-        out = io.BytesIO()
-        img.save(out, format="PNG")
-        return out.getvalue()
-    except Exception as exc:
-        _log.debug("dark placeholder creation failed: %s", exc)
-        return b""
+        return None
 
 
 _TIMER_CSS_PROVIDER: Gtk.CssProvider | None = None
@@ -357,7 +269,7 @@ class CameraTile(Gtk.Frame):
 
         # Snapshot age timer state.
         self._snapshot_loaded_at: float = 0.0
-        self._motion_detection_off: bool = False
+        self._displayed_obscured: bytes | None = None
         self._show_snapshot_timer = not live_monitoring
         self._timer_source_id: int | None = None
 
@@ -394,6 +306,14 @@ class CameraTile(Gtk.Frame):
         picture_overlay = Gtk.Overlay(hexpand=True)
         picture_overlay.set_child(self.aspect_box)
         picture_overlay.add_overlay(self._timer_label)
+        self._motion_off_label = Gtk.Label(
+            label="Motion Disabled",
+            css_classes=["camera-overlay", "heading"],
+            halign=Gtk.Align.CENTER,
+            valign=Gtk.Align.CENTER,
+            visible=False,
+        )
+        picture_overlay.add_overlay(self._motion_off_label)
         self._live_container = Gtk.Box(hexpand=True, vexpand=True, visible=False)
         picture_overlay.add_overlay(self._live_container)
 
@@ -604,15 +524,27 @@ class CameraTile(Gtk.Frame):
 
     def clear_snapshot(self) -> None:
         self.aspect_box.set_paintable(None)
+        self._displayed_obscured = None
         self._snapshot_loaded_at = 0.0
         self._timer_label.set_visible(False)
 
-    def refresh_privacy(self) -> None:
+    def refresh_privacy(self, obscured: bytes | None = None) -> None:
         self._refresh_lighting()
         view = camera_privacy.current_view(self.device)
+        motion_off = (
+            self._live_monitoring and view.live_allowed is True and view.motion_allowed is False
+        )
+        self._motion_off_label.set_visible(motion_off)
         self._privacy_label.set_label(view.message)
-        self._privacy_label.set_visible(view.reason != "allowed")
+        self._privacy_label.set_visible(view.reason != "allowed" and not motion_off)
         if view.preview_allowed is not True:
+            fallback = obscured if motion_off else None
+            if fallback is None or fallback is not self._displayed_obscured:
+                self.clear_snapshot()
+                if fallback is not None:
+                    self.set_snapshot(fallback)
+                    self._displayed_obscured = fallback
+        elif self._displayed_obscured is not None:
             self.clear_snapshot()
         if self._live_monitoring:
             if view.live_allowed is not True:
@@ -621,7 +553,7 @@ class CameraTile(Gtk.Frame):
                 self.stop_talking()
             self._set_stream_controls_sensitive(self._live_active)
 
-    def set_snapshot(self, png_bytes: bytes, *, motion_detection_off: bool = False) -> None:
+    def set_snapshot(self, png_bytes: bytes) -> None:
         """Update the thumbnail from raw PNG bytes (GTK main thread)."""
         loaded = False
         try:
@@ -635,12 +567,12 @@ class CameraTile(Gtk.Frame):
                 self._native_w = pixbuf.get_width()
                 self._native_h = pixbuf.get_height()
                 self.aspect_box.set_paintable(Gdk.Texture.new_for_pixbuf(pixbuf))
+                self._displayed_obscured = None
                 loaded = True
         except Exception as exc:
             _log.debug("CameraTile.set_snapshot failed for %s: %s", self.device.name, exc)
 
-        self._motion_detection_off = motion_detection_off
-        if motion_detection_off or not self._show_snapshot_timer:
+        if not self._show_snapshot_timer:
             self._timer_label.set_visible(False)
         elif loaded:
             self._snapshot_loaded_at = time.monotonic()
@@ -657,17 +589,8 @@ class CameraTile(Gtk.Frame):
             return GLib.SOURCE_CONTINUE
         if not self._timer_label.get_visible():
             return GLib.SOURCE_CONTINUE
-        elapsed = int(time.monotonic() - self._snapshot_loaded_at)
-        h = elapsed // 3600
-        m = (elapsed % 3600) // 60
-        s = elapsed % 60
-        if h > 0:
-            text = f"{h}h {m}m {s}s"
-        elif m > 0:
-            text = f"{m}m {s}s"
-        else:
-            text = f"{s}s"
-        self._timer_label.set_label(f"Preview loaded {text} ago")
+        elapsed = max(0, int(time.monotonic() - self._snapshot_loaded_at))
+        self._timer_label.set_label(f"{elapsed}s")
         return GLib.SOURCE_CONTINUE
 
     def cleanup(self) -> None:
@@ -1100,6 +1023,9 @@ class CamerasPage(Gtk.Box):
         # device_id → last good PNG bytes; survives grid rebuilds for cache-first display.
         self._snapshot_cache: dict[int, bytes] = {}
         self._snapshot_cache_leases: dict[int, camera_privacy.PrivacyLease] = {}
+        # Keep only an obscured copy across a motion setting change. The regular
+        # preview and its lease still expire and are never reused after revocation.
+        self._obscured_previews: dict[int, camera_privacy.CameraPreview] = {}
         self._snapshot_generation = 0
         self._snapshot_cancel_event = threading.Event()
         self._snapshot_inflight_generations: dict[int, int] = {}
@@ -1140,8 +1066,18 @@ class CamerasPage(Gtk.Box):
                 tile = self._cards.get(device_id)
                 if tile is not None:
                     tile.clear_snapshot()
-        for tile in self._cards.values():
-            tile.refresh_privacy()
+        devices = {device.id: device for device in self._devices}
+        for device_id, preview in tuple(self._obscured_previews.items()):
+            device = devices.get(device_id)
+            if (
+                device is not preview.lease.device
+                or not camera_privacy.lease_owner_is_current(preview.lease)
+                or camera_privacy.current_view(device).live_allowed is False
+            ):
+                self._obscured_previews.pop(device_id, None)
+        for device_id, tile in self._cards.items():
+            preview = self._obscured_previews.get(device_id)
+            tile.refresh_privacy(preview.data if preview is not None else None)
 
     def do_unroot(self) -> None:
         self._privacy_watch.close()
@@ -2258,6 +2194,7 @@ class CamerasPage(Gtk.Box):
         self._devices = []
         self._snapshot_cache.clear()
         self._snapshot_cache_leases.clear()
+        self._obscured_previews.clear()
         self._monitoring_active = False
         self._rebuild_live_camera_selection([])
         self._refresh_live_layout_state()
@@ -2295,6 +2232,7 @@ class CamerasPage(Gtk.Box):
             self._status_page.set_visible(True)
             self._scroll.set_visible(False)
             self._devices = []
+            self._obscured_previews.clear()
             self._order = []
             self._monitoring_active = False
             self._rebuild_live_camera_selection([])
@@ -2338,8 +2276,8 @@ class CamerasPage(Gtk.Box):
                 self._set_card_snapshot(
                     device.id, cached, lease=self._snapshot_cache_leases.get(device.id)
                 )
-            tile.refresh_privacy()
-
+        self._refresh_camera_privacy()
+        for device in visible_devices:
             self._queue_snapshot_load(device, restart_timer=True)
 
         self._order = [device.id for device in ordered]
@@ -2390,6 +2328,8 @@ class CamerasPage(Gtk.Box):
             return
         if camera_privacy.acquire_current(device, "preview") is None:
             self._refresh_camera_privacy()
+            if restart_timer:
+                self._start_refresh_timer(int(device.id))
             return
         device_id = int(device.id)
         generation = self._snapshot_generation
@@ -2450,27 +2390,11 @@ class CamerasPage(Gtk.Box):
                 png_bytes = fetch("last_event_frame_for_device", device)
             if cancel_event is not None and cancel_event.is_set():
                 return
-            base = bytes(png_bytes) if png_bytes else _make_dark_placeholder()
-            img = _apply_preview_blur(base)
-            if img:
-                self._queue_card_snapshot_update(device.id, img, False, generation, lease)
-            return
-
-        if not getattr(device, "motion_detection", True):
-            png_bytes = None
-            if event is not None:
-                try:
-                    png_bytes = fetch("event_preview_for_device", device, event)
-                except Exception as exc:
-                    _log.debug("Event preview fetch failed for %s: %s", device.name, exc)
-            if not png_bytes:
-                png_bytes = fetch("last_event_frame_for_device", device)
-            if cancel_event is not None and cancel_event.is_set():
-                return
-            base = bytes(png_bytes) if png_bytes else _make_dark_placeholder()
-            img = _apply_motion_off_overlay(base)
-            if img:
-                self._queue_card_snapshot_update(device.id, img, True, generation, lease)
+            if png_bytes:
+                preview = bytes(png_bytes)
+                self._queue_card_snapshot_update(
+                    device.id, preview, generation, lease, _apply_preview_blur(preview)
+                )
             return
 
         png_bytes: bytes | None = None
@@ -2485,7 +2409,7 @@ class CamerasPage(Gtk.Box):
         if cancel_event is not None and cancel_event.is_set():
             return
         if png_bytes:
-            self._queue_card_snapshot_update(device.id, bytes(png_bytes), False, generation, lease)
+            self._queue_card_snapshot_update(device.id, bytes(png_bytes), generation, lease)
         else:
             _log.debug("No snapshot available for %s", device.name)
 
@@ -2493,32 +2417,34 @@ class CamerasPage(Gtk.Box):
         self,
         device_id: int,
         png_bytes: bytes,
-        motion_off: bool,
         generation: int | None,
-        lease: camera_privacy.PrivacyLease | None = None,
+        lease: camera_privacy.PrivacyLease,
+        obscured: bytes | None = None,
     ) -> None:
-        # All callers pass a generation; _set_card_snapshot treats None as
-        # "always apply", so this single call covers both.
-        GLib.idle_add(self._set_card_snapshot, device_id, png_bytes, motion_off, generation, lease)
+        GLib.idle_add(self._set_card_snapshot, device_id, png_bytes, generation, lease, obscured)
 
     def _set_card_snapshot(
         self,
         device_id: int,
         png_bytes: bytes,
-        motion_off: bool = False,
         generation: int | None = None,
         lease: camera_privacy.PrivacyLease | None = None,
+        obscured: bytes | None = None,
     ) -> bool:
         if generation is not None and generation != self._snapshot_generation:
             return GLib.SOURCE_REMOVE
-        if not camera_privacy.lease_is_current(lease):
+        tile = self._cards.get(device_id)
+        if not camera_privacy.lease_is_current(lease) or (
+            tile is not None and lease.device is not tile.device
+        ):
             return GLib.SOURCE_REMOVE
 
         self._snapshot_cache[device_id] = png_bytes
         self._snapshot_cache_leases[device_id] = lease
-        tile = self._cards.get(device_id)
+        if obscured is not None:
+            self._obscured_previews[device_id] = camera_privacy.CameraPreview(obscured, lease)
         if tile is not None:
-            tile.set_snapshot(png_bytes, motion_detection_off=motion_off)
+            tile.set_snapshot(png_bytes)
             # Native dimensions are now known — update the AspectBox ratio.
             tile.update_ratio(self._size_mode)
             if getattr(self, "_embedded", False):

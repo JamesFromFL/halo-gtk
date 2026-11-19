@@ -317,3 +317,102 @@ def test_camera_native_inventory_keeps_previews_independent_of_live_selection(
     finally:
         page._privacy_watch.close()
         page._clear_grid()
+
+
+@pytest.mark.parametrize("revoke", ["live_view", "expiry", "replacement_account"])
+def test_camera_native_motion_disabled_displays_only_a_qualified_blurred_preview(
+    isolated_native_ui,
+    monkeypatch,
+    revoke,
+):
+    from halo_gtk import camera_privacy, cameras_page
+
+    warm_camera = SimpleNamespace(id=1, name="Cached camera")
+    cold_camera = SimpleNamespace(id=2, name="Camera with no preview")
+    devices = [warm_camera, cold_camera]
+    client = grant(SimpleNamespace(), *devices)
+    active_client = client
+
+    def observe(account, observed_devices):
+        account.camera_privacy.observe(
+            camera_privacy.ring_privacy_receipt(observed_devices, camera_privacy.privacy_time())
+        )
+
+    def png(color):
+        output = io.BytesIO()
+        Image.new("RGB", (20, 12), color).save(output, "PNG")
+        return output.getvalue()
+
+    def displayed_pixel(tile):
+        texture = tile.aspect_box._picture.get_paintable()
+        if texture is None:
+            return None
+        with Image.open(io.BytesIO(texture.save_to_png_bytes().get_data())) as image:
+            return image.convert("RGB").getpixel((0, 0))
+
+    cold_camera._attrs["settings"]["motion_detection_enabled"] = False
+    observe(client, devices)
+    monkeypatch.setattr(ring_client, "get_client", lambda: active_client)
+    monkeypatch.setattr(cameras_page, "get_client", lambda: active_client)
+    page = CamerasPage(lambda *_: None, show_monitoring_controls=True)
+    monkeypatch.setattr(page, "_queue_snapshot_load", lambda *_args, **_kwargs: None)
+    try:
+        page._populate_devices(devices)
+        warm_tile, cold_tile = page._cards[1], page._cards[2]
+        assert cold_tile._motion_off_label.get_visible()
+        assert cold_tile._motion_off_label.get_text() == "Motion Disabled"
+        assert displayed_pixel(cold_tile) is None
+
+        lease = client.camera_privacy.acquire(warm_camera, "preview")
+        assert lease is not None
+        page._set_card_snapshot(
+            warm_camera.id,
+            png((230, 30, 10)),
+            lease=lease,
+            obscured=png((58, 28, 22)),
+        )
+        assert displayed_pixel(warm_tile) == (230, 30, 10)
+        assert not warm_tile._motion_off_label.get_visible()
+
+        write = client.camera_privacy.begin_change(warm_camera)
+        page._refresh_camera_privacy()
+        assert displayed_pixel(warm_tile) is None
+        assert not warm_tile._motion_off_label.get_visible()
+        warm_camera._attrs["settings"]["motion_detection_enabled"] = False
+        client.camera_privacy.end_change(write)
+        page._refresh_camera_privacy()
+        assert displayed_pixel(warm_tile) is None
+        assert not warm_tile._motion_off_label.get_visible()
+
+        observe(client, devices)
+        page._refresh_camera_privacy()
+        assert displayed_pixel(warm_tile) == (58, 28, 22)
+        assert warm_tile._motion_off_label.get_visible()
+        assert warm_tile._motion_off_label.get_text() == "Motion Disabled"
+        assert not warm_tile._timer_label.get_visible()
+
+        if revoke == "live_view":
+            warm_camera._attrs["settings"]["live_view_disabled"] = True
+            observe(client, devices)
+        elif revoke == "expiry":
+            expired_at = camera_privacy.privacy_time() + camera_privacy.PRIVACY_TTL + 1
+            monkeypatch.setattr(client.camera_privacy, "_clock", lambda: expired_at)
+        else:
+            replacement = SimpleNamespace(id=warm_camera.id, name="Other account camera")
+            other_client = grant(SimpleNamespace(), replacement)
+            replacement._attrs["settings"]["motion_detection_enabled"] = False
+            observe(other_client, [replacement])
+            active_client = other_client
+
+        page._refresh_camera_privacy()
+        assert displayed_pixel(warm_tile) is None
+        assert not warm_tile._motion_off_label.get_visible()
+
+        if revoke == "replacement_account":
+            page._populate_devices([replacement])
+            replacement_tile = page._cards[warm_camera.id]
+            assert replacement_tile._motion_off_label.get_visible()
+            assert displayed_pixel(replacement_tile) is None
+    finally:
+        page._privacy_watch.close()
+        page._clear_grid()

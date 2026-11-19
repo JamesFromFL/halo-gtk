@@ -4,6 +4,7 @@ import io
 import threading
 from types import SimpleNamespace
 
+import pytest
 from PIL import Image
 from ring_doorbell.const import PUSH_ACTION_DING
 
@@ -12,7 +13,6 @@ from halo_gtk.cameras_page import (
     CameraTile,
     _apply_preview_blur,
     _density_columns,
-    _motion_off_base_font_size,
     _preview_blur_radius,
     _reorder_ids,
 )
@@ -130,7 +130,7 @@ def test_preview_age_describes_local_load_time(monkeypatch):
 
     CameraTile._update_timer(tile)
 
-    assert labels == ["Preview loaded 1m 10s ago"]
+    assert labels == ["70s"]
 
 
 def test_camera_tile_keyboard_activation_selects_camera():
@@ -352,9 +352,8 @@ def test_preview_blur_radius_scales_with_snapshot_size():
     assert _preview_blur_radius(1280, 720) == 18.0
 
 
-def test_motion_off_font_size_scales_with_snapshot_size():
-    assert _motion_off_base_font_size(640, 360) == 65
-    assert _motion_off_base_font_size(1280, 720) == 130
+def test_blur_failure_does_not_return_the_original_for_a_disabled_camera():
+    assert _apply_preview_blur(b"unreadable preview") is None
 
 
 def test_live_monitoring_start_requires_selection_within_max():
@@ -452,7 +451,8 @@ def test_live_monitoring_start_volume_follows_config(monkeypatch):
     assert page._live_monitoring_start_volume() == 1.0
 
 
-def test_event_refresh_prefers_event_preview(monkeypatch):
+@pytest.mark.parametrize("monitoring", [False, True])
+def test_event_refresh_keeps_the_preview_sharp(monkeypatch, monitoring):
     from halo_gtk import cameras_page
 
     class FakeClient:
@@ -470,13 +470,12 @@ def test_event_refresh_prefers_event_preview(monkeypatch):
 
     client = FakeClient()
     page = CamerasPage.__new__(CamerasPage)
-    page._show_monitoring_controls = False
+    page._show_monitoring_controls = monitoring
     captured = {}
-    page._set_card_snapshot = (
-        lambda device_id, data, motion_off=False, generation=None, lease=None: captured.update(
-            {"device_id": device_id, "data": data, "motion_off": motion_off}
-        )
+    page._set_card_snapshot = lambda device_id, data, generation=None, lease=None, obscured=None: (
+        captured.update({"device_id": device_id, "data": data, "obscured": obscured})
     )
+    monkeypatch.setattr(cameras_page, "_apply_preview_blur", lambda _: b"blurred derivative")
     device = SimpleNamespace(id=12, name="Front Door", motion_detection=True)
     event = SimpleNamespace(id=34)
     grant_current(monkeypatch, device, client)
@@ -488,7 +487,11 @@ def test_event_refresh_prefers_event_preview(monkeypatch):
 
     assert client.event_preview_calls == 1
     assert client.snapshot_calls == 0
-    assert captured == {"device_id": 12, "data": b"event-preview", "motion_off": False}
+    assert captured == {
+        "device_id": 12,
+        "data": b"event-preview",
+        "obscured": b"blurred derivative" if monitoring else None,
+    }
 
 
 def test_stale_snapshot_generation_does_not_update_cache(monkeypatch):
@@ -499,10 +502,10 @@ def test_stale_snapshot_generation_does_not_update_cache(monkeypatch):
     page._cards = {}
     lease = grant_current(monkeypatch, SimpleNamespace(id=12))
 
-    page._set_card_snapshot(12, b"old", False, generation=1)
+    page._set_card_snapshot(12, b"old", generation=1)
     assert page._snapshot_cache == {}
 
-    page._set_card_snapshot(12, b"new", False, generation=2, lease=lease)
+    page._set_card_snapshot(12, b"new", generation=2, lease=lease)
     assert page._snapshot_cache == {12: b"new"}
 
 
