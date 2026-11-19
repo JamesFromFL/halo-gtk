@@ -123,6 +123,8 @@ _LOOP_JOIN_TIMEOUT = 5
 _LOOP_START_TIMEOUT = 5
 _DEVICE_REFRESH_TTL = 8
 _LISTENER_MONITOR_INTERVAL = 2
+_LISTENER_START_TIMEOUT = 35
+_LISTENER_CONNECT_TIMEOUT = 30
 _LISTENER_RECONNECT_MIN = 5
 _LISTENER_RECONNECT_MAX = 120
 _RING_LOCATIONS_ENDPOINT = "https://api.ring.com/devices/v1/locations"
@@ -536,7 +538,7 @@ def _set_listener_state(
 
 def _dispatch_connection_state(callback, state: str, generation: int) -> bool:
     with _session_lock:
-        if generation != _active_client_generation:
+        if generation != _active_client_generation or state != _listener_state:
             return False
     try:
         callback(state)
@@ -2643,12 +2645,9 @@ class RingClient:
     async def _async_listen(self) -> None:
         from ring_doorbell import RingEventListener, RingEventListenerConfig
 
-        # Make the underlying FCM client retry effectively forever rather than
-        # giving up after a handful of attempts (the library default), so a long
-        # outage can't silently kill real-time events.
+        # Let the SDK retry briefly within one connection. Halo owns longer
+        # outages so backoff never grows inside an invisible SDK retry loop.
         config = RingEventListenerConfig.default_config()
-        config.connection_retry_count = 1_000_000
-        config.abort_on_sequential_error_count = None
 
         await asyncio.wrap_future(_credential_worker.submit(self._load_owned_event_credentials))
         backoff = _LISTENER_RECONNECT_MIN
@@ -2668,29 +2667,50 @@ class RingClient:
                 partial(self._on_listener_event, generation, listener_revision)
             )
             self._set_owned_listener_state(LISTENER_CONNECTING)
-            started = False
+            connected = False
             try:
-                try:
+                async with asyncio.timeout(_LISTENER_START_TIMEOUT):
                     started = await listener.start()
-                except Exception as exc:
-                    _log.warning("FCM listener failed to start: %s", exc)
                 if started:
-                    backoff = _LISTENER_RECONNECT_MIN
-                    _log.info("FCM event listener started")
-                    await self._monitor_push_listener(listener)
+                    _log.debug("Ring subscribed; waiting for the push receiver")
+                    connected = await self._monitor_push_listener(listener)
+            except Exception as exc:
+                _log.warning("Ring push listener attempt failed (%s)", type(exc).__name__)
             finally:
                 self._retire_event_listener_revision(listener_revision)
-                with contextlib.suppress(Exception):
-                    await listener.stop()
-                _log.info("FCM event listener stopped")
-            if not started:
                 self._set_owned_listener_state(LISTENER_OFFLINE)
-                # The listener can allocate a receiver before start() fails.
-                # Close it before waiting or creating its replacement.
+                await self._stop_push_listener(listener)
+                _log.info("FCM event listener stopped")
+
+            if not self._stop_event.is_set():
+                if connected:
+                    backoff = _LISTENER_RECONNECT_MIN
                 await self._sleep_or_stop(backoff)
                 backoff = min(backoff * 2, _LISTENER_RECONNECT_MAX)
 
-        self._set_owned_listener_state(LISTENER_OFFLINE)
+    @staticmethod
+    async def _stop_push_listener(listener) -> None:
+        # The pinned SDK cancels its tasks in stop() without awaiting them.
+        # Drain the old receiver before moving on to a replacement.
+        receiver = getattr(listener, "_receiver", None)
+        tasks = list(getattr(receiver, "tasks", ()))
+        refresh = getattr(listener, "session_refresh_task", None)
+        if refresh is not None:
+            tasks.append(refresh)
+        try:
+            async with asyncio.timeout(_LISTENER_STOP_TIMEOUT):
+                await listener.stop()
+        except Exception as exc:
+            _log.debug("FCM listener shutdown failed (%s)", type(exc).__name__)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                done, _ = await asyncio.wait(tasks, timeout=_LISTENER_STOP_TIMEOUT)
+                for task in done:
+                    if not task.cancelled():
+                        task.exception()
 
     def _on_listener_event(self, generation, revision, event) -> None:
         if self._event_listener_revision == revision and _is_active_client_generation(
@@ -2698,7 +2718,7 @@ class RingClient:
         ):
             self._on_ring_event(event)
 
-    async def _monitor_push_listener(self, listener) -> None:
+    async def _monitor_push_listener(self, listener) -> bool:
         # The pinned SDK starts a one-shot renewal. Take ownership before it
         # issues a competing check-in; keep the existing receiver and callbacks.
         sdk_refresh = listener.session_refresh_task
@@ -2707,15 +2727,33 @@ class RingClient:
             await asyncio.gather(sdk_refresh, return_exceptions=True)
             listener.session_refresh_task = None
 
-        renew_at = privacy_time() + listener.SESSION_REFRESH_INTERVAL
+        now = privacy_time()
+        renew_at = now + listener.SESSION_REFRESH_INTERVAL
         retry = _LISTENER_RECONNECT_MIN
+        connect_deadline = now + _LISTENER_CONNECT_TIMEOUT
+        connected_once = False
+        previous_phase = None
         while not self._stop_event.is_set():
+            now = privacy_time()
+            receiver = getattr(listener, "_receiver", None)
+            phase = getattr(getattr(receiver, "run_state", None), "name", None)
+            if phase != previous_phase:
+                _log.debug("FCM receiver phase: %s", phase)
+                previous_phase = phase
             state = self._derive_listener_state(listener)
             if state == LISTENER_OFFLINE:
-                self._set_owned_listener_state(state)
+                _log.debug("FCM receiver stopped before listener shutdown")
+                break
+            if phase == "STARTED":
+                if not connected_once:
+                    _log.info("FCM event listener connected")
+                    connected_once = True
+                connect_deadline = now + _LISTENER_CONNECT_TIMEOUT
+            elif now >= connect_deadline:
+                _log.warning("FCM receiver did not connect before its deadline (%s)", phase)
                 break
             self._set_owned_listener_state(state)
-            if privacy_time() >= renew_at or (
+            if now >= renew_at or (
                 listener.subscribed is not True and retry == _LISTENER_RECONNECT_MIN
             ):
                 self._set_owned_listener_state(LISTENER_DEGRADED)
@@ -2735,6 +2773,7 @@ class RingClient:
                     retry = min(retry * 2, _LISTENER_RECONNECT_MAX)
                 self._set_owned_listener_state(self._derive_listener_state(listener))
             await self._sleep_or_stop(_LISTENER_MONITOR_INTERVAL)
+        return connected_once
 
     def _load_owned_event_credentials(self) -> None:
         generation = self._published_generation
@@ -2833,7 +2872,9 @@ class RingClient:
         receiver = getattr(listener, "_receiver", None)
         run_state = getattr(receiver, "run_state", None)
         name = getattr(run_state, "name", None)
-        if name == "STOPPED":
+        if name in {"STOPPING", "STOPPED"} or any(
+            task.done() for task in getattr(receiver, "tasks", ())
+        ):
             return LISTENER_OFFLINE
         if name is None or getattr(listener, "subscribed", None) is not True:
             return LISTENER_DEGRADED

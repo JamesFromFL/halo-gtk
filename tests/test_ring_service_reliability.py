@@ -225,3 +225,77 @@ def test_blocked_credential_write_cannot_hold_ui_or_restore_logged_out_secrets(m
         with pytest.raises(rc.SessionSupersededError):
             late.result(timeout=2)
     assert order == ["save", "clear-token", "clear-email", "clear-push"]
+
+
+@pytest.mark.asyncio
+async def test_stalled_push_receiver_is_replaced_with_bounded_backoff(monkeypatch):
+    import ring_doorbell
+    from firebase_messaging import FcmPushClientRunState
+
+    client = rc.RingClient()
+    client._ring = object()
+    monkeypatch.setattr(client, "_load_owned_event_credentials", lambda: None)
+    clock = [0]
+    monkeypatch.setattr(rc, "privacy_time", lambda: clock[0])
+    states, retries, listeners = [], [], []
+    monkeypatch.setattr(client, "_set_owned_listener_state", states.append)
+
+    class Listener:
+        SESSION_REFRESH_INTERVAL = 12 * 3600
+        session_refresh_task = None
+        subscribed = True
+
+        def __init__(self, *_args, **_kwargs):
+            assert all(listener.stopped for listener in listeners)
+            listeners.append(self)
+            self.stopped = False
+            self._receiver = SimpleNamespace(run_state=FcmPushClientRunState.STARTING_LOGIN)
+
+        def add_notification_callback(self, _callback):
+            pass
+
+        async def start(self):
+            if len(listeners) == 3:
+                self._receiver.run_state = FcmPushClientRunState.STARTED
+            return True
+
+        async def stop(self):
+            self.stopped = True
+
+    async def advance(seconds):
+        if seconds != rc._LISTENER_MONITOR_INTERVAL:
+            assert states[-1] == rc.LISTENER_OFFLINE
+            retries.append(seconds)
+        if states[-1] == rc.LISTENER_CONNECTED:
+            client._stop_event.set()
+        clock[0] += seconds
+
+    monkeypatch.setattr(ring_doorbell, "RingEventListener", Listener)
+    monkeypatch.setattr(client, "_sleep_or_stop", advance)
+    await client._async_listen()
+
+    assert retries == [5, 10]
+    assert states.count(rc.LISTENER_CONNECTED) == 1
+    assert all(listener.stopped for listener in listeners)
+
+
+@pytest.mark.asyncio
+async def test_exited_receiver_task_is_offline_even_if_sdk_phase_is_connecting():
+    from firebase_messaging import FcmPushClientRunState
+
+    listener_task = asyncio.create_task(asyncio.sleep(0))
+    await listener_task
+    receiver = SimpleNamespace(
+        run_state=FcmPushClientRunState.STARTING_CONNECTION, tasks=[listener_task]
+    )
+    listener = SimpleNamespace(_receiver=receiver, subscribed=True)
+    assert rc.RingClient._derive_listener_state(listener) == rc.LISTENER_OFFLINE
+
+
+def test_delayed_banner_callback_cannot_replace_newer_status(monkeypatch):
+    monkeypatch.setattr(rc, "_active_client_generation", 21)
+    monkeypatch.setattr(rc, "_listener_state", rc.LISTENER_CONNECTED)
+    seen = []
+    rc._dispatch_connection_state(seen.append, rc.LISTENER_CONNECTING, 21)
+    rc._dispatch_connection_state(seen.append, rc.LISTENER_CONNECTED, 21)
+    assert seen == [rc.LISTENER_CONNECTED]
