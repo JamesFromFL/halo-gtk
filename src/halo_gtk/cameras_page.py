@@ -60,7 +60,6 @@ _DENSITY_PRESETS: dict[str, dict[str, int]] = {
 _SIZE_MODES = _DENSITY_PRESETS["balanced"]
 _DEFAULT_LIVE_MONITORING_MAX_STREAMS = 4
 _EXPERIMENTAL_LIVE_MONITORING_MAX_STREAMS = 6
-_MAX_EXCEEDED_TOOLTIP = "Exceeded Camera Maximum for Live Monitoring"
 
 # Module-level drag state — safe for same-process DnD.
 _dnd_src_id: int | None = None
@@ -405,9 +404,10 @@ class CameraTile(Gtk.Frame):
             valign=Gtk.Align.START,
             margin_top=12,
             margin_start=12,
-            visible=self._live_monitoring,
+            visible=False,
         )
         self._stream_state_box.add_css_class("camera-overlay")
+        self._stream_state_box.set_tooltip_text("Selected for live monitoring")
         self._stream_state_icon = Gtk.Image.new_from_icon_name("media-playback-stop-symbolic")
         self._stream_state_label = Gtk.Label(
             label="Stream stopped",
@@ -568,6 +568,10 @@ class CameraTile(Gtk.Frame):
         else:
             self.remove_css_class("selected")
         self.update_state([Gtk.AccessibleState.SELECTED], [int(selected)])
+
+    def set_in_live_selection(self, in_selection: bool) -> None:
+        if self._live_monitoring:
+            self._stream_state_box.set_visible(in_selection)
 
     # ------------------------------------------------------------------
     # Ratio update — called by CamerasPage when mode or snapshot changes
@@ -1119,7 +1123,9 @@ class CamerasPage(Gtk.Box):
         if self._size_mode not in _SIZE_MODES:
             self._size_mode = default_size
         self._order: list[int] = cfg.get(self._camera_order_config_key, [])
-        self._hidden_camera_ids: set[int] = set(cfg.get("live_monitoring_hidden_camera_ids", []))
+        selected_ids = cfg.get("live_monitoring_camera_ids")
+        self._live_camera_ids: set[int] | None = None if selected_ids is None else set(selected_ids)
+        self._legacy_hidden_ids = set(cfg.get("live_monitoring_hidden_camera_ids", []))
         self._layout_records: list[dict] = []
         self._current_saved_layout_id: str | None = None
         self._current_layout_label = live_layouts.DEFAULT_LAYOUT_NAME
@@ -1168,7 +1174,7 @@ class CamerasPage(Gtk.Box):
             title.add_css_class("halo-page-heading")
             title_copy.append(title)
             self._layout_status_label = Gtk.Label(
-                label="Default layout",
+                label="All cameras",
                 xalign=0,
                 hexpand=True,
                 ellipsize=Pango.EllipsizeMode.END,
@@ -1365,26 +1371,40 @@ class CamerasPage(Gtk.Box):
             homogeneous=False,
         )
         stream_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self._camera_filter_box = Gtk.Box(
+        selection_contents = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
-            spacing=2,
+            spacing=6,
             margin_top=8,
             margin_bottom=8,
             margin_start=8,
             margin_end=8,
         )
-        filter_popover = Gtk.Popover(child=self._camera_filter_box)
-        self._camera_filter_btn = Gtk.MenuButton(
-            label="Cameras",
-            tooltip_text="Choose cameras to display",
-            popover=filter_popover,
-            hexpand=True,
-            halign=Gtk.Align.START,
+        self._live_camera_count = Gtk.Label(
+            halign=Gtk.Align.START, css_classes=["caption", "dim-label"]
         )
-        stream_row.append(self._camera_filter_btn)
+        selection_contents.append(self._live_camera_count)
+        self._live_camera_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        selection_contents.append(
+            Gtk.ScrolledWindow(
+                child=self._live_camera_list,
+                hscrollbar_policy=Gtk.PolicyType.NEVER,
+                propagate_natural_width=True,
+                propagate_natural_height=True,
+                max_content_height=300,
+            )
+        )
+        self._live_camera_checks: dict[int, Gtk.CheckButton] = {}
+        self._live_camera_btn = Gtk.MenuButton(
+            label="Live Cameras",
+            tooltip_text="Choose which cameras to stream together",
+            popover=Gtk.Popover(child=selection_contents),
+            sensitive=False,
+        )
+        stream_row.append(self._live_camera_btn)
         self._play_btn = Gtk.Button(
-            label="Start all",
-            tooltip_text="Start live monitoring",
+            label="Start Live",
+            tooltip_text="Start selected live streams",
+            sensitive=False,
             css_classes=["suggested-action"],
         )
         self._play_btn.connect("clicked", self._on_monitoring_play)
@@ -1651,7 +1671,7 @@ class CamerasPage(Gtk.Box):
         if not self._can_start_live_monitoring():
             self._update_monitoring_buttons()
             return
-        self._start_visible_monitoring_streams()
+        self._start_selected_monitoring_streams()
         self._update_monitoring_buttons()
         self._refresh_monitoring_inspector()
 
@@ -1664,25 +1684,34 @@ class CamerasPage(Gtk.Box):
     def _update_monitoring_buttons(self) -> None:
         if not self._show_monitoring_controls:
             return
-        can_start = self._can_start_live_monitoring()
-        self._play_btn.set_sensitive(not self._monitoring_active and can_start)
-        self._play_btn.set_tooltip_text(
-            "Start live monitoring" if can_start else _MAX_EXCEEDED_TOOLTIP
+        count = len(self._current_live_camera_ids())
+        limit = self._max_live_monitoring_streams()
+        if count == 0:
+            tooltip = "Choose cameras to stream in Live Cameras"
+        elif count > limit:
+            tooltip = f"Choose up to {limit} cameras to stream together"
+        else:
+            tooltip = "Start selected live streams"
+        self._play_btn.set_sensitive(
+            not self._monitoring_active and self._can_start_live_monitoring()
         )
+        self._play_btn.set_tooltip_text(tooltip)
+        self._live_camera_btn.set_sensitive(bool(self._cards) and not self._monitoring_active)
         self._stop_btn.set_sensitive(self._monitoring_active)
 
     def _live_monitoring_start_volume(self) -> float:
         return 1.0 if _cfg.load().get("live_monitoring_unmute_on_start", False) else 0.0
 
-    def _start_visible_monitoring_streams(self) -> None:
+    def _start_selected_monitoring_streams(self) -> None:
         if not self._show_monitoring_controls:
             return
         if not self._can_start_live_monitoring():
             self.stop_live_monitoring()
             return
         start_volume = self._live_monitoring_start_volume()
-        for tile in self._cards.values():
-            if not self._reserve_live_monitoring_stream(tile.device.id):
+        for device_id in self._current_live_camera_ids():
+            tile = self._cards[device_id]
+            if not self._reserve_live_monitoring_stream(device_id):
                 _log.error(
                     "Live Monitoring stream gate denied %s after reaching max; "
                     "stopping all streams",
@@ -1735,7 +1764,10 @@ class CamerasPage(Gtk.Box):
     def _can_start_live_monitoring(self) -> bool:
         if not self._show_monitoring_controls:
             return True
-        return len(self._current_visible_ids()) <= self._max_live_monitoring_streams()
+        selected = self._current_live_camera_ids()
+        return 0 < len(selected) <= self._max_live_monitoring_streams() and all(
+            device_id in self._cards for device_id in selected
+        )
 
     def _reserve_live_monitoring_stream(self, device_id: int) -> bool:
         max_streams = self._max_live_monitoring_streams()
@@ -1793,14 +1825,23 @@ class CamerasPage(Gtk.Box):
         ordered.extend(device.id for device in missing)
         return ordered
 
-    def _current_visible_ids(self) -> list[int]:
-        return [
-            device_id
-            for device_id in self._complete_order()
-            if device_id not in self._hidden_camera_ids
-        ]
+    def _current_live_camera_ids(self) -> list[int]:
+        if self._live_camera_ids is not None:
+            return [
+                device_id
+                for device_id in self._complete_order()
+                if device_id in self._live_camera_ids
+            ]
+        if self._legacy_hidden_ids:
+            return [
+                device_id
+                for device_id in self._complete_order()
+                if device_id not in self._legacy_hidden_ids
+            ]
+        defaults = set(self._default_live_camera_ids())
+        return [device_id for device_id in self._complete_order() if device_id in defaults]
 
-    def _default_visible_ids(self) -> list[int]:
+    def _default_live_camera_ids(self) -> list[int]:
         return self._alphabetical_device_ids()[: self._max_live_monitoring_streams()]
 
     def _is_default_live_layout(self) -> bool:
@@ -1812,7 +1853,7 @@ class CamerasPage(Gtk.Box):
             return True
         return (
             self._complete_order() == self._alphabetical_device_ids()
-            and self._current_visible_ids() == self._default_visible_ids()
+            and self._current_live_camera_ids() == self._default_live_camera_ids()
         )
 
     def _layout_is_default_equivalent(self, layout: dict) -> bool:
@@ -1822,7 +1863,7 @@ class CamerasPage(Gtk.Box):
         saved_visible = [
             device_id for device_id in layout.get("visible", []) if device_id in available
         ]
-        if saved_visible != self._default_visible_ids():
+        if saved_visible != self._default_live_camera_ids():
             return False
         return self._complete_order(layout.get("order", [])) == self._alphabetical_device_ids()
 
@@ -1835,7 +1876,7 @@ class CamerasPage(Gtk.Box):
         saved_visible = {
             device_id for device_id in layout.get("visible", []) if device_id in available
         }
-        return saved_visible == set(self._current_visible_ids())
+        return saved_visible == set(self._current_live_camera_ids())
 
     def _refresh_live_layout_state(self) -> None:
         if not self._show_monitoring_controls:
@@ -1864,9 +1905,9 @@ class CamerasPage(Gtk.Box):
         self._current_layout_label = label
         self._layout_select_btn.set_label(label)
         if hasattr(self, "_layout_status_label"):
-            count = len(self._current_visible_ids())
+            count = len(self._devices)
             noun = "camera" if count == 1 else "cameras"
-            self._layout_status_label.set_label(f"{label} layout - {count} {noun}")
+            self._layout_status_label.set_label(f"{count} {noun}")
         is_default = label == live_layouts.DEFAULT_LAYOUT_NAME
         has_saved_match = self._current_saved_layout_id is not None
         self._save_layout_btn.set_sensitive(not is_default)
@@ -1894,7 +1935,8 @@ class CamerasPage(Gtk.Box):
         self._layout_popover.popdown()
         self._size_mode = live_layouts.DEFAULT_LAYOUT_SIZE
         self._order = self._alphabetical_device_ids()
-        self._hidden_camera_ids = self._available_device_ids() - set(self._default_visible_ids())
+        self._live_camera_ids = None
+        self._legacy_hidden_ids.clear()
         self._set_size_button_state()
         self._persist_live_monitoring_state(default_order=True)
         self._populate_devices(self._devices)
@@ -1914,9 +1956,8 @@ class CamerasPage(Gtk.Box):
             self._size_mode = live_layouts.DEFAULT_LAYOUT_SIZE
 
         self._order = self._complete_order(layout.get("order", []))
-        visible_ids = {device_id for device_id in layout.get("visible", [])}
-        available_ids = self._available_device_ids()
-        self._hidden_camera_ids = available_ids - visible_ids
+        # Saved layouts used "visible" for their live stream membership.
+        self._live_camera_ids = set(layout.get("visible", []))
         self._set_size_button_state()
         self._persist_live_monitoring_state()
         self._populate_devices(self._devices)
@@ -1932,15 +1973,17 @@ class CamerasPage(Gtk.Box):
         cfg = _cfg.load()
         cfg[self._grid_size_config_key] = self._size_mode
         cfg[self._camera_order_config_key] = [] if default_order else self._complete_order()
-        cfg["live_monitoring_hidden_camera_ids"] = sorted(self._hidden_camera_ids)
+        cfg["live_monitoring_camera_ids"] = (
+            None if self._live_camera_ids is None else sorted(self._live_camera_ids)
+        )
+        cfg["live_monitoring_hidden_camera_ids"] = sorted(self._legacy_hidden_ids)
         _cfg.save(cfg)
 
     def _current_live_layout_payload(self) -> tuple[str, list[int], list[int]]:
-        return (
-            self._size_mode,
-            self._complete_order(),
-            self._current_visible_ids(),
-        )
+        selected = self._current_live_camera_ids()
+        if self._live_camera_ids is not None:
+            selected.extend(sorted(self._live_camera_ids.difference(selected)))
+        return self._size_mode, self._complete_order(), selected
 
     def _on_save_live_layout(self, *_args) -> None:
         if self._is_default_live_layout():
@@ -2056,63 +2099,62 @@ class CamerasPage(Gtk.Box):
         root = self.get_root()
         dialog.present(root if isinstance(root, Gtk.Window) else self)
 
-    def _rebuild_camera_filter_menu(self, devices: list) -> None:
+    def _rebuild_live_camera_selection(self, devices: list) -> None:
         if not self._show_monitoring_controls:
             return
 
-        while (child := self._camera_filter_box.get_first_child()) is not None:
-            self._camera_filter_box.remove(child)
-
-        visible_count = sum(1 for device in devices if device.id not in self._hidden_camera_ids)
-        max_streams = self._max_live_monitoring_streams()
-        counter = Gtk.Label(
-            label=f"{visible_count}/{max_streams} Cameras Selected",
-            halign=Gtk.Align.START,
-            css_classes=["caption", "dim-label"],
-            margin_bottom=4,
-        )
-        self._camera_filter_box.append(counter)
-
+        self._remove_all_children(self._live_camera_list)
+        self._live_camera_checks.clear()
+        selection = set(self._current_live_camera_ids())
         for device in devices:
             check = Gtk.CheckButton(label=device_names.display_name(device))
-            check.set_active(device.id not in self._hidden_camera_ids)
-            if not check.get_active() and visible_count >= max_streams:
-                check.set_sensitive(False)
-            check.connect("toggled", self._on_camera_filter_toggled, device.id)
-            self._camera_filter_box.append(check)
+            check.set_active(device.id in selection)
+            check.connect("toggled", self._on_live_camera_toggled, device.id)
+            self._live_camera_list.append(check)
+            self._live_camera_checks[device.id] = check
+        self._update_live_camera_selection()
 
-        if visible_count == len(devices):
-            self._camera_filter_btn.set_label("All Cameras")
-        elif visible_count == 1:
-            self._camera_filter_btn.set_label("1 Camera")
-        else:
-            self._camera_filter_btn.set_label(f"{visible_count} Cameras")
+    def _update_live_camera_selection(self) -> None:
+        selection = set(self._current_live_camera_ids())
+        limit = self._max_live_monitoring_streams()
+        self._live_camera_count.set_label(f"{len(selection)} selected · limit {limit}")
+        has_space = len(selection) < limit
+        for device_id, check in self._live_camera_checks.items():
+            check.set_sensitive(device_id in selection or has_space)
+        for device_id, tile in self._cards.items():
+            tile.set_in_live_selection(device_id in selection)
         self._update_monitoring_buttons()
 
-    def _on_camera_filter_toggled(self, button: Gtk.CheckButton, device_id: int) -> None:
-        if button.get_active():
-            if len(self._current_visible_ids()) >= self._max_live_monitoring_streams():
-                button.handler_block_by_func(self._on_camera_filter_toggled)
-                button.set_active(False)
-                button.handler_unblock_by_func(self._on_camera_filter_toggled)
-                return
-            self._hidden_camera_ids.discard(device_id)
+    def _on_live_camera_toggled(self, button: Gtk.CheckButton, device_id: int) -> None:
+        selected = set(self._current_live_camera_ids())
+        was_active = device_id in selected
+        is_active = button.get_active()
+        if is_active == was_active:
+            return
+        if self._monitoring_active or (
+            is_active and len(selected) >= self._max_live_monitoring_streams()
+        ):
+            button.handler_block_by_func(self._on_live_camera_toggled)
+            try:
+                button.set_active(was_active)
+            finally:
+                button.handler_unblock_by_func(self._on_live_camera_toggled)
+            return
+        if self._live_camera_ids is None:
+            self._live_camera_ids = selected
+        if is_active:
+            self._live_camera_ids.add(device_id)
         else:
-            self._hidden_camera_ids.add(device_id)
+            self._live_camera_ids.discard(device_id)
 
-        cfg = _cfg.load()
-        cfg["live_monitoring_hidden_camera_ids"] = sorted(self._hidden_camera_ids)
-        _cfg.save(cfg)
-
-        self._populate_devices(self._devices)
+        self._persist_live_monitoring_state()
+        self._update_live_camera_selection()
         self._refresh_live_layout_state()
 
     def _visible_devices(self, devices: list) -> list:
         if getattr(self, "_embedded", False):
             return devices[:3]
-        if not self._show_monitoring_controls:
-            return devices
-        return [device for device in devices if device.id not in self._hidden_camera_ids]
+        return devices
 
     # ------------------------------------------------------------------
     # Size mode
@@ -2200,6 +2242,7 @@ class CamerasPage(Gtk.Box):
         self._status_page.set_visible(True)
         self._scroll.set_visible(False)
         self._clear_grid()
+        self._update_monitoring_buttons()
 
         threading.Thread(
             target=self._fetch_and_populate,
@@ -2212,10 +2255,12 @@ class CamerasPage(Gtk.Box):
         self._layout_editing = False
         self._layout_btn.set_active(False)
         self._clear_grid()
+        self._devices = []
         self._snapshot_cache.clear()
         self._snapshot_cache_leases.clear()
         self._monitoring_active = False
-        self._update_monitoring_buttons()
+        self._rebuild_live_camera_selection([])
+        self._refresh_live_layout_state()
         self._show_empty_monitoring_inspector()
         self._status_page.set_title("Not signed in")
         self._status_page.set_description(
@@ -2251,6 +2296,8 @@ class CamerasPage(Gtk.Box):
             self._scroll.set_visible(False)
             self._devices = []
             self._order = []
+            self._monitoring_active = False
+            self._rebuild_live_camera_selection([])
             self._show_empty_monitoring_inspector()
             self._refresh_live_layout_state()
             return GLib.SOURCE_REMOVE
@@ -2264,29 +2311,7 @@ class CamerasPage(Gtk.Box):
             key=lambda d: (known.get(d.id, len(self._order)), device_names.display_name(d)),
         )
         self._devices = ordered
-        if self._show_monitoring_controls and not self._order and not self._hidden_camera_ids:
-            self._hidden_camera_ids = self._available_device_ids() - set(
-                self._default_visible_ids()
-            )
-            self._persist_live_monitoring_state(default_order=True)
-        self._rebuild_camera_filter_menu(ordered)
-
         visible_devices = self._visible_devices(ordered)
-        if not visible_devices:
-            if self._show_monitoring_controls:
-                self._monitoring_active = False
-                self._update_monitoring_buttons()
-            self._status_page.set_title("No cameras selected")
-            self._status_page.set_description(
-                "Use the camera selector to choose cameras for Live Monitoring."
-            )
-            self._status_page.set_visible(True)
-            self._scroll.set_visible(False)
-            self._order = [device.id for device in ordered]
-            self._show_empty_monitoring_inspector()
-            self._refresh_live_layout_state()
-            return GLib.SOURCE_REMOVE
-
         for device in visible_devices:
             tile = CameraTile(
                 device,
@@ -2319,6 +2344,7 @@ class CamerasPage(Gtk.Box):
 
         self._order = [device.id for device in ordered]
         self._rebuild_grid()
+        self._rebuild_live_camera_selection(ordered)
         self._refresh_live_layout_state()
         if self._show_monitoring_controls:
             selected = next(
@@ -2331,7 +2357,7 @@ class CamerasPage(Gtk.Box):
         ):
             if self._can_start_live_monitoring():
                 self._monitoring_active = True
-                self._start_visible_monitoring_streams()
+                self._start_selected_monitoring_streams()
             else:
                 self._monitoring_active = False
             self._update_monitoring_buttons()
@@ -2814,7 +2840,7 @@ class CamerasPage(Gtk.Box):
         if not get_live_session_manager().enforce_limit(self._max_live_monitoring_streams()):
             self._monitoring_active = False
             self._active_monitoring_stream_ids.clear()
-            self._update_monitoring_buttons()
+            self._rebuild_live_camera_selection(self._devices)
             return
         manager = get_live_session_manager()
         active_ids = {
@@ -2833,8 +2859,7 @@ class CamerasPage(Gtk.Box):
         ):
             _log.warning("Live Monitoring exceeded active max; stopping all streams")
             self.stop_live_monitoring()
-        else:
-            self._update_monitoring_buttons()
+        self._rebuild_live_camera_selection(self._devices)
 
     def on_page_hidden(self) -> None:
         """Apply page-exit live stream policy before navigating away."""

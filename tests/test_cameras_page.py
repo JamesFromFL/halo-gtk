@@ -279,6 +279,34 @@ def test_refresh_keeps_saved_layouts_that_match_a_partial_inventory(tmp_path, mo
     assert path.read_text(encoding="utf-8") == saved_text
 
 
+def test_saved_layout_restores_live_selection_without_discarding_missing_members(monkeypatch):
+    from halo_gtk import live_layouts
+
+    page = CamerasPage.__new__(CamerasPage)
+    page._devices = [
+        SimpleNamespace(id=identity, name=f"Camera {identity}") for identity in (1, 2, 3)
+    ]
+    page._order = [1, 2, 3]
+    page._live_camera_ids = None
+    page._legacy_hidden_ids = set()
+    page._layout_popover = SimpleNamespace(popdown=lambda: None)
+    page._set_size_button_state = lambda: None
+    page._persist_live_monitoring_state = lambda: None
+    populated = []
+    page._populate_devices = populated.append
+    monkeypatch.setattr(
+        live_layouts,
+        "load_layouts",
+        lambda: [{"id": "patio", "size": "small", "order": [3, 2, 99], "visible": [3, 99]}],
+    )
+
+    page._on_select_saved_live_layout(None, "patio")
+
+    assert page._current_live_camera_ids() == [3]
+    assert page._current_live_layout_payload() == ("small", [3, 2, 1], [3, 99])
+    assert populated == [page._devices]
+
+
 def test_hiding_inspector_stops_selected_camera_talkback():
     calls = []
     toggle = _FakeToggle(active=True)
@@ -332,13 +360,32 @@ def test_motion_off_font_size_scales_with_snapshot_size():
 def test_live_monitoring_start_requires_selection_within_max():
     page = CamerasPage.__new__(CamerasPage)
     page._show_monitoring_controls = True
-    page._current_visible_ids = lambda: [1, 2, 3, 4, 5]
+    page._cards = dict.fromkeys([1, 2, 3, 4, 5])
+    page._current_live_camera_ids = lambda: [1, 2, 3, 4, 5]
     page._max_live_monitoring_streams = lambda: 4
 
     assert page._can_start_live_monitoring() is False
 
-    page._current_visible_ids = lambda: [1, 2, 3, 4]
+    page._current_live_camera_ids = lambda: [1, 2, 3, 4]
     assert page._can_start_live_monitoring() is True
+
+    page._current_live_camera_ids = lambda: []
+    assert page._can_start_live_monitoring() is False
+
+
+def test_default_view_includes_cameras_added_beyond_the_stream_limit():
+    page = CamerasPage.__new__(CamerasPage)
+    page._embedded = False
+    page._devices = [
+        SimpleNamespace(id=identity, name=f"Camera {identity}") for identity in range(1, 7)
+    ]
+    page._order = []
+    page._live_camera_ids = None
+    page._legacy_hidden_ids = set()
+    page._max_live_monitoring_streams = lambda: 4
+
+    assert page._visible_devices(page._devices) == page._devices
+    assert page._current_live_camera_ids() == [1, 2, 3, 4]
 
 
 def test_live_monitoring_stream_gate_denies_above_max(monkeypatch):

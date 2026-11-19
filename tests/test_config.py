@@ -32,6 +32,7 @@ def test_load_defaults(tmp_path, monkeypatch):
     assert cfg["camera_order"] == []
     assert cfg["live_monitoring_grid_size"] == "medium"
     assert cfg["live_monitoring_camera_order"] == []
+    assert cfg["live_monitoring_camera_ids"] is None
     assert cfg["live_monitoring_hidden_camera_ids"] == []
     assert cfg["live_monitoring_autostart"] is False
     assert cfg["live_monitoring_continue_on_page_exit"] is False
@@ -99,6 +100,7 @@ def test_save_and_reload(tmp_path, monkeypatch):
             "camera_order": [20, 10],
             "live_monitoring_grid_size": "small",
             "live_monitoring_camera_order": [40, 50],
+            "live_monitoring_camera_ids": [],
             "live_monitoring_hidden_camera_ids": [30],
             "live_monitoring_autostart": True,
             "live_monitoring_continue_on_page_exit": True,
@@ -133,6 +135,7 @@ def test_save_and_reload(tmp_path, monkeypatch):
     assert loaded["camera_order"] == [20, 10]
     assert loaded["live_monitoring_grid_size"] == "small"
     assert loaded["live_monitoring_camera_order"] == [40, 50]
+    assert loaded["live_monitoring_camera_ids"] == []
     assert loaded["live_monitoring_hidden_camera_ids"] == [30]
     assert loaded["live_monitoring_autostart"] is True
     assert loaded["live_monitoring_continue_on_page_exit"] is True

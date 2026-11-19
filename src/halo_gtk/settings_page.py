@@ -410,13 +410,13 @@ class SettingsPage(Gtk.Box):
         self._live_monitoring_autostart_switch = self._add_switch_row(
             behavior_group,
             "Start Streams Automatically",
-            "Start visible cameras when Live View opens.",
+            "Start the selected live cameras when the Cameras page opens.",
             config_key="live_monitoring_autostart",
         )
         self._live_monitoring_continue_switch = self._add_switch_row(
             behavior_group,
             "Keep Streaming When Leaving the Page",
-            "Keep visible camera streams active while viewing another page.",
+            "Keep active camera streams running while viewing another page.",
             config_key="live_monitoring_continue_on_page_exit",
         )
         self._live_monitoring_keep_focus_switch = self._add_switch_row(

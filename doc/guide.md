@@ -254,12 +254,18 @@ bar on narrow ones.
 | View | What to use it for |
 | --- | --- |
 | Overview | Reported security state, camera snapshots with freshness labels, and recent events received while the view is open. Continue to Activity for history. |
-| Cameras | A selected-camera monitoring wall, reusable layouts, camera filtering, and device health. Start or stop the wall together. |
+| Cameras | All camera previews and device health. Choose a group of live streams and save a reusable layout. |
 | Activity | Filter camera events, review available recordings, or open the separate Alarm history view. |
 | Devices | Browse cameras, Chimes, lighting, and recognized Intercoms; open supported controls and reported device details. |
 | Security | Select a Ring location to review reported Alarm modes, transitions, sensor supervision, and health. |
 
 ### Live cameras
+
+The Cameras page shows every camera in your Ring inventory. Choose **Live Cameras**
+to select which cameras stream together, then choose **Start Live**. The other cameras
+continue to show available snapshots according to Ring privacy settings. Stop
+monitoring to change the live group. Saved layouts restore the live selection
+along with camera order and density.
 
 The camera wall offers Small, Medium, and Large densities, with Balanced
 `4 / 2 / 1` or Dense `5 / 3 / 2` grid behavior. These describe layout columns,

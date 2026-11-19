@@ -4,10 +4,13 @@ Run with HALO_NATIVE_LAYOUT_TESTS=1 and an isolated GDK_BACKEND/BROADWAY_DISPLAY
 These checks construct a signed-out window and never create a Ring client.
 """
 
+import io
 import os
+from types import SimpleNamespace
 
 import gi
 import pytest
+from PIL import Image
 
 gi.require_version("Adw", "1")
 gi.require_version("Gtk", "4.0")
@@ -15,10 +18,11 @@ gi.require_version("Gst", "1.0")
 
 from gi.repository import Adw, GdkPixbuf, GLib, Gst, Gtk  # noqa: E402
 
-from halo_gtk import config  # noqa: E402
-from halo_gtk.cameras_page import CamerasPage  # noqa: E402
+from halo_gtk import config, ring_client  # noqa: E402
+from halo_gtk.cameras_page import CamerasPage, CameraTile  # noqa: E402
 from halo_gtk.ring_client import get_client  # noqa: E402
 from halo_gtk.window import RingWindow  # noqa: E402
+from tests.privacy_helpers import grant  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("HALO_NATIVE_LAYOUT_TESTS") != "1",
@@ -244,3 +248,72 @@ def test_native_zoomed_canvas_supports_discrete_pan(isolated_native_ui):
     canvas.set_zoom(1)
     assert not canvas.get_focusable()
     assert not canvas._pan_key(None, Gdk.KEY_Right, 0, 0)
+
+
+def test_camera_native_inventory_keeps_previews_independent_of_live_selection(
+    isolated_native_ui,
+    monkeypatch,
+):
+    settings = config.defaults()
+    settings["live_monitoring_hidden_camera_ids"] = [1, 3, 5, 6]
+    saved = []
+    monkeypatch.setattr(config, "load", lambda: settings.copy())
+    monkeypatch.setattr(config, "save", saved.append)
+
+    devices = [SimpleNamespace(id=identity, name=f"Camera {identity}") for identity in range(1, 7)]
+    client = grant(SimpleNamespace(), *devices)
+    monkeypatch.setattr(ring_client, "get_client", lambda: client)
+    page = CamerasPage(lambda *_: None, show_monitoring_controls=True)
+    previews = []
+    started = []
+    png = io.BytesIO()
+    Image.new("RGB", (20, 12), "red").save(png, "PNG")
+
+    def load_snapshot(device, *, restart_timer):
+        assert restart_timer
+        previews.append(device.id)
+        lease = client.camera_privacy.acquire(device, "preview")
+        page._set_card_snapshot(device.id, png.getvalue(), lease=lease)
+
+    def start_tile(tile, volume, *, max_streams):
+        assert max_streams == 4
+        started.append(tile.device.id)
+        return True
+
+    monkeypatch.setattr(page, "_queue_snapshot_load", load_snapshot)
+    monkeypatch.setattr(CameraTile, "start_live_monitoring", start_tile)
+    try:
+        page._populate_devices(devices)
+        assert list(page._cards) == [1, 2, 3, 4, 5, 6]
+        assert previews == [1, 2, 3, 4, 5, 6]
+        assert page._current_live_camera_ids() == [2, 4]
+        original_tiles = page._cards.copy()
+        original_paintables = {
+            key: tile.aspect_box._picture.get_paintable() for key, tile in original_tiles.items()
+        }
+        assert all(original_paintables.values())
+
+        page._live_camera_checks[2].set_active(False)
+        page._live_camera_checks[4].set_active(False)
+        assert not page._play_btn.get_sensitive()
+        assert saved[-1]["live_monitoring_camera_ids"] == []
+        assert page._cards == original_tiles
+
+        for device_id in (1, 3, 5, 6):
+            page._live_camera_checks[device_id].set_active(True)
+        assert page._play_btn.get_sensitive()
+        assert not page._live_camera_checks[2].get_sensitive()
+        page._live_camera_checks[2].set_active(True)
+        assert not page._live_camera_checks[2].get_active()
+
+        page._play_btn.emit("clicked")
+        assert started == [1, 3, 5, 6]
+        assert previews == [1, 2, 3, 4, 5, 6]
+        assert page._cards == original_tiles
+        assert all(
+            tile.aspect_box._picture.get_paintable() == original_paintables[key]
+            for key, tile in page._cards.items()
+        )
+    finally:
+        page._privacy_watch.close()
+        page._clear_grid()

@@ -41,6 +41,8 @@ _DEFAULTS: dict[str, Any] = {
     "camera_order": [],
     "live_monitoring_grid_size": "medium",
     "live_monitoring_camera_order": [],
+    # None means use the old preference or defaults. An empty list is an explicit selection.
+    "live_monitoring_camera_ids": None,
     "live_monitoring_hidden_camera_ids": [],
     "live_monitoring_autostart": False,
     "live_monitoring_continue_on_page_exit": False,
@@ -231,6 +233,10 @@ def _normalise_config(config: dict[str, Any]) -> dict[str, Any]:
         data["live_monitoring_grid_size"], _DEFAULTS["live_monitoring_grid_size"]
     )
     data["live_monitoring_camera_order"] = _coerce_int_list(data["live_monitoring_camera_order"])
+    live_camera_ids = data["live_monitoring_camera_ids"]
+    data["live_monitoring_camera_ids"] = (
+        _coerce_int_list(live_camera_ids) if isinstance(live_camera_ids, list) else None
+    )
     data["live_monitoring_hidden_camera_ids"] = _coerce_int_list(
         data["live_monitoring_hidden_camera_ids"]
     )
