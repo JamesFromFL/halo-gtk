@@ -186,7 +186,12 @@ _CSS = """
 .halo-camera-card { border-radius: 16px; }
 .halo-camera-toolbar { padding: 16px 20px; }
 .halo-camera-footer { padding: 14px 16px; }
-.halo-preview-age { border-radius: 7px; padding: 4px 7px; }
+.halo-preview-age {
+  border-radius: 4px;
+  padding: 2px 6px;
+  color: white;
+  background-color: rgba(0,0,0,0.5);
+}
 .halo-focus-canvas { background: #151719; border-radius: 14px; }
 .halo-focus-controls { padding: 10px; border-radius: 20px; background: @card_bg_color; }
 .halo-focus-health { padding: 12px 16px; }

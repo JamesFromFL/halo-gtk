@@ -2,12 +2,18 @@ name: Flatpak qualification
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '23 5 * * 1'
   push:
     branches: [main]
     tags: ['v*']
     paths:
       - '.github/workflows/flatpak.yml'
       - 'packaging/flatpak/**'
+      - 'src/**'
+      - 'README.md'
+      - 'LICENSE'
+      - 'scripts/ci_tray_smoke.py'
       - 'scripts/ci_flatpak_smoke.sh'
       - 'scripts/flatpak_dependencies.py'
       - 'pyproject.toml'
@@ -17,6 +23,10 @@ on:
     paths:
       - '.github/workflows/flatpak.yml'
       - 'packaging/flatpak/**'
+      - 'src/**'
+      - 'README.md'
+      - 'LICENSE'
+      - 'scripts/ci_tray_smoke.py'
       - 'scripts/ci_flatpak_smoke.sh'
       - 'scripts/flatpak_dependencies.py'
       - 'pyproject.toml'
@@ -37,15 +47,30 @@ jobs:
       - name: Install builder and GNOME 50
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y flatpak flatpak-builder dbus-daemon elfutils
+          sudo apt-get install --no-install-recommends -y flatpak flatpak-builder dbus-daemon elfutils python3-gi
           flatpak --user remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak --user install --noninteractive --no-related flathub org.gnome.Sdk//50 org.gnome.Platform//50
       - name: Build and export locked package
         run: |
           flatpak-builder --user --arch=x86_64 --repo="$RUNNER_TEMP/halo-repo" \
             "$RUNNER_TEMP/halo-build" packaging/flatpak/io.github.JamesFromFL.HaloGtk.json
-      - name: Install and launch exported application
+      - name: Bundle, install and launch the exported application
         run: |
-          flatpak --user remote-add --no-gpg-verify halo "$RUNNER_TEMP/halo-repo"
-          flatpak --user install --noninteractive --no-related halo io.github.JamesFromFL.HaloGtk
+          mkdir -p dist
+          flatpak build-bundle "$RUNNER_TEMP/halo-repo" dist/Halo-x86_64.flatpak io.github.JamesFromFL.HaloGtk
+          flatpak --user install --noninteractive --no-related --bundle dist/Halo-x86_64.flatpak
           dbus-run-session -- bash scripts/ci_flatpak_smoke.sh
+          cd dist
+          printf 'commit=%s\n' "$GITHUB_SHA" > BUILD-INFO
+          sha256sum Halo-x86_64.flatpak BUILD-INFO > SHA256SUMS
+          sha256sum --check SHA256SUMS
+      - name: Retain tested Flatpak and checksums
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: halo-flatpak-x86_64-${{ github.sha }}
+          path: |
+            dist/Halo-x86_64.flatpak
+            dist/BUILD-INFO
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14

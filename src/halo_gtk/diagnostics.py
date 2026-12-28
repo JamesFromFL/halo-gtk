@@ -16,6 +16,7 @@ from pathlib import Path
 
 from halo_gtk import APP_ID, APP_VERSION, privacy
 from halo_gtk.build_info import build_metadata
+from halo_gtk.sdk_compat import VALIDATED, adapter_health
 from halo_gtk.stream_timing import timings
 
 _LOG_LEVEL = re.compile(rb"^\d{4}-\d\d-\d\d \S+ \S+ (DEBUG|INFO|WARNING|ERROR|CRITICAL) ", re.M)
@@ -64,7 +65,8 @@ def _flush_log_handlers() -> None:
 
 def _runtime_versions():
     versions = {}
-    for label, distribution in (("aiortc", "aiortc"), ("PyAV", "av")):
+    for distribution in VALIDATED:
+        label = "PyAV" if distribution == "av" else distribution
         try:
             value = metadata.version(distribution)
         except metadata.PackageNotFoundError:
@@ -102,6 +104,7 @@ def _diagnostics_text() -> str:
         f"Application version: {APP_VERSION}",
         *(f"{key}: {value}" for key, value in build_metadata().items()),
         *(f"{key}: {value}" for key, value in _runtime_versions().items()),
+        *(f"Adapter {key}: {value}" for key, value in adapter_health().items()),
         *timings.summary(),
         f"Generated: {datetime.now(tz=UTC).isoformat()}",
         f"Python: {platform.python_version()}",

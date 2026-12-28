@@ -4,7 +4,7 @@ import asyncio
 import threading
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -78,8 +78,8 @@ async def test_refresh_waits_for_storage_without_stalling_ring_loop(signed_out, 
         rc._save_token_for_client(client, 0, {"value": "fake"})
         return {"value": "fake"}
 
-    auth = SimpleNamespace(async_refresh_tokens=rotate)
-    rc._install_serialized_auth_refresh(auth)
+    auth = SimpleNamespace(async_refresh_tokens=rotate, async_query=AsyncMock())
+    assert rc._install_serialized_auth_refresh(auth)
     refresh = asyncio.create_task(auth.async_refresh_tokens())
     try:
         async with asyncio.timeout(1):
@@ -108,8 +108,8 @@ async def test_cancelled_request_cannot_cancel_rotated_token_save(signed_out, mo
     async def rotate():
         rc._save_token_for_client(client, 0, {"value": "fake"})
 
-    auth = SimpleNamespace(async_refresh_tokens=rotate)
-    rc._install_serialized_auth_refresh(auth)
+    auth = SimpleNamespace(async_refresh_tokens=rotate, async_query=AsyncMock())
+    assert rc._install_serialized_auth_refresh(auth)
     refresh = asyncio.create_task(auth.async_refresh_tokens())
     try:
         await asyncio.sleep(0)

@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import importlib.util
 import os
 import re
 import shlex
-import signal
 import tempfile
 import time
 from pathlib import Path
@@ -63,16 +61,76 @@ def _owned_app_pids(executable: str) -> set[int]:
     return result
 
 
+def _request_quit(executable: str, processes: set[int]) -> None:
+    from gi.repository import Gio, GLib
+
+    app_id = "io.github.JamesFromFL.HaloGtk"
+    path = "/" + app_id.replace(".", "/")
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+
+    def owner_info(method, value):
+        return bus.call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            method,
+            GLib.Variant("(s)", (value,)),
+            None,
+            Gio.DBusCallFlags.NO_AUTO_START,
+            3000,
+            None,
+        ).unpack()[0]
+
+    # Never activate an absent app or send Quit to another installation
+    # that happens to hold the application ID on this desktop.
+    owner = owner_info("GetNameOwner", app_id)
+    pid = owner_info("GetConnectionUnixProcessID", owner)
+    if processes != {pid} or _owned_app_pids(executable) != {pid}:
+        raise RuntimeError("The running checkout is not the application on this desktop")
+    action = "quit-for-update"
+    flags = Gio.DBusCallFlags.NO_AUTO_START
+    bus.call_sync(
+        owner,
+        path,
+        "org.gtk.Actions",
+        "Describe",
+        GLib.Variant("(s)", (action,)),
+        None,
+        flags,
+        3000,
+        None,
+    )
+    deadline = GLib.Variant("x", GLib.get_monotonic_time() + 30_000_000)
+    bus.call_sync(
+        owner,
+        path,
+        "org.gtk.Actions",
+        "Activate",
+        GLib.Variant("(sava{sv})", (action, [deadline], {})),
+        None,
+        flags,
+        3000,
+        None,
+    )
+
+
 def stop_app(executable: str) -> None:
     processes = _owned_app_pids(executable)
-    for pid in processes:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGTERM)
-    deadline = time.monotonic() + 5
-    while processes & _owned_app_pids(executable):
+    if not processes:
+        return
+    try:
+        _request_quit(executable, processes)
+    except Exception as exc:
+        if not _owned_app_pids(executable):
+            return
+        raise SystemExit(
+            "Cannot request a safe exit from this checkout. Close Halo normally and retry."
+        ) from exc
+    deadline = time.monotonic() + 45
+    while _owned_app_pids(executable):
         if time.monotonic() >= deadline:
-            raise SystemExit("Halo did not stop; refusing to replace its environment")
-        time.sleep(0.1)
+            raise SystemExit("Halo is still busy. Wait for saves to finish and retry.")
+        time.sleep(0.25)
 
 
 def install_launcher(path: Path, executable: str) -> None:

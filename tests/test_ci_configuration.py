@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import tomllib
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -59,6 +60,46 @@ def test_ci_checks_lock_freshness_and_the_installed_wheel():
     assert "--requirements /tmp/halo-runtime-requirements.txt" in workflow
     assert "uv pip check --python /tmp/halo-artifact-venv/bin/python" in workflow
     assert "scripts/ci_import_check.py --installed" in workflow
+    assert "--sdist dist/*.tar.gz" in workflow
+    assert "appstreamcli validate --no-net" in workflow
+    assert "tests/test_ring_alarm_service.py" in workflow
+    assert "tests/test_inventory_privacy.py" in workflow
+    assert "tests/test_fcm_compat.py" in workflow
+    assert "tests/test_sdk_compat.py" in workflow
+    assert "/tmp/halo-artifact-venv/bin/python scripts/ci_tray_smoke.py" in workflow
+
+
+def test_desktop_release_metadata_matches_package_identity():
+    from halo_gtk import APP_ID
+
+    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]
+    root = ET.parse(REPO_ROOT / "data" / f"{APP_ID}.metainfo.xml").getroot()
+    assert root.findtext("id") == APP_ID
+    assert root.findtext("launchable") == f"{APP_ID}.desktop"
+    assert root.find("developer").get("id") == "io.github.jamesfromfl"
+    release = root.find("releases/release")
+    assert release.get("version") == project["version"]
+    if ".dev" in project["version"]:
+        assert release.get("type") == "development"
+    assert release.find("description/p").text
+
+
+def test_bundles_are_tested_and_saved_with_portable_checksums():
+    for name in ["ci", "flatpak"]:
+        workflow = (REPO_ROOT / f".github/workflows/{name}.yml").read_text()
+        assert all(FULL_COMMIT_SHA.fullmatch(rev) for rev in ACTION_USE.findall(workflow))
+        assert "tags: ['v*']" in workflow
+        assert "sha256sum --check SHA256SUMS" in workflow
+        assert "dist/SHA256SUMS" in workflow
+        assert "dist/BUILD-INFO" in workflow
+        assert "if-no-files-found: error" in workflow
+
+    flatpak = (REPO_ROOT / ".github/workflows/flatpak.yml").read_text()
+    assert flatpak.count("- 'src/**'") == 2
+    assert "schedule:" in flatpak and "dbus-run-session" in flatpak
+    assert "--bundle dist/Halo-x86_64.flatpak" in flatpak
+    smoke = (REPO_ROOT / "scripts/ci_flatpak_smoke.sh").read_text()
+    assert "scripts/ci_tray_smoke.py --flatpak" in smoke
 
 
 def test_desktop_categories_match_the_camera_viewer():

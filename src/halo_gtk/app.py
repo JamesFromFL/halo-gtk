@@ -297,6 +297,9 @@ class RingApplication(Adw.Application):
         quit_action = Gio.SimpleAction.new("quit", None)
         quit_action.connect("activate", lambda *_: self.request_quit())
         self.add_action(quit_action)
+        update_action = Gio.SimpleAction.new("quit-for-update", GLib.VariantType.new("x"))
+        update_action.connect("activate", self._quit_for_update)
+        self.add_action(update_action)
         from halo_gtk.navigation import ACCELERATORS
 
         for action, key in ACCELERATORS.items():
@@ -338,6 +341,24 @@ class RingApplication(Adw.Application):
             window.set_transient_for(main_window)
         window.refresh()
         window.present()
+
+    def _quit_for_update(self, _action, parameter) -> None:
+        """Defer an installer exit while media writes are still in progress."""
+        from halo_gtk.save_jobs import get_manager
+
+        deadline = min(parameter.get_int64(), GLib.get_monotonic_time() + 30_000_000)
+
+        def ready():
+            if self._quitting or GLib.get_monotonic_time() >= deadline:
+                return GLib.SOURCE_REMOVE
+            win = self.get_main_window()
+            if get_manager().has_pending() or (win and win.live_screenshot_pending()):
+                return GLib.SOURCE_CONTINUE
+            self.request_quit()
+            return GLib.SOURCE_REMOVE
+
+        if ready():
+            GLib.timeout_add(250, ready)
 
     def request_quit(self) -> None:
         for window in self.get_windows():

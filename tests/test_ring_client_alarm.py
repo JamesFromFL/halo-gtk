@@ -46,7 +46,8 @@ async def test_serialized_auth_refresh_collapses_waiters_on_rotated_token():
             return self._token
 
     auth = FakeAuth()
-    _install_serialized_auth_refresh(auth)
+    auth.async_query = AsyncMock()
+    assert _install_serialized_auth_refresh(auth)
 
     first = asyncio.create_task(auth.async_refresh_tokens())
     await refresh_started.wait()
@@ -74,7 +75,8 @@ async def test_serialized_auth_refresh_does_not_double_wrap_auth():
             return self._token
 
     auth = FakeAuth()
-    _install_serialized_auth_refresh(auth)
+    auth.async_query = AsyncMock()
+    assert _install_serialized_auth_refresh(auth)
     wrapped = auth.async_refresh_tokens
     _install_serialized_auth_refresh(auth)
 
@@ -101,7 +103,8 @@ async def test_serialized_auth_refresh_allows_waiter_to_retry_failure():
             return {"refresh_token": "recovered"}
 
     auth = FakeAuth()
-    _install_serialized_auth_refresh(auth)
+    auth.async_query = AsyncMock()
+    assert _install_serialized_auth_refresh(auth)
     first = asyncio.create_task(auth.async_refresh_tokens())
     await refresh_started.wait()
     second = asyncio.create_task(auth.async_refresh_tokens())

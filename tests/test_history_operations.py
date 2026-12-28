@@ -44,16 +44,16 @@ class Window:
 class Page:
     _submit_save_job = HistoryPage._submit_save_job
     _show_save_toast = HistoryPage._show_save_toast
-    _show_recording_error = HistoryPage._show_recording_error
-    _queue_history_result = HistoryPage._queue_history_result
-    _copy_url_to_clipboard = HistoryPage._copy_url_to_clipboard
-    _load_and_play = HistoryPage._load_and_play
+    _retry_current_recording = HistoryPage._retry_current_recording
+    _on_share = HistoryPage._on_share
     _selected_recording = HistoryPage._selected_recording
 
     def __init__(self, window):
         self.window = window
         self._save_ui_generation = 3
         self._playback_request_generation = 2
+        self._playback_reads = history_page.LatestRead("play")
+        self._copy_reads = history_page.LatestRead("copy")
         self.actions = []
 
     def get_root(self):
@@ -153,17 +153,32 @@ def test_save_progress_cancel_and_timeout_are_visible(monkeypatch):
     assert window.toasts[-1].title == "Saving timed out. Try again."
 
 
+@pytest.fixture
+def recording_steps(monkeypatch):
+    workers, ui = [], []
+
+    def worker(*, target, args, **_):
+        return SimpleNamespace(start=lambda: workers.append(lambda: target(*args)))
+
+    monkeypatch.setattr(history_page.threading, "Thread", worker)
+    monkeypatch.setattr(
+        history_page.GLib, "idle_add", lambda cb, *args: ui.append(lambda: cb(*args))
+    )
+    return workers, ui
+
+
 @pytest.mark.parametrize("operation", ["play", "share"])
-@pytest.mark.parametrize("failure", ["missing", "error", "timeout"])
+@pytest.mark.parametrize("failure", ["missing", "error", "timeout", "denied"])
 def test_operation_failures_are_visible_and_stale_callbacks_are_dropped(
-    monkeypatch, operation, failure
+    monkeypatch, operation, failure, recording_steps
 ):
-    pending = []
-    monkeypatch.setattr(history_page.GLib, "idle_add", lambda callback: pending.append(callback))
+    workers, pending = recording_steps
 
     def recording_url(*_args):
         if failure == "missing":
             return None
+        if failure == "denied":
+            raise PermissionError("private URL")
         if failure == "timeout":
             raise TimeoutError()
         raise RuntimeError("private URL must not be shown")
@@ -175,15 +190,18 @@ def test_operation_failures_are_visible_and_stale_callbacks_are_dropped(
     errors = []
     page._player = SimpleNamespace(show_error=errors.append)
     page._selection = RecordingSelection(client, 7, object(), 1, None)
-    if operation == "play":
-        page._load_and_play(page._selection, 2, page._save_ui_generation)
-    else:
-        page._copy_url_to_clipboard(page._selection, page._save_ui_generation, 2)
-    for callback in pending:
-        callback()
+    page._current_event = {"id": 1, "_device": page._selection.device}
+    request = page._retry_current_recording if operation == "play" else page._on_share
+    request()
+    workers.pop()()
+    pending.pop()()
     messages = errors if operation == "play" else [toast.title for toast in window.toasts]
     assert messages
     assert "private URL" not in messages[-1]
+    if failure == "denied":
+        assert "denied" in messages[-1]
+    request()
+    workers.pop()()
     page._save_ui_generation += 1
     window.toasts.clear()
     errors.clear()
@@ -210,12 +228,52 @@ def test_cloud_event_never_offers_delete(monkeypatch):
     assert not hasattr(history_page.RingClient, "delete_recording")
 
 
-def test_recording_retry_drops_worker_after_account_replacement(monkeypatch):
-    old = SimpleNamespace(recording_url=lambda *_: pytest.fail("stale recording URL fetch"))
-    monkeypatch.setattr(history_page, "get_client", lambda: object())
+def test_recording_retry_drops_worker_after_account_replacement(monkeypatch, recording_steps):
+    workers, ui = recording_steps
+    old = SimpleNamespace(
+        recording_url=lambda *_: pytest.fail("stale recording URL fetch"),
+        recording_target_current=lambda *_: True,
+    )
+    monkeypatch.setattr(history_page, "get_client", lambda: old)
     page = Page(Window())
-    page._load_and_play(RecordingSelection(old, 7, object(), 1, None), 2, page._save_ui_generation)
+    page._selection = RecordingSelection(old, 7, object(), 1, None)
+    page._current_event = {"id": 1, "_device": page._selection.device}
+    page._retry_current_recording()
+    monkeypatch.setattr(history_page, "get_client", lambda: object())
+    workers.pop()()
+    ui.pop()()
     assert not page.actions
+
+
+def test_rapid_play_and_copy_coalesce_without_late_clipboard_writes(monkeypatch, recording_steps):
+    workers, ui = recording_steps
+    fetched = []
+
+    def lookup(device, event_id, generation):
+        fetched.append(event_id)
+        return f"clip-{event_id}"
+
+    client = SimpleNamespace(recording_url=lookup, recording_target_current=lambda *_: True)
+    monkeypatch.setattr(history_page, "get_client", lambda: client)
+    page = Page(Window())
+    device = object()
+    for event_id in range(50):
+        page._selection = RecordingSelection(client, 7, device, event_id, None)
+        page._current_event = {"id": event_id, "_device": device}
+        page._retry_current_recording()
+        page._on_share()
+        page._on_share()
+    assert len(workers) == 2
+    while workers:
+        workers.pop(0)()
+        ui.pop(0)()
+    assert fetched == [49, 49]
+    assert page.actions == [("play", ("clip-49", 52)), ("copy", "clip-49")]
+    page._on_share()
+    workers.pop()()
+    history_page._invalidate_playback(page)
+    ui.pop()()
+    assert len(page.actions) == 2
 
 
 def _page_with_account(monkeypatch):

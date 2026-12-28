@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import logging
-from importlib.metadata import version
+from functools import wraps
+
+from halo_gtk.sdk_compat import Adapter, checked_adapter
 
 _log = logging.getLogger(__name__)
 
@@ -24,20 +27,34 @@ def _canonical_header(header: str, name: str) -> str:
     raise ValueError("Required Web Push header parameter is missing")
 
 
-def install_fcm_header_compatibility() -> None:
+@checked_adapter(Adapter.PUSH, "firebase-messaging")
+def install_fcm_header_compatibility() -> bool:
     # https://github.com/sdb9696/firebase-messaging/pull/46
     # Keep the SDK's authenticated payload decryption and message acknowledgment.
-    if version("firebase-messaging") != "0.4.5":
-        return
-
     from cryptography.exceptions import InvalidTag
     from firebase_messaging import FcmPushClient
     from http_ece import ECEException
 
-    handle_data_message = FcmPushClient._handle_data_message
+    handle_data_message = getattr(FcmPushClient, "_handle_data_message", None)
     if getattr(handle_data_message, "_halo_header_compatibility", False):
-        return
+        return True
 
+    code = getattr(handle_data_message, "__code__", None)
+    dispatch = getattr(FcmPushClient, "_handle_message", None)
+    dispatch_code = getattr(dispatch, "__code__", None)
+    if (
+        code is None
+        or code.co_varnames[:2] != ("self", "msg")
+        or code.co_argcount != 2
+        or inspect.iscoroutinefunction(handle_data_message)
+        or not {"_app_data_by_key", "_decrypt_raw_data"}.issubset(code.co_names)
+        or not inspect.iscoroutinefunction(dispatch)
+        or dispatch_code is None
+        or not {"_handle_data_message", "_send_selective_ack"}.issubset(dispatch_code.co_names)
+    ):
+        return False
+
+    @wraps(handle_data_message)
     def handle(receiver, message):
         fields = {}
         for field in message.app_data:
@@ -66,3 +83,4 @@ def install_fcm_header_compatibility() -> None:
 
     handle._halo_header_compatibility = True
     FcmPushClient._handle_data_message = handle
+    return True

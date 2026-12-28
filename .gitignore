@@ -46,3 +46,9 @@ htmlcov/
 # Dist / packaging
 *.tar.gz
 *.zip
+
+# Local Flatpak builds and disposable checkout install environments
+/.flatpak-builder/
+/flatpak-build/
+/flatpak-repo/
+/.halo-install.*/

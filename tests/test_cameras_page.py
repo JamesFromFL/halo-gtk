@@ -8,6 +8,7 @@ import pytest
 from PIL import Image
 from ring_doorbell.const import PUSH_ACTION_DING
 
+from halo_gtk import camera_tile
 from halo_gtk.camera_privacy import CameraPreview
 from halo_gtk.cameras_page import (
     CamerasPage,
@@ -155,7 +156,6 @@ def test_camera_tile_stops_active_talkback_before_releasing_owner():
 
 
 def test_camera_tile_reports_immediate_stream_start_failure(monkeypatch):
-    from halo_gtk import cameras_page
 
     class FailedManager:
         def acquire(self, *_args, **_kwargs):
@@ -170,7 +170,7 @@ def test_camera_tile_reports_immediate_stream_start_failure(monkeypatch):
         _set_stream_state=lambda *args: states.append(args),
         device=SimpleNamespace(id=7, name="Camera"),
     )
-    monkeypatch.setattr(cameras_page, "get_live_session_manager", FailedManager)
+    monkeypatch.setattr(camera_tile, "get_live_session_manager", FailedManager)
     grant_current(monkeypatch, tile.device)
 
     started = CameraTile.start_live_monitoring(tile)
@@ -181,7 +181,6 @@ def test_camera_tile_reports_immediate_stream_start_failure(monkeypatch):
 
 
 def test_async_stream_failure_clears_tile_active_state_for_retry(monkeypatch):
-    from halo_gtk import cameras_page
 
     session = SimpleNamespace(active=False, owners={"live-monitoring"})
     manager = SimpleNamespace(session_for=lambda _device_id: session)
@@ -195,7 +194,7 @@ def test_async_stream_failure_clears_tile_active_state_for_retry(monkeypatch):
         _set_stream_controls_sensitive=sensitivity.append,
         _set_stream_state=lambda *args: states.append(args),
     )
-    monkeypatch.setattr(cameras_page, "get_live_session_manager", lambda: manager)
+    monkeypatch.setattr(camera_tile, "get_live_session_manager", lambda: manager)
 
     session.device = tile.device
     CameraTile._refresh_stream_state(tile)
@@ -714,13 +713,11 @@ def test_repeated_fallback_retains_receipt_time(monkeypatch, origin):
 def test_old_camera_tile_cannot_detach_or_display_same_id_replacement(monkeypatch):
     from unittest.mock import Mock
 
-    from halo_gtk import cameras_page
-
     tile = Mock(_live_monitoring=True, device=SimpleNamespace(id=1))
     session = Mock(device=SimpleNamespace(id=1))
     manager = Mock()
     manager.session_for.return_value = session
-    monkeypatch.setattr(cameras_page, "get_live_session_manager", lambda: manager)
+    monkeypatch.setattr(camera_tile, "get_live_session_manager", lambda: manager)
     CameraTile.attach_existing_live_session(tile)
     CameraTile.stop_live_monitoring(tile)
     session.attach_to.assert_not_called()

@@ -450,6 +450,8 @@ async def test_cancelled_cloud_waiter_releases_bounded_worker_after_completion(a
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+    # A delayed worker must return its original permit, even after teardown.
+    monkeypatch.setattr(rc, "_LOCAL_HISTORY_WORKERS", threading.BoundedSemaphore(1))
     tasks.pop()()
     assert semaphore.acquire(blocking=False)
 
@@ -473,7 +475,10 @@ def test_background_reconciliation_coalesces_snapshots_and_defers_storage(active
     active._queue_history_reconciliation(current, 1)
     active._queue_history_reconciliation(current, 1)
     assert len(workers) == 1 and not calls
+    semaphore = rc._LOCAL_HISTORY_WORKERS
+    monkeypatch.setattr(rc, "_LOCAL_HISTORY_WORKERS", threading.BoundedSemaphore(1))
     workers.pop()()
+    assert semaphore.acquire(blocking=False)
     assert calls == [frozenset({"home"})] and not active._history_reconcile_pending
     active._queue_history_reconciliation(current, 1)
     assert not workers

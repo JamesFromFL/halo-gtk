@@ -673,6 +673,10 @@ class FocusedLivePage(Gtk.Box):
     def _on_volume_changed(self, scale: Gtk.Scale) -> None:
         self._set_volume_state(scale.get_value())
 
+    @property
+    def screenshot_pending(self) -> bool:
+        return self._screenshot_pending
+
     def _on_screenshot(self, *_args) -> None:
         from halo_gtk.ui_feedback import show_toast
 

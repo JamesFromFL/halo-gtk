@@ -14,6 +14,7 @@ import asyncio
 import contextlib
 import fractions
 import functools
+import inspect
 import json
 import logging
 import time
@@ -22,6 +23,7 @@ from importlib import metadata as importlib_metadata
 import gi
 
 from halo_gtk.camera_privacy import privacy_time
+from halo_gtk.sdk_compat import VALIDATED, Adapter, checked_adapter
 
 gi.require_version("Gst", "1.0")
 
@@ -31,8 +33,6 @@ from gi.repository import Gst  # noqa: E402
 
 _log = logging.getLogger(__name__)
 
-_RING_DOORBELL_WEBRTC_CLOSE_VERSIONS = frozenset({"0.9.14"})
-_RING_DOORBELL_SPEAKER_VERSIONS = frozenset({"0.9.14"})
 _VALIDATED_INTERCOM_VIDEO_KINDS = frozenset({"stickup_cam_mini_v3"})
 _SPEAKER_STATE_ATTRIBUTE = "_halo_camera_speaker_activated"
 
@@ -47,7 +47,7 @@ def supports_ring_camera_intercom(device) -> bool:
         version = importlib_metadata.version("ring-doorbell")
     except importlib_metadata.PackageNotFoundError:
         return False
-    if version not in _RING_DOORBELL_SPEAKER_VERSIONS:
+    if version != VALIDATED["ring-doorbell"]:
         return False
     try:
         kind = getattr(device, "kind", None)
@@ -77,7 +77,7 @@ async def activate_ring_camera_speaker(
         version = importlib_metadata.version("ring-doorbell")
     except importlib_metadata.PackageNotFoundError:
         version = "not-installed"
-    if version not in _RING_DOORBELL_SPEAKER_VERSIONS:
+    if version != VALIDATED["ring-doorbell"]:
         raise RingSpeakerControlError(
             f"ring-doorbell {version} is not validated for camera speaker control"
         )
@@ -128,41 +128,26 @@ async def activate_ring_camera_speaker(
     return True
 
 
+@checked_adapter(Adapter.CLOSE, "ring-doorbell")
 def patch_ring_doorbell_webrtc_close() -> bool:
     """Prevent ring-doorbell's reader task from awaiting itself on a Ring close."""
-    try:
-        version = importlib_metadata.version("ring-doorbell")
-    except importlib_metadata.PackageNotFoundError:
-        _log.debug("Could not apply ring-doorbell WebRTC close patch: package not installed")
-        return False
-
-    if version not in _RING_DOORBELL_WEBRTC_CLOSE_VERSIONS:
-        _log.debug(
-            "Skipping ring-doorbell WebRTC close patch for unvalidated version %s",
-            version,
-        )
-        return False
-
     from ring_doorbell.webrtcstream import RingWebRtcStream
 
     if getattr(RingWebRtcStream, "_halo_reader_self_await_patch_applied", False):
         return True
 
-    original_close = RingWebRtcStream._close
+    original_close = getattr(RingWebRtcStream, "_close", None)
     code = getattr(original_close, "__code__", None)
     names = set(getattr(code, "co_names", ()))
     varnames = tuple(getattr(code, "co_varnames", ()))
     required_names = {"_on_close_callback", "done", "read_task", "websocket"}
     if (
-        code is None
+        not inspect.iscoroutinefunction(original_close)
+        or code is None
+        or code.co_kwonlyargcount != 1
         or not required_names.issubset(names)
         or varnames[:2] != ("self", "closed_by_self")
     ):
-        _log.warning(
-            "ring-doorbell %s WebRTC close contract changed; "
-            "natural stream renewal cleanup is unpatched",
-            version,
-        )
         return False
 
     @functools.wraps(original_close)
@@ -177,7 +162,8 @@ def patch_ring_doorbell_webrtc_close() -> bool:
     return True
 
 
-def patch_aiortc_h264() -> None:
+@checked_adapter(Adapter.CODECS, "aiortc", "av")
+def patch_aiortc_h264() -> bool:
     """Monkey-patch aiortc for H264 and RTP receiver compatibility with Ring cameras.
 
     Four patches are applied at module import time so they take effect before
@@ -230,9 +216,20 @@ def patch_aiortc_h264() -> None:
 
         from halo_gtk.receive_video import install_video_receiver_patch
 
-        # Validate the private contract before changing any of these patches.
-        if not install_video_receiver_patch():
-            return
+        # Validate both decoder hooks before changing the receiver or SDP.
+        init = getattr(H264Decoder.__init__, "__code__", None)
+        decode = getattr(getattr(H264Decoder, "decode", None), "__code__", None)
+        if (
+            init is None
+            or init.co_argcount != 1
+            or "codec" not in init.co_names
+            or decode is None
+            or decode.co_argcount != 2
+            or not {"Packet", "codec", "decode", "VIDEO_TIME_BASE"}.issubset(decode.co_names)
+            or not isinstance(CODECS.get("video"), list)
+            or not install_video_receiver_patch()
+        ):
+            return False
 
         # --- Patch 2: add H264 codec variants to the SDP offer ---
         existing_h264 = {
@@ -313,9 +310,9 @@ def patch_aiortc_h264() -> None:
             H264Decoder._halo_quiet_decode_patch_applied = True
             _log.debug("Applied H264 decoder warning throttle")
 
-        _log.debug("aiortc H264/RTP patches applied")
-    except Exception as exc:
-        _log.debug("Could not apply aiortc compatibility patches: %s", exc)
+        return True
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
 
 
 patch_aiortc_h264()

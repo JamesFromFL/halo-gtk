@@ -22,7 +22,7 @@ and a Ring account with access to the devices you want to use. Recording
 availability and control permissions depend on the device, account, region,
 subscription, and Ring service behavior.
 
-The project is currently version **0.1.0 Alpha**. Ring's interfaces are private
+The project is currently on the **0.2.0 development series**. Ring's interfaces are private
 and can change. Keep the official Ring app or keypad available for setup,
 account management, and critical security workflows. Halo is not an emergency
 monitoring service.
@@ -65,8 +65,8 @@ Choose one installation profile:
 
 | Profile | Best fit | Important behavior |
 | --- | --- | --- |
-| Checkout installation | Straightforward current-user installation | The launcher uses the checkout's `.venv`; keep the checkout at the same path. |
-| Managed installation | Staged updates and local code rollback | Each release has its own environment; activation waits for affected Halo instances to close. |
+| Managed installation | Recommended for everyday use | Each release has its own environment. Updates are staged and can be rolled back. |
+| Checkout installation | Development and trying local edits | The launcher uses the checkout's `.venv`. Keep the checkout at the same path. |
 | Experimental Flatpak | Trying the bundled GNOME 50 runtime | Local x86_64 build, separate sandbox data, and no host login-startup integration. |
 
 ### Arch Linux prerequisites
@@ -91,32 +91,24 @@ uv --version
 The reported version must be `0.11.24`. The project pin keeps dependency and
 artifact behavior consistent with the lockfile.
 
-### Checkout installation
+Run native installers as your normal user. For either native profile, start
+with a local checkout. Skip this step if you already have one.
 
 ```sh
 git clone https://github.com/JamesFromFL/halo-gtk
 cd halo-gtk
-./scripts/install.sh
-halo-gtk
 ```
 
-Run the installer as your normal user. It checks the lockfile, stops a matching
-Halo instance launched from this checkout, creates or reuses `.venv` with
-system site-packages, and installs frozen production dependencies. It then
-validates the native runtime and installs the launcher, desktop entry, icons,
-and GSettings schema in your user directories.
-
-This profile updates the environment in place; it does not provide managed
-rollback. Keep the checkout where it was installed. If you move it, rerun its
-installer to update the launcher. If your shell cannot find `halo-gtk`, use
+Both profiles install the `halo-gtk` launcher. If your shell cannot find it, use
 `$HOME/.local/bin/halo-gtk` or add `$HOME/.local/bin` to your `PATH`.
 
 ### Managed installation
 
-From a local checkout with the same prerequisites:
+For staged releases and local rollback, run the following commands.
 
 ```sh
 ./scripts/install.sh --managed
+halo-gtk
 ```
 
 To migrate an existing checkout launcher, first close Halo, then explicitly
@@ -138,6 +130,21 @@ the app with `halo-gtk`. Each release needs space for its source, environment,
 assets, logs, and dependency cache. See the
 [managed installation guide](staged-install-design.md) for staging, recovery,
 custom paths, process leases, and the precise rollback boundary.
+
+### Checkout installation
+
+```sh
+./scripts/install.sh
+halo-gtk
+```
+
+This profile runs the source in the checkout, including local edits. Each
+install builds a fresh production environment with system site packages,
+checks the lockfile, Python imports, desktop runtime and schema, then replaces
+the checkout's `.venv`. Store any custom development environment separately.
+The installer publishes the launcher, desktop entry, icons, and GSettings
+schema in your user directories. Keep the checkout where it was installed.
+After moving it, rerun its installer to update the launcher.
 
 ### Experimental Flatpak
 
@@ -174,10 +181,18 @@ From the original checkout:
 ./scripts/update.sh
 ```
 
-The script requires a clean worktree, pulls with fast-forward only, and reruns
-the installer. Commit or stash work you want to keep before updating; do not
-discard local changes just to bypass the check. Close active viewing sessions
-before an update because the default installer stops the matching checkout app.
+The script requires a clean, tracked branch. Commit or stash your changes
+first. It fetches the upstream revision and tests a fast-forward update in a
+temporary checkout and desktop profile. Only after those checks pass does
+it request a normal exit from this checkout's Halo instance. Halo allows up
+to 30 seconds for current media saves, then closes streams during shutdown.
+If the app remains busy, runs on a different desktop, or predates the update
+action, let saves finish, close Halo normally and retry.
+
+If final installation fails, the installer attempts to restore the previous
+environment and checkout revision. A branch switch or new edits prevent
+automatic revision recovery. This development profile has no persistent
+rollback history. Use managed releases for that.
 
 To remove its desktop integration:
 

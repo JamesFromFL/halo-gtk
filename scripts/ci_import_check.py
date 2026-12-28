@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import importlib
 import pkgutil
+import tarfile
+import tomllib
 from importlib import metadata, resources
 from pathlib import Path
 
@@ -15,6 +17,7 @@ _PACKAGE_ICON_FILES = (Path("assets") / "icons" / "apps" / "io.github.JamesFromF
 _SOURCE_REQUIRED_FILES = (
     Path("data/io.github.JamesFromFL.HaloGtk.desktop"),
     Path("data/io.github.JamesFromFL.HaloGtk.gschema.xml"),
+    Path("data/io.github.JamesFromFL.HaloGtk.metainfo.xml"),
     Path("data/icons/hicolor/32x32/apps/io.github.JamesFromFL.HaloGtk.png"),
     Path("data/icons/hicolor/48x48/apps/io.github.JamesFromFL.HaloGtk.png"),
     Path("data/icons/hicolor/64x64/apps/io.github.JamesFromFL.HaloGtk.png"),
@@ -67,11 +70,36 @@ def _validate_installed_package(package) -> None:
         raise SystemExit("Installed wheel does not expose the halo-gtk console script")
 
     installed_version = metadata.version("halo-gtk")
+    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    if installed_version != project["project"]["version"]:
+        raise SystemExit("Wheel version does not match the project")
     if installed_version != package.APP_VERSION:
         raise SystemExit(
             f"Application version {package.APP_VERSION!r} does not match wheel "
             f"version {installed_version!r}"
         )
+
+
+def _validate_sdist(path: Path, version: str) -> None:
+    """Check the same source archive uv used to build the wheel, without extraction."""
+    prefix = f"halo_gtk-{version}/"
+    expected = (
+        Path("LICENSE"),
+        Path("README.md"),
+        Path("pyproject.toml"),
+        Path("uv.lock"),
+        Path("src/halo_gtk/__main__.py"),
+        *_SOURCE_REQUIRED_FILES,
+    )
+    with tarfile.open(path, "r:gz") as archive:
+        files = {member.name for member in archive if member.isfile()}
+        for item in expected:
+            name = prefix + item.as_posix()
+            if name not in files:
+                raise SystemExit(f"Source archive missing {item}")
+            with archive.extractfile(name) as source:
+                if source.read() != (REPO_ROOT / item).read_bytes():
+                    raise SystemExit(f"Source archive differs from checkout at {item}")
 
 
 def main() -> None:
@@ -81,6 +109,7 @@ def main() -> None:
         action="store_true",
         help="validate package data and metadata from an installed wheel",
     )
+    parser.add_argument("--sdist", type=Path, help="compare source archive with the checkout")
     args = parser.parse_args()
 
     package = _import_package_modules()
@@ -88,6 +117,8 @@ def main() -> None:
         _validate_installed_package(package)
     else:
         _validate_source_files()
+    if args.sdist:
+        _validate_sdist(args.sdist, package.APP_VERSION)
 
 
 if __name__ == "__main__":

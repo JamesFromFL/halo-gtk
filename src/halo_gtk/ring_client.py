@@ -45,12 +45,12 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from datetime import datetime
 from functools import partial, wraps
 from typing import Any
 
-from halo_gtk import account_recovery
+from halo_gtk import account_recovery, push_listener
 from halo_gtk.alarm.events import MAX_PENDING_EVENTS, AlarmEventBuffer, AlarmEventReducer
 from halo_gtk.alarm.models import (
     AlarmAccountSnapshot,
@@ -71,6 +71,7 @@ from halo_gtk.alarm.provider import (
 )
 from halo_gtk.alarm.rest import DEVICES_ENDPOINT, LOCATIONS_ENDPOINT
 from halo_gtk.alarm.rest import RingAlarmRestGateway as _RingAlarmRestGateway
+from halo_gtk.camera_history import CameraHistoryPage, read_camera_page
 from halo_gtk.camera_privacy import (
     CAMERA_FAMILIES,
     CameraPrivacy,
@@ -84,11 +85,34 @@ from halo_gtk.light_groups_client import LightGroupsClientState
 from halo_gtk.lighting_actions import LightingActions
 from halo_gtk.local_alarm_history import LocalAlarmHistory, LocalHistoryError
 from halo_gtk.preview import CachedSnapshot, PreviewManager
+from halo_gtk.push_listener import (
+    LISTENER_CONNECTED as LISTENER_CONNECTED,
+)
+from halo_gtk.push_listener import (
+    LISTENER_CONNECTING as LISTENER_CONNECTING,
+)
+from halo_gtk.push_listener import (
+    LISTENER_DEGRADED as LISTENER_DEGRADED,
+)
+from halo_gtk.push_listener import (
+    LISTENER_OFFLINE as LISTENER_OFFLINE,
+)
 from halo_gtk.ring_events import (
     RecentCameraActivity,
     camera_event,
     event_field,
-    normalized_event_kind,
+)
+from halo_gtk.sdk_compat import (
+    ALARM_HUB_FAMILIES as _ALARM_HUB_FAMILIES,
+)
+from halo_gtk.sdk_compat import (
+    REFRESH_WRITES as _REFRESH_WRITES,
+)
+from halo_gtk.sdk_compat import (
+    install_device_inventory_refresh as _install_device_inventory_refresh,
+)
+from halo_gtk.sdk_compat import (
+    install_serialized_auth_refresh as _install_serialized_auth_refresh,
 )
 from halo_gtk.secret_store import (
     clear_ring_account_email,
@@ -104,6 +128,7 @@ from halo_gtk.secret_store import (
     valid_history_profile,
     validate_ring_event_credentials,
 )
+from halo_gtk.session_ownership import SessionSupersededError, SignInAttempt, owns_generation
 from halo_gtk.snapshot_http import authenticated_snapshot_url
 from halo_gtk.snapshot_http import snapshot_bytes as _bounded_snapshot_bytes
 
@@ -122,33 +147,17 @@ _credential_worker = concurrent.futures.ThreadPoolExecutor(
     max_workers=1, thread_name_prefix="halo-credentials"
 )
 
-# ring-doorbell invokes its token updater synchronously. During refresh the
-# callback only queues the write. The enclosing coroutine waits for durability.
-_REFRESH_WRITES: ContextVar[list[concurrent.futures.Future] | None] = ContextVar(
-    "refresh_writes", default=None
-)
-
 _APP_USER_AGENT = "android:com.ringapp"
 _DEFAULT_CALL_TIMEOUT = 90
-_HISTORY_RAW_LIMIT = 50
-_HISTORY_CONCURRENCY = 3
-_HISTORY_PAGE_TIMEOUT = 24.0
-_HISTORY_CAMERA_TIMEOUT = 8.0
 _PREVIEW_CALL_TIMEOUT = 15
-_LISTENER_STOP_TIMEOUT = 4
 _ALARM_STOP_TIMEOUT = 4
 _ASYNC_CLOSE_TIMEOUT = 5
 _LOOP_JOIN_TIMEOUT = 5
 _LOOP_START_TIMEOUT = 5
 _DEVICE_REFRESH_TTL = 8
-_LISTENER_MONITOR_INTERVAL = 2
-_LISTENER_START_TIMEOUT = 35
-_LISTENER_CONNECT_TIMEOUT = 30
-_LISTENER_RECONNECT_MIN = 5
-_LISTENER_RECONNECT_MAX = 120
+
 _RING_LOCATIONS_ENDPOINT = "https://api.ring.com/devices/v1/locations"
 _ALARM_LOCATION_DISCOVERY_TIMEOUT = 10
-_ALARM_HUB_FAMILIES = frozenset({"base_stations", "beams_bridges"})
 _LOCAL_HISTORY_ACCESS_TTL = 300
 _LOCAL_HISTORY_WORKERS = threading.BoundedSemaphore(2)
 _PREVIEW_CALL_SLOTS = threading.BoundedSemaphore(2)
@@ -211,145 +220,8 @@ def _bounded_preview(method):
 # Real-time event-listener connection state, surfaced to the UI for an
 # "events offline / reconnecting" indicator. Module-level so subscribers survive
 # the client being recreated on re-login.
-LISTENER_CONNECTING = "connecting"
-LISTENER_CONNECTED = "connected"
-LISTENER_DEGRADED = "degraded"
-LISTENER_OFFLINE = "offline"
-
 _listener_state = LISTENER_OFFLINE
 _connection_callbacks: list = []
-
-
-@dataclass
-class CameraHistoryPage:
-    devices: list
-    events: list[dict[str, Any]] = field(default_factory=list)
-    cursors: dict[int, int] = field(default_factory=dict)
-    exhausted: set[int] = field(default_factory=set)
-    failed: set[int] = field(default_factory=set)
-
-
-class SessionSupersededError(RuntimeError):
-    """Raised when a newer login or logout invalidates session work."""
-
-
-class SignInAttempt:
-    """Dismissal is allowed up to admission of the final keyring write."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._cancelled = False
-        self._committing = False
-
-    def cancel(self) -> bool:
-        with self._lock:
-            if self._committing:
-                return False
-            self._cancelled = True
-            return True
-
-    def cancelled(self) -> bool:
-        with self._lock:
-            return self._cancelled
-
-    def admit(self) -> bool:
-        with self._lock:
-            if self._cancelled:
-                return False
-            self._committing = True
-            return True
-
-
-def _install_serialized_auth_refresh(auth) -> None:
-    """Serialize token rotation and deduplicate stale in-flight request refreshes."""
-    if getattr(auth, "_halo_refresh_serialized", False):
-        return
-
-    original_refresh = getattr(auth, "async_refresh_tokens", None)
-    if not callable(original_refresh):
-        return
-    refresh_lock = asyncio.Lock()
-    completed_refreshes = 0
-    last_result = None
-    request_refresh_generation: ContextVar[int | None] = ContextVar(
-        "ring_request_refresh_generation",
-        default=None,
-    )
-
-    @contextlib.contextmanager
-    def request_scope():
-        """Capture the token generation before either SDK or bounded image I/O."""
-        token = request_refresh_generation.set(completed_refreshes)
-        try:
-            yield
-        finally:
-            request_refresh_generation.reset(token)
-
-    async def serialized_refresh():
-        nonlocal completed_refreshes, last_result
-        observed_refreshes = completed_refreshes
-        request_generation = request_refresh_generation.get()
-        async with refresh_lock:
-            if request_generation is not None and completed_refreshes != request_generation:
-                return last_result
-            if completed_refreshes != observed_refreshes:
-                return last_result
-            writes = []
-            scope = _REFRESH_WRITES.set(writes)
-            try:
-                result = await original_refresh()
-            finally:
-                _REFRESH_WRITES.reset(scope)
-            for write in writes:
-                # The SDK already rotated the token. Cancelling an HTTP request
-                # must not cancel the queued save, including during shutdown.
-                pending = asyncio.wrap_future(write)
-                try:
-                    await asyncio.shield(pending)
-                except asyncio.CancelledError:
-                    pending.add_done_callback(_report_detached_save)
-                    raise
-            last_result = result
-            completed_refreshes += 1
-            return last_result
-
-    auth.async_refresh_tokens = serialized_refresh
-    auth._halo_auth_request_scope = request_scope
-    original_query = getattr(auth, "async_query", None)
-    if callable(original_query):
-
-        async def generation_tracked_query(*args, **kwargs):
-            with request_scope():
-                return await original_query(*args, **kwargs)
-
-        auth.async_query = generation_tracked_query
-    auth._halo_refresh_serialized = True
-
-
-def _install_device_inventory_refresh(ring) -> None:
-    """Reconcile the pinned SDK collection before each group discovery."""
-    if getattr(ring, "_halo_inventory_refresh_installed", False):
-        return
-    update_devices = getattr(ring, "async_update_devices", None)
-    if not callable(update_devices) or not hasattr(ring, "_devices"):
-        return
-
-    async def refresh_devices():
-        from ring_doorbell.const import DEVICES_ENDPOINT as SDK_DEVICES_ENDPOINT
-
-        # Keep the original hub rows. SDK indexing by ID loses malformed
-        # collections and can silently collapse two rows with the same ID.
-        response = await ring.async_query(SDK_DEVICES_ENDPOINT)
-        raw = response.json()
-        ring._halo_alarm_hubs = {
-            family: raw[family] for family in _ALARM_HUB_FAMILIES if family in raw
-        }
-        from halo_gtk.inventory import reconcile_inventory
-
-        reconcile_inventory(ring, raw)
-
-    ring.async_update_devices = refresh_devices
-    ring._halo_inventory_refresh_installed = True
 
 
 # ---------------------------------------------------------------------------
@@ -392,6 +264,18 @@ def _persist_token(client: RingClient, token: dict) -> None:
         _save_token(token)
 
 
+def _prepare_ring(auth):
+    """Require both account adapters before starting any sign-in I/O."""
+    from ring_doorbell import Ring
+
+    if not _install_serialized_auth_refresh(auth):
+        raise RuntimeError("Incompatible Ring sign-in component. Update or reinstall Halo.")
+    ring = Ring(auth)
+    if not _install_device_inventory_refresh(ring):
+        raise RuntimeError("Incompatible Ring device component. Update or reinstall Halo.")
+    return ring
+
+
 def _save_token_for_client(client: RingClient, generation: int, token: dict) -> None:
     def persist():
         if not _is_active_client_generation(client, generation):
@@ -404,11 +288,6 @@ def _save_token_for_client(client: RingClient, generation: int, token: dict) -> 
         write.result()
     else:
         writes.append(write)
-
-
-def _report_detached_save(future) -> None:
-    if not future.cancelled() and (error := future.exception()) is not None:
-        _log.warning("A cancelled refresh could not save the token (%s)", type(error).__name__)
 
 
 def _publish_session_candidate(
@@ -572,14 +451,8 @@ def remove_connection_state_callback(callback) -> None:
 
 def _is_active_client_generation(client: RingClient, generation: int | None) -> bool:
     """Return whether *client* still owns *generation* of the global session."""
-    if generation is None:
-        return False
     with _session_lock:
-        return (
-            _client is client
-            and _active_client_generation == generation
-            and client._published_generation == generation
-        )
+        return owns_generation(_client, _active_client_generation, client, generation)
 
 
 def _set_listener_state(
@@ -995,7 +868,7 @@ class RingClient:
             raise SessionSupersededError("The Ring session changed during refresh")
 
     async def _async_authenticate(self, username: str, password: str, otp_code: str | None) -> None:
-        from ring_doorbell import Auth, Ring
+        from ring_doorbell import Auth
 
         self._authenticated = False
         self._ring = None
@@ -1006,16 +879,14 @@ class RingClient:
         # explicit sign-in.  Pass None for the token so ring-doorbell doesn't
         # try to reuse a stale cached credential.
         auth = Auth(_APP_USER_AGENT, None, self._capture_auth_token)
-        _install_serialized_auth_refresh(auth)
 
         try:
+            ring = _prepare_ring(auth)
             # May raise Requires2FAError or AuthenticationError — let propagate.
             token = await auth.async_fetch_token(username, password, otp_code)
             if self._pending_auth_token is None:
                 self._capture_auth_token(token)
 
-            ring = Ring(auth)
-            _install_device_inventory_refresh(ring)
             _log.debug(
                 "OAuth token obtained — hardware_id=%s user_agent=%s",
                 auth.get_hardware_id(),
@@ -1034,18 +905,16 @@ class RingClient:
             raise
 
     async def _async_authenticate_from_token(self, token: dict) -> None:
-        from ring_doorbell import Auth, Ring
+        from ring_doorbell import Auth
 
         self._authenticated = False
         self._ring = None
         self.camera_privacy.invalidate()
         self._pending_auth_token = None
         auth = Auth(_APP_USER_AGENT, token, self._capture_auth_token)
-        _install_serialized_auth_refresh(auth)
 
         try:
-            ring = Ring(auth)
-            _install_device_inventory_refresh(ring)
+            ring = _prepare_ring(auth)
 
             # A cached token that expired (and whose refresh failed) raises
             # AuthenticationError here — let it propagate so init_client_from_cache()
@@ -1404,7 +1273,8 @@ class RingClient:
                 or self._history_reconcile_pending
             ):
                 return
-            if not _LOCAL_HISTORY_WORKERS.acquire(blocking=False):
+            workers = _LOCAL_HISTORY_WORKERS
+            if not workers.acquire(blocking=False):
                 return
             self._history_reconcile_pending = True
 
@@ -1412,7 +1282,7 @@ class RingClient:
             try:
                 self._reconcile_local_history(snapshot, generation)
             finally:
-                _LOCAL_HISTORY_WORKERS.release()
+                workers.release()
                 with _session_lock, self._alarm_snapshot_lock:
                     self._history_reconcile_pending = False
                     latest = self._alarm_snapshot
@@ -1423,7 +1293,7 @@ class RingClient:
         try:
             threading.Thread(target=worker, daemon=True, name="local-history-cleanup").start()
         except Exception:
-            _LOCAL_HISTORY_WORKERS.release()
+            workers.release()
             with self._alarm_snapshot_lock:
                 self._history_reconcile_pending = False
 
@@ -1510,7 +1380,8 @@ class RingClient:
 
         if action is None:
             return publish(result)
-        if not _LOCAL_HISTORY_WORKERS.acquire(blocking=False):
+        workers = _LOCAL_HISTORY_WORKERS
+        if not workers.acquire(blocking=False):
             return publish(
                 replace(
                     result,
@@ -1529,12 +1400,12 @@ class RingClient:
                 with contextlib.suppress(concurrent.futures.InvalidStateError):
                     future.set_exception(exc)
             finally:
-                _LOCAL_HISTORY_WORKERS.release()
+                workers.release()
 
         try:
             threading.Thread(target=persist, daemon=True, name="local-history-save").start()
         except Exception:
-            _LOCAL_HISTORY_WORKERS.release()
+            workers.release()
             return publish(
                 replace(result, message=result.message + " Local history could not be saved.")
             )
@@ -2327,75 +2198,15 @@ class RingClient:
         enforce_limit: bool = False,
         cancel_event: threading.Event | None = None,
     ) -> CameraHistoryPage:
-        """Read at most one bounded raw page per camera, even for sparse filters.
-
-        The SDK's enforce_limit doubles the request on every miss. Keep the
-        legacy argument for callers but never send it or the filter to Ring.
-        """
-        cameras = [
-            device
-            for device in self.all_devices
-            if getattr(device, "family", None) in CAMERA_FAMILIES
-        ]
-        page = CameraHistoryPage(cameras)
-        if device_ids is not None:
-            page.exhausted.update(device_ids - {device.id for device in cameras})
-        slots = asyncio.Semaphore(_HISTORY_CONCURRENCY)
-        raw_limit = max(1, min(limit, _HISTORY_RAW_LIMIT))
-        wanted = normalized_event_kind(kind) if kind else None
-
-        def cancelled():
-            return self._stop_event.is_set() or (cancel_event is not None and cancel_event.is_set())
-
-        async def read_camera(device):
-            device_id = device.id
-            cursor = older_than.get(device_id) if isinstance(older_than, dict) else older_than
-            kwargs = {"limit": raw_limit}
-            if cursor is not None:
-                kwargs["older_than"] = cursor
-            try:
-                async with slots:
-                    if cancelled():
-                        return
-                    async with asyncio.timeout(_HISTORY_CAMERA_TIMEOUT):
-                        raw = await device.async_history(**kwargs)
-                rows = raw[:raw_limit]
-                oldest = min((int(event["id"]) for event in rows), default=None)
-                matched = [
-                    dict(event, _device=device)
-                    for event in rows
-                    if wanted is None or normalized_event_kind(event) == wanted
-                ]
-            except Exception as exc:
-                page.failed.add(device_id)
-                _log.debug("Camera history fetch failed (%s)", type(exc).__name__)
-                return
-            page.events.extend(matched)
-            if oldest is None or (cursor is not None and oldest >= cursor):
-                page.exhausted.add(device_id)
-            else:
-                page.cursors[device_id] = oldest
-
-        # A slow camera cannot discard results from its peers. Cancel outstanding
-        # calls, including semaphore waiters, on navigation or the page deadline.
-        async with asyncio.TaskGroup() as group:
-            requests = {
-                group.create_task(read_camera(device)): device.id
-                for device in cameras
-                if device_ids is None or device.id in device_ids
-            }
-            pending = set(requests)
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + _HISTORY_PAGE_TIMEOUT
-            while pending:
-                remaining = deadline - loop.time()
-                if cancelled() or remaining <= 0:
-                    for task in pending:
-                        task.cancel()
-                        page.failed.add(requests[task])
-                    break
-                _, pending = await asyncio.wait(pending, timeout=min(remaining, 0.1))
-        return page
+        return await read_camera_page(
+            self.all_devices,
+            self._stop_event,
+            limit,
+            kind=kind,
+            older_than=older_than,
+            device_ids=device_ids,
+            cancel_event=cancel_event,
+        )
 
     def recording_target_current(self, device, generation: int) -> bool:
         """Only the selected account can act on its recordings or local archive."""
@@ -2711,7 +2522,9 @@ class RingClient:
         self._listener_future = None
 
         self._wait_for_background_future(alarm_future, _ALARM_STOP_TIMEOUT, "Ring Alarm")
-        self._wait_for_background_future(listener_future, _LISTENER_STOP_TIMEOUT, "FCM listener")
+        self._wait_for_background_future(
+            listener_future, push_listener.STOP_TIMEOUT, "FCM listener"
+        )
 
         # Hold the loop lock so a concurrent _ensure_loop() can't race the
         # teardown (read/replace self._loop/_loop_thread) and spawn an orphan loop.
@@ -2824,140 +2637,13 @@ class RingClient:
             await self._close_auth(ring.auth)
 
     async def _async_listen(self) -> None:
-        from ring_doorbell import RingEventListener, RingEventListenerConfig
-
-        from halo_gtk.fcm_compat import install_fcm_header_compatibility
-
-        install_fcm_header_compatibility()
-        # Let the SDK retry briefly within one connection. Halo owns longer
-        # outages so backoff never grows inside an invisible SDK retry loop.
-        config = RingEventListenerConfig.default_config()
-
-        await asyncio.wrap_future(_credential_worker.submit(self._load_owned_event_credentials))
-        backoff = _LISTENER_RECONNECT_MIN
-        while not self._stop_event.is_set():
-            generation, listener_revision, credentials = self._event_listener_context()
-            listener = RingEventListener(
-                self._ring,
-                credentials=credentials,
-                credentials_updated_callback=partial(
-                    self._on_event_credentials_updated,
-                    generation=generation,
-                    listener_revision=listener_revision,
-                ),
-                config=config,
-            )
-            listener.add_notification_callback(
-                partial(self._on_listener_event, generation, listener_revision)
-            )
-            self._set_owned_listener_state(LISTENER_CONNECTING)
-            connected = False
-            try:
-                async with asyncio.timeout(_LISTENER_START_TIMEOUT):
-                    started = await listener.start()
-                if started:
-                    _log.debug("Ring subscribed; waiting for the push receiver")
-                    connected = await self._monitor_push_listener(listener)
-            except Exception as exc:
-                _log.warning("Ring push listener attempt failed (%s)", type(exc).__name__)
-            finally:
-                self._retire_event_listener_revision(listener_revision)
-                self._set_owned_listener_state(LISTENER_OFFLINE)
-                await self._stop_push_listener(listener)
-                _log.info("FCM event listener stopped")
-
-            if not self._stop_event.is_set():
-                if connected:
-                    backoff = _LISTENER_RECONNECT_MIN
-                await self._sleep_or_stop(backoff)
-                backoff = min(backoff * 2, _LISTENER_RECONNECT_MAX)
-
-    @staticmethod
-    async def _stop_push_listener(listener) -> None:
-        # The pinned SDK cancels its tasks in stop() without awaiting them.
-        # Drain the old receiver before moving on to a replacement.
-        receiver = getattr(listener, "_receiver", None)
-        tasks = list(getattr(receiver, "tasks", ()))
-        refresh = getattr(listener, "session_refresh_task", None)
-        if refresh is not None:
-            tasks.append(refresh)
-        try:
-            async with asyncio.timeout(_LISTENER_STOP_TIMEOUT):
-                await listener.stop()
-        except Exception as exc:
-            _log.debug("FCM listener shutdown failed (%s)", type(exc).__name__)
-        finally:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            if tasks:
-                done, _ = await asyncio.wait(tasks, timeout=_LISTENER_STOP_TIMEOUT)
-                for task in done:
-                    if not task.cancelled():
-                        task.exception()
+        await push_listener.listen(self, _credential_worker, privacy_time)
 
     def _on_listener_event(self, generation, revision, event) -> None:
         if self._event_listener_revision == revision and _is_active_client_generation(
             self, generation
         ):
             self._on_ring_event(event)
-
-    async def _monitor_push_listener(self, listener) -> bool:
-        # The pinned SDK starts a one-shot renewal. Take ownership before it
-        # issues a competing check-in; keep the existing receiver and callbacks.
-        sdk_refresh = listener.session_refresh_task
-        if sdk_refresh is not None:
-            sdk_refresh.cancel()
-            await asyncio.gather(sdk_refresh, return_exceptions=True)
-            listener.session_refresh_task = None
-
-        now = privacy_time()
-        renew_at = now + listener.SESSION_REFRESH_INTERVAL
-        retry = _LISTENER_RECONNECT_MIN
-        connect_deadline = now + _LISTENER_CONNECT_TIMEOUT
-        connected_once = False
-        previous_phase = None
-        while not self._stop_event.is_set():
-            now = privacy_time()
-            receiver = getattr(listener, "_receiver", None)
-            phase = getattr(getattr(receiver, "run_state", None), "name", None)
-            if phase != previous_phase:
-                _log.debug("FCM receiver phase: %s", phase)
-                previous_phase = phase
-            state = self._derive_listener_state(listener)
-            if state == LISTENER_OFFLINE:
-                _log.debug("FCM receiver stopped before listener shutdown")
-                break
-            if phase == "STARTED":
-                if not connected_once:
-                    _log.info("FCM event listener connected")
-                    connected_once = True
-                connect_deadline = now + _LISTENER_CONNECT_TIMEOUT
-            elif now >= connect_deadline:
-                _log.warning("FCM receiver did not connect before its deadline (%s)", phase)
-                break
-            self._set_owned_listener_state(state)
-            if now >= renew_at or (
-                listener.subscribed is not True and retry == _LISTENER_RECONNECT_MIN
-            ):
-                self._set_owned_listener_state(LISTENER_DEGRADED)
-                listener.subscribed = False
-                try:
-                    async with asyncio.timeout(30):
-                        await self._ring.async_create_session()
-                        await listener.add_subscription_to_ring(listener.fcm_token)
-                except Exception as exc:
-                    _log.warning("Ring push subscription renewal failed (%s)", type(exc).__name__)
-                    listener.subscribed = False
-                if listener.subscribed is True:
-                    renew_at = privacy_time() + listener.SESSION_REFRESH_INTERVAL
-                    retry = _LISTENER_RECONNECT_MIN
-                else:
-                    renew_at = privacy_time() + retry
-                    retry = min(retry * 2, _LISTENER_RECONNECT_MAX)
-                self._set_owned_listener_state(self._derive_listener_state(listener))
-            await self._sleep_or_stop(_LISTENER_MONITOR_INTERVAL)
-        return connected_once
 
     def _load_owned_event_credentials(self) -> None:
         generation = self._published_generation
@@ -3051,18 +2737,7 @@ class RingClient:
             await asyncio.sleep(0.5)
             elapsed += 0.5
 
-    @staticmethod
-    def _derive_listener_state(listener) -> str:
-        receiver = getattr(listener, "_receiver", None)
-        run_state = getattr(receiver, "run_state", None)
-        name = getattr(run_state, "name", None)
-        if name in {"STOPPING", "STOPPED"} or any(
-            task.done() for task in getattr(receiver, "tasks", ())
-        ):
-            return LISTENER_OFFLINE
-        if name is None or getattr(listener, "subscribed", None) is not True:
-            return LISTENER_DEGRADED
-        return LISTENER_CONNECTED if name == "STARTED" else LISTENER_CONNECTING
+    _derive_listener_state = staticmethod(push_listener.listener_state)
 
     def _on_alarm_snapshot(self, snapshot: AlarmAccountSnapshot) -> None:
         """Receive an Alarm snapshot on the asyncio thread and marshal it to GTK."""

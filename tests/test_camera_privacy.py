@@ -663,7 +663,7 @@ async def test_sign_in_and_receipts_are_independent_of_dings_and_groups(monkeypa
         async_close=AsyncMock(),
     )
     monkeypatch.setattr(ring_doorbell, "Auth", lambda *_: auth)
-    monkeypatch.setattr(ring_doorbell, "Ring", FakeRing)
+    monkeypatch.setattr(ring_client, "_prepare_ring", FakeRing)
     if cached:
         await asyncio.wait_for(client._async_authenticate_from_token({}), 1)
     else:

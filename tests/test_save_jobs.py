@@ -68,10 +68,12 @@ def test_commit_wins_cancellation_and_reports_success(manager, tmp_path):
     job = manager.submit(object(), "one", "Saving", operation)
     try:
         assert committing.wait(2)
+        assert manager.has_pending()
         assert job.cancel() is False
     finally:
         finish.set()
     wait_until(lambda: job.state == "succeeded")
+    assert not manager.has_pending()
     assert destination.read_text() == "complete"
 
 
@@ -288,3 +290,31 @@ def test_repeated_shutdown_drains_awaited_cleanup_without_cancelling_it_again():
         assert manager._loop.is_closed()
     finally:
         manager.shutdown(wait=True)
+
+
+def test_installer_quit_waits_for_all_media_saves_and_expires(monkeypatch):
+    from types import SimpleNamespace
+
+    from halo_gtk import app, save_jobs
+
+    callbacks, exits = [], []
+    session = SimpleNamespace(history=True, live=True)
+    monkeypatch.setattr(
+        save_jobs, "get_manager", lambda: SimpleNamespace(has_pending=lambda: session.history)
+    )
+    monkeypatch.setattr(app.GLib, "timeout_add", lambda delay, callback: callbacks.append(callback))
+    window = SimpleNamespace(live_screenshot_pending=lambda: session.live)
+    application = SimpleNamespace(
+        _quitting=False, get_main_window=lambda: window, request_quit=lambda: exits.append(True)
+    )
+    now = app.GLib.get_monotonic_time()
+    for deadline in (now - 1, now + 30_000_000):
+        app.RingApplication._quit_for_update(application, None, app.GLib.Variant("x", deadline))
+    assert not exits and len(callbacks) == 1
+    check = callbacks.pop()
+    assert check()
+    session.history = False
+    assert check()
+    session.live = False
+    assert not check()
+    assert exits == [True]

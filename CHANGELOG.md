@@ -6,7 +6,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-This section tracks the work toward Halo GTK's first tagged release.
+The current development build is `0.2.0.dev0`. See the
+[desktop refresh checks](doc/refresh-validation.md) for test results and
+the remaining hardware checks.
 
 ### Added
 - Optional account-bound local Alarm history with Off/7-day/30-day retention,
@@ -69,6 +71,17 @@ This section tracks the work toward Halo GTK's first tagged release.
 - Automated lint, test, dependency-audit, schema, desktop-file, and installed-wheel checks.
 
 ### Changed
+- New Favorites, camera names, layouts and per-device notification rules now
+  follow the signed-in account. Open **Settings → Earlier Favorites** to
+  find older clips. Review device rules and monitoring selections after updating.
+- Camera selection and playback are separate. Activity reuses visible rows
+  and cancels superseded lookups when you move between recordings.
+- Checkout updates test the new revision in a temporary profile before asking
+  Halo to finish saves and close. Managed releases remain the recommended
+  way to keep a rollback option.
+- Diagnostics report the compatibility of each Ring, push and media adapter.
+  Package checks cover both supported Python endpoints, installed imports,
+  desktop metadata, the tray icon and checksums.
 - Camera lighting displays pending, accepted, reported and unconfirmed outcomes
   from fresh Ring observations, with available native motion-timer information.
 - Dependency auditing retains the full scanner report and checks exact package

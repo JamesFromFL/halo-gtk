@@ -94,6 +94,10 @@ class SaveJobManager:
         self._startup_timer: threading.Timer | None = None
         self._worker_thread: threading.Thread | None = None
 
+    def has_pending(self) -> bool:
+        with self._lock:
+            return bool(self._jobs)
+
     def submit(
         self,
         owner,

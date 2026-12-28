@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import logging
 import os
+from functools import cache
+from importlib.resources import files
 
 import gi
 
@@ -57,6 +59,7 @@ _SNI_XML = """
     <property name="Status" type="s" access="read"/>
     <property name="WindowId" type="i" access="read"/>
     <property name="IconName" type="s" access="read"/>
+    <property name="IconPixmap" type="a(iiay)" access="read"/>
     <property name="IconThemePath" type="s" access="read"/>
     <property name="AttentionIconName" type="s" access="read"/>
     <property name="AttentionMovieName" type="s" access="read"/>
@@ -130,6 +133,25 @@ _SNI_INTERFACE_INFO = Gio.DBusNodeInfo.new_for_xml(_SNI_XML).interfaces[0]
 _DBUSMENU_INTERFACE_INFO = Gio.DBusNodeInfo.new_for_xml(_DBUSMENU_XML).interfaces[0]
 
 
+@cache
+def _icon_pixmap() -> GLib.Variant:
+    # Managed installs have no global theme entry. Some hosts also lack
+    # Flatpak's export directory in their icon search path. SNI takes ARGB
+    # in network byte order, independent of the machine's native byte order.
+    from PIL import Image
+
+    try:
+        icon = files("halo_gtk").joinpath("assets", "icons", "apps", f"{APP_ID}.png")
+        with icon.open("rb") as data, Image.open(data) as source:
+            rgba = source.convert("RGBA").resize((32, 32), Image.Resampling.LANCZOS)
+            red, green, blue, alpha = rgba.split()
+            pixels = Image.merge("RGBA", (alpha, red, green, blue)).tobytes()
+        return GLib.Variant("a(iiay)", [(32, 32, pixels)])
+    except OSError:
+        _log.debug("Tray artwork unavailable, using the theme icon")
+        return GLib.Variant("a(iiay)", [])
+
+
 class SystemTray:
     """Register a minimal tray icon through the StatusNotifierItem protocol."""
 
@@ -143,7 +165,8 @@ class SystemTray:
         self._ownership_generation = 0
         self._watcher_signal_id: int | None = None
         self._retry_source_id: int | None = None
-        self._item_bus_name = f"org.kde.StatusNotifierItem-{os.getpid()}-Halo"
+        self._retry_delay = 2
+        self._item_bus_name = f"{APP_ID}.StatusNotifierItem.p{os.getpid()}"
         self._enabled = False
         self._registered_with_watcher = False
         self._setup_pending = False
@@ -241,7 +264,10 @@ class SystemTray:
         if not self._current_attempt(generation):
             return
         if not available:
-            self._registration_failed(generation)
+            # The owner signal was subscribed before NameHasOwner. Stay
+            # dormant on desktops without a tray, even for a whole session.
+            self._invalidate_attempt()
+            self._cancel_retry()
             return
         try:
             connection.call(
@@ -274,6 +300,7 @@ class SystemTray:
         self._cancel_attempt_timeout()
         self._registered_with_watcher = True
         self._cancel_retry()
+        self._retry_delay = 2
         _log.info("StatusNotifier tray icon registered")
 
     def _registration_failed(self, generation: int, error=None) -> None:
@@ -292,6 +319,7 @@ class SystemTray:
         self._enabled = False
         self._invalidate_attempt()
         self._cancel_retry()
+        self._retry_delay = 2
         self._release_connection()
 
     def _invalidate_attempt(self) -> None:
@@ -439,18 +467,16 @@ class SystemTray:
         if not self._enabled:
             return
         self._invalidate_attempt()
+        self._cancel_retry()
+        self._retry_delay = 2
         if new_owner:
-            # Watcher reappeared — retry now, but cancel any pending timeout retry
-            # first so its orphaned source can't fire a duplicate setup() later.
-            self._cancel_retry()
             self.setup()
-        else:
-            self._schedule_retry()
 
     def _schedule_retry(self) -> None:
         if not self._enabled or self._retry_source_id is not None:
             return
-        self._retry_source_id = GLib.timeout_add_seconds(2, self._retry_setup)
+        self._retry_source_id = GLib.timeout_add_seconds(self._retry_delay, self._retry_setup)
+        self._retry_delay = min(60, self._retry_delay * 2)
 
     def _cancel_retry(self) -> None:
         if self._retry_source_id is None:
@@ -480,6 +506,8 @@ class SystemTray:
         invocation.return_value(None)
 
     def _on_get_property(self, connection, sender, object_path, interface_name, property_name):
+        if property_name == "IconPixmap":
+            return _icon_pixmap()
         values = {
             "Category": GLib.Variant("s", "ApplicationStatus"),
             "Id": GLib.Variant("s", "halo-gtk"),

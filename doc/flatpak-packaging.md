@@ -60,11 +60,13 @@ includes app distribution metadata and installs all locked dependencies under
 
 ## Packaging CI
 
-The Flatpak qualification workflow builds on changes to the manifests, dependency
-generator, lock, package metadata, desktop assets, smoke script, or workflow.
-It also runs for version tags and manual dispatches. Each run installs the GNOME
-50 SDK and Platform in a temporary installation, builds the package, exports a
-local repository, installs from it, and runs `scripts/ci_flatpak_smoke.sh`.
+The Flatpak qualification workflow builds on changes to the application source,
+manifests, dependency generator, lock, package metadata, desktop assets, smoke
+scripts or workflow. It also runs weekly, on version tags and on manual dispatch.
+Each run installs the GNOME 50 SDK and Platform in a temporary installation,
+builds a single-file bundle, installs it and runs `scripts/ci_flatpak_smoke.sh`.
+After successful checks, the workflow keeps the tested bundle, commit identity
+and SHA-256 checksums together as a CI artifact for 14 days.
 
 The installed smoke opens Halo on a private GTK Broadway display, imports the
 packaged Python modules, checks the GSettings schema and GStreamer factories,
@@ -72,7 +74,10 @@ checks that diagnostics report the installed Flatpak deployment commit, and
 renders a generated 160 × 90 frame through `gtk4paintablesink`. It disables
 the app’s network, session bus, host display, host filesystems, and audio access.
 The missing session bus exercises Halo’s symbolic logo fallback and signed-out
-startup.
+startup. A second check starts a private session bus with a test tray host. It
+verifies the installed tray registers under Halo’s namespace, supplies icon
+artwork and registers again after a host restart. No changes to desktop bus
+permissions are needed.
 
 ## Runtime evidence
 

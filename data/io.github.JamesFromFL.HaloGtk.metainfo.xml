@@ -5,7 +5,7 @@
   <summary>Your Ring cameras and home security on the Linux desktop</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
-  <developer id="io.github.JamesFromFL"><name>JamesFromFL</name></developer>
+  <developer id="io.github.jamesfromfl"><name>JamesFromFL</name></developer>
   <description>
     <p>See your cameras, review events and manage supported Ring devices in a
     native GTK interface that fits your Linux desktop.</p>
@@ -23,5 +23,17 @@
   <url type="homepage">https://github.com/JamesFromFL/halo-gtk</url>
   <url type="bugtracker">https://github.com/JamesFromFL/halo-gtk/issues</url>
   <provides><binary>halo-gtk</binary></provides>
+  <releases>
+    <release version="0.2.0.dev0" type="development" date="2026-12-28">
+      <description>
+        <p>Browse all cameras, choose live streams and review recordings in Activity.</p>
+        <ul>
+          <li>Recover interrupted sign-ins and check connection status.</li>
+          <li>Keep saved recordings and preferences separate for each Ring account.</li>
+          <li>Check supported sensors, lights, Chimes and Alarm devices.</li>
+        </ul>
+      </description>
+    </release>
+  </releases>
   <content_rating type="oars-1.1" />
 </component>

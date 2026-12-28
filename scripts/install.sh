@@ -15,6 +15,10 @@ BIN_DIR="$HOME/.local/bin"
 DESKTOP_DIR="$DATA_HOME/applications"
 ICON_THEME_DIR="$DATA_HOME/icons/hicolor"
 SCHEMA_DIR="$DATA_HOME/glib-2.0/schemas"
+STAGE=""
+ENVIRONMENT=""
+# The installer owns only this checkout's runtime, even from another activated venv.
+unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
 
 log() {
   printf '%s\n' "$*"
@@ -32,7 +36,7 @@ require_gi_namespace() {
   local version="$2"
   local package_hint="$3"
 
-  if ! "$REPO_ROOT/.venv/bin/python" -c "import gi; gi.require_version('$namespace', '$version'); repo = __import__('gi.repository', fromlist=['$namespace']); getattr(repo, '$namespace')" >/dev/null 2>&1; then
+  if ! "$ENVIRONMENT/bin/python" -I -c "import gi; gi.require_version('$namespace', '$version'); repo = __import__('gi.repository', fromlist=['$namespace']); getattr(repo, '$namespace')" >/dev/null 2>&1; then
     printf 'Missing required GI namespace: %s-%s\n' "$namespace" "$version" >&2
     printf 'Install the system package first: %s\n' "$package_hint" >&2
     exit 1
@@ -40,7 +44,7 @@ require_gi_namespace() {
 }
 
 require_adw_version() {
-  if ! "$REPO_ROOT/.venv/bin/python" -c "import gi; gi.require_version('Adw', '1'); from gi.repository import Adw; raise SystemExit(0 if (Adw.get_major_version(), Adw.get_minor_version()) >= (1, 5) else 1)" >/dev/null 2>&1; then
+  if ! "$ENVIRONMENT/bin/python" -I -c "import gi; gi.require_version('Adw', '1'); from gi.repository import Adw; raise SystemExit(0 if (Adw.get_major_version(), Adw.get_minor_version()) >= (1, 5) else 1)" >/dev/null 2>&1; then
     printf 'Halo requires libadwaita 1.5 or newer.\n' >&2
     printf 'Upgrade the system libadwaita package before installing Halo.\n' >&2
     exit 1
@@ -51,7 +55,7 @@ require_gst_element() {
   local element="$1"
   local package_hint="$2"
 
-  if ! "$REPO_ROOT/.venv/bin/python" -c "import gi; gi.require_version('Gst', '1.0'); from gi.repository import Gst; Gst.init(None); raise SystemExit(0 if Gst.ElementFactory.find('$element') else 1)" >/dev/null 2>&1; then
+  if ! "$ENVIRONMENT/bin/python" -I -c "import gi; gi.require_version('Gst', '1.0'); from gi.repository import Gst; Gst.init(None); raise SystemExit(0 if Gst.ElementFactory.find('$element') else 1)" >/dev/null 2>&1; then
     printf 'Missing required GStreamer element: %s\n' "$element" >&2
     printf 'Install the system package first: %s\n' "$package_hint" >&2
     exit 1
@@ -63,7 +67,7 @@ require_any_gst_element() {
   shift
   local elements="$*"
 
-  if ! "$REPO_ROOT/.venv/bin/python" -c "import gi; gi.require_version('Gst', '1.0'); from gi.repository import Gst; Gst.init(None); raise SystemExit(0 if any(Gst.ElementFactory.find(name) for name in '$elements'.split()) else 1)" >/dev/null 2>&1; then
+  if ! "$ENVIRONMENT/bin/python" -I -c "import gi; gi.require_version('Gst', '1.0'); from gi.repository import Gst; Gst.init(None); raise SystemExit(0 if any(Gst.ElementFactory.find(name) for name in '$elements'.split()) else 1)" >/dev/null 2>&1; then
     printf 'Missing required GStreamer audio sink (tried: %s)\n' "$elements" >&2
     printf 'Install the system package first: %s\n' "$package_hint" >&2
     exit 1
@@ -141,20 +145,43 @@ validate_runtime() {
     pulsesink pipewiresink autoaudiosink
 }
 
-ensure_venv() {
-  if [ ! -x "$REPO_ROOT/.venv/bin/python" ]; then
-    log "Creating virtual environment with system site packages"
-    uv venv --system-site-packages "$REPO_ROOT/.venv"
-    return
+finish_install() {
+  local result=$?
+  trap - EXIT
+  if [[ -z "$STAGE" ]]; then
+    exit "$result"
+  fi
+  if ((result != 0)) && [[ -d "$STAGE/previous" ]]; then
+    # Keep the backup if restoring fails. Never overwrite another environment.
+    if [[ -e "$REPO_ROOT/.venv" && ! -e "$ENVIRONMENT" ]]; then
+      mv -T "$REPO_ROOT/.venv" "$ENVIRONMENT"
+    fi
+    if [[ -e "$REPO_ROOT/.venv" ]] || ! mv -T "$STAGE/previous" "$REPO_ROOT/.venv"; then
+      printf 'Restore the previous environment from %s\n' "$STAGE/previous" >&2
+      exit 1
+    fi
+  fi
+  rm -rf -- "$STAGE"
+  exit "$result"
+}
+
+prepare_environment() {
+  if [[ -L "$REPO_ROOT/.venv" ]] || {
+    [[ -e "$REPO_ROOT/.venv" ]] && [[ ! -f "$REPO_ROOT/.venv/pyvenv.cfg" ]]
+  }; then
+    printf '%s\n' "Refusing to replace an unrecognized or linked .venv." >&2
+    exit 1
   fi
 
-  if "$REPO_ROOT/.venv/bin/python" -c "import gi" >/dev/null 2>&1; then
-    log "Using existing virtual environment"
-    return
-  fi
-
-  log "Recreating virtual environment with system site packages"
-  uv venv --system-site-packages --clear "$REPO_ROOT/.venv"
+  STAGE=$(mktemp -d "$REPO_ROOT/.halo-install.XXXXXXXX")
+  trap finish_install EXIT
+  ENVIRONMENT="$STAGE/candidate"
+  export UV_PROJECT_ENVIRONMENT="$ENVIRONMENT"
+  uv venv --system-site-packages --relocatable "$ENVIRONMENT"
+  uv --project "$REPO_ROOT" sync --frozen --no-dev
+  validate_runtime
+  "$ENVIRONMENT/bin/python" -I "$REPO_ROOT/scripts/ci_import_check.py"
+  glib-compile-schemas --strict --dry-run "$REPO_ROOT/data"
 }
 
 main() {
@@ -169,14 +196,16 @@ main() {
   log "Checking locked dependency graph"
   uv --project "$REPO_ROOT" lock --check
 
+  require_command glib-compile-schemas
+  log "Preparing and validating a replacement environment"
+  prepare_environment
+
   stop_running_app
-  ensure_venv
-
-  log "Installing Python dependencies"
-  uv --project "$REPO_ROOT" sync --frozen --no-dev
-
-  log "Validating desktop runtime"
-  validate_runtime
+  if [[ -d "$REPO_ROOT/.venv" ]]; then
+    mv -T "$REPO_ROOT/.venv" "$STAGE/previous"
+  fi
+  mv -T "$ENVIRONMENT" "$REPO_ROOT/.venv"
+  "$REPO_ROOT/.venv/bin/python" -I "$REPO_ROOT/scripts/ci_import_check.py"
 
   log "Installing desktop launcher and assets"
   install_launcher

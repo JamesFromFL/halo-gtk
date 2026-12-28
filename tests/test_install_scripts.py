@@ -119,11 +119,16 @@ if len(sys.argv) > 1 and sys.argv[1] == "venv":
     assert not (tmp_path / "relative-xdg").exists()
     assert schema.is_file()
     assert icon.is_file()
-    assert uv_log.read_text(encoding="utf-8").splitlines() == [
+    calls = uv_log.read_text(encoding="utf-8").splitlines()
+    assert calls[1].startswith(
+        f"venv --system-site-packages --relocatable {checkout}/.halo-install."
+    )
+    assert calls[1].endswith("/candidate")
+    assert [calls[0], *calls[2:]] == [
         f"--project {checkout} lock --check",
-        f"venv --system-site-packages {checkout}/.venv",
         f"--project {checkout} sync --frozen --no-dev",
     ]
+    assert not list(checkout.glob(".halo-install.*"))
 
     preserved = home / ".config/halo-gtk/settings.json"
     preserved.parent.mkdir(parents=True)
@@ -186,3 +191,104 @@ def test_installer_validates_live_media_runtime_contract():
         assert f"require_gst_element {element} " in installer
 
     assert "pulsesink pipewiresink autoaudiosink" in installer
+
+
+@pytest.mark.parametrize("failure", ["dependency", "activation", "after-swap", None])
+def test_staged_checkout_upgrade_and_failure_recovery(tmp_path, failure):
+    """Use only local Git, disposable desktop paths and a deterministic fake uv."""
+    remote = tmp_path / "upstream"
+    checkout = tmp_path / "development checkout"
+    home = tmp_path / "test home"
+    tools = tmp_path / "tools"
+    home.mkdir()
+    tools.mkdir()
+    remote.mkdir()
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "PATH": f"{tools}:{os.environ['PATH']}",
+        "XDG_CACHE_HOME": str(home / "cache"),
+        "XDG_CONFIG_HOME": str(home / "config"),
+        "XDG_DATA_HOME": str(home / "data"),
+        "XDG_STATE_HOME": str(home / "state"),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "CHECKOUT": str(checkout),
+        "UV_CACHE_DIR": str(tmp_path / "uv-cache"),
+        "UV_PROJECT_ENVIRONMENT": str(tmp_path / "unrelated-environment"),
+    }
+
+    def git(repository, *args):
+        return subprocess.check_output(
+            ["git", "-C", repository, *args], text=True, env=env, timeout=10
+        ).strip()
+
+    git(remote, "init", "-q")
+    git(remote, "config", "user.email", "test@example.invalid")
+    git(remote, "config", "user.name", "Checkout fixture")
+    for name in ["scripts", "data"]:
+        shutil.copytree(
+            REPO_ROOT / name,
+            remote / name,
+            ignore=shutil.ignore_patterns("__pycache__", "gschemas.compiled"),
+        )
+    shutil.copyfile(REPO_ROOT / ".gitignore", remote / ".gitignore")
+    source = remote / "src/halo_gtk"
+    source.mkdir(parents=True)
+    shutil.copyfile(REPO_ROOT / "src/halo_gtk/desktop_entry.py", source / "desktop_entry.py")
+    (remote / "payload").write_text("old")
+    git(remote, "add", ".")
+    git(remote, "commit", "-qm", "Synthetic checkout")
+    git(tmp_path, "clone", "-q", str(remote), str(checkout))
+    original = git(checkout, "rev-parse", "HEAD")
+    _write_executable(
+        tools / "uv",
+        r"""#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+failure = os.environ.get("FAILURE")
+checkout = Path(os.environ["CHECKOUT"])
+if sys.argv[1] == "venv":
+    env = Path(sys.argv[-1])
+    assert str(env) == os.environ["UV_PROJECT_ENVIRONMENT"]
+    (env / "bin").mkdir(parents=True)
+    (env / "pyvenv.cfg").touch()
+    py = env / "bin/python"
+    py.write_text('#!/bin/sh\nif [ "$FAILURE" = "after-swap" ] && '
+                  '[ "$0" = "$CHECKOUT/.venv/bin/python" ]; then exit 1; fi\nexit 0\n')
+    py.chmod(0o755)
+elif "sync" in sys.argv:
+    project = Path(sys.argv[2])
+    if failure == "dependency" or (failure == "activation" and project == checkout):
+        sys.exit("Cannot install a missing dependency")
+    launcher = Path(os.environ["UV_PROJECT_ENVIRONMENT"]) / "bin/halo-gtk"
+    launcher.write_text("#!/bin/sh\necho " + (project / "payload").read_text() + "\n")
+    launcher.chmod(0o755)
+""",
+    )
+    subprocess.run([checkout / "scripts/install.sh"], env=env, check=True, timeout=20)
+    launcher = home / ".local/bin/halo-gtk"
+    before = launcher.read_bytes()
+    assert subprocess.check_output([launcher], env=env) == b"old\n"
+    for build in ("flatpak-build", "flatpak-repo", ".flatpak-builder"):
+        (checkout / build).mkdir()
+        (checkout / build / "build-output").touch()
+    assert not git(checkout, "status", "--porcelain")
+    (remote / "payload").write_text("new")
+    git(remote, "commit", "-qam", "Synthetic upgrade")
+    if failure:
+        env["FAILURE"] = failure
+    result = subprocess.run(
+        [checkout / "scripts/update.sh"], env=env, capture_output=True, text=True, timeout=25
+    )
+    assert bool(result.returncode) == bool(failure), result.stderr
+    expected = original if failure else git(remote, "rev-parse", "HEAD")
+    assert git(checkout, "rev-parse", "HEAD") == expected
+    assert launcher.read_bytes() == before
+    assert subprocess.check_output([launcher], env=env) == (b"old\n" if failure else b"new\n")
+    if failure == "dependency":
+        assert "Fast-forward" not in result.stdout
+    if failure in {"activation", "after-swap"}:
+        assert "Restored the previous checkout" in result.stderr
+    assert not list(checkout.glob(".halo-install.*"))
+    assert not (tmp_path / "unrelated-environment").exists()

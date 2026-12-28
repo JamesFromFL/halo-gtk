@@ -1,8 +1,10 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
 
 permissions:
@@ -115,6 +117,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
+      fail-fast: false
       matrix:
         python: ["3.11", "3.14"]
     steps:
@@ -127,7 +130,15 @@ jobs:
       - name: Check the supported Python endpoints
         run: |
           .venv/bin/python -m compileall -q src scripts
-          .venv/bin/pytest -q -p no:cacheprovider tests/test_alarm_models.py tests/test_log_redaction.py tests/test_alarm_protocol.py
+          .venv/bin/pytest -q -p no:cacheprovider \
+            tests/test_alarm_models.py tests/test_log_redaction.py \
+            tests/test_alarm_protocol.py tests/test_alarm_commands.py \
+            tests/test_alarm_history.py tests/test_ring_alarm_service.py \
+            tests/test_ring_alarm_transport.py tests/test_chime_rest.py \
+            tests/test_chime_service.py tests/test_intercom_rest.py \
+            tests/test_light_groups_rest.py tests/test_ring_events.py \
+            tests/test_inventory_privacy.py tests/test_fcm_compat.py \
+            tests/test_mdns_compatibility.py tests/test_sdk_compat.py
 
   package:
     runs-on: ubuntu-latest
@@ -143,7 +154,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            desktop-file-utils \
+            appstream dbus-daemon desktop-file-utils \
             gir1.2-adw-1 \
             gir1.2-gdkpixbuf-2.0 \
             gir1.2-gst-plugins-base-1.0 \
@@ -162,6 +173,7 @@ jobs:
       - run: .venv/bin/python scripts/ci_import_check.py
       - run: .venv/bin/python -m compileall -q src tests scripts
       - run: glib-compile-schemas --strict --dry-run data
+      - run: appstreamcli validate --no-net data/io.github.JamesFromFL.HaloGtk.metainfo.xml
       - run: desktop-file-validate data/io.github.JamesFromFL.HaloGtk.desktop
       - name: Build artifacts
         run: uv build --out-dir dist
@@ -185,9 +197,23 @@ jobs:
             --no-deps \
             dist/*.whl
           uv pip check --python /tmp/halo-artifact-venv/bin/python
-          /tmp/halo-artifact-venv/bin/python scripts/ci_import_check.py --installed
+          /tmp/halo-artifact-venv/bin/python scripts/ci_import_check.py --installed --sdist dist/*.tar.gz
+          /tmp/halo-artifact-venv/bin/halo-gtk --help
+          /tmp/halo-artifact-venv/bin/python scripts/ci_tray_smoke.py
       - name: Record artifact identity
         run: |
-          printf 'commit=%s\n' "$GITHUB_SHA" > dist/BUILD-INFO
-          sha256sum dist/*.whl dist/*.tar.gz > dist/SHA256SUMS
-          cat dist/BUILD-INFO dist/SHA256SUMS
+          cd dist
+          printf 'commit=%s\n' "$GITHUB_SHA" > BUILD-INFO
+          sha256sum *.whl *.tar.gz BUILD-INFO > SHA256SUMS
+          sha256sum --check SHA256SUMS
+      - name: Retain tested wheel, source archive and checksums
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: halo-python-${{ github.sha }}
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/BUILD-INFO
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14

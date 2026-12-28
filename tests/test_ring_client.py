@@ -354,6 +354,7 @@ async def test_explicit_auth_closes_auth_when_two_factor_is_required(monkeypatch
             self.closed = True
 
     monkeypatch.setattr(ring_doorbell, "Auth", FakeAuth)
+    monkeypatch.setattr(ring_client, "_prepare_ring", lambda _auth: None)
 
     client = RingClient()
     with pytest.raises(Requires2FAError):
@@ -397,7 +398,7 @@ async def test_explicit_auth_persists_token_after_account_validation(monkeypatch
             return _FakeDevices([])
 
     monkeypatch.setattr(ring_doorbell, "Auth", FakeAuth)
-    monkeypatch.setattr(ring_doorbell, "Ring", FakeRing)
+    monkeypatch.setattr(ring_client, "_prepare_ring", FakeRing)
     monkeypatch.setattr(ring_client, "_save_token", saved_tokens.append)
 
     client = RingClient()
@@ -438,7 +439,7 @@ async def test_explicit_auth_closes_auth_when_account_validation_fails(monkeypat
             raise RuntimeError("account data unavailable")
 
     monkeypatch.setattr(ring_doorbell, "Auth", FakeAuth)
-    monkeypatch.setattr(ring_doorbell, "Ring", FakeRing)
+    monkeypatch.setattr(ring_client, "_prepare_ring", FakeRing)
     monkeypatch.setattr(ring_client, "_save_token", lambda _token: None)
 
     client = RingClient()
@@ -484,7 +485,7 @@ async def test_explicit_auth_closes_auth_when_token_persistence_fails(monkeypatc
         raise RuntimeError("secret storage unavailable")
 
     monkeypatch.setattr(ring_doorbell, "Auth", FakeAuth)
-    monkeypatch.setattr(ring_doorbell, "Ring", FakeRing)
+    monkeypatch.setattr(ring_client, "_prepare_ring", FakeRing)
     monkeypatch.setattr(ring_client, "_save_token", reject_token)
 
     client = RingClient()
@@ -516,7 +517,7 @@ async def test_cached_auth_closes_auth_when_account_validation_fails(monkeypatch
             raise AuthenticationError("expired") from InvalidGrantError()
 
     monkeypatch.setattr(ring_doorbell, "Auth", FakeAuth)
-    monkeypatch.setattr(ring_doorbell, "Ring", FakeRing)
+    monkeypatch.setattr(ring_client, "_prepare_ring", FakeRing)
 
     client = RingClient()
     with pytest.raises(AuthenticationError):
@@ -1385,3 +1386,31 @@ async def test_recording_decode_does_not_block_asyncio_progress(monkeypatch):
     while not decode_task.done():
         await asyncio.sleep(0.001)
     assert await decode_task == b"decoded-frame"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [True, False])
+@pytest.mark.parametrize("boundary", ["credentials", "inventory"])
+async def test_sdk_break_stops_sign_in_before_account_io(monkeypatch, cached, boundary):
+    auth = ring_doorbell.Auth("fixture")
+    auth.async_close = AsyncMock()
+    auth.async_fetch_token = AsyncMock()
+    query = auth.async_query = AsyncMock()
+    monkeypatch.setattr(ring_doorbell, "Auth", lambda *_args: auth)
+    if boundary == "credentials":
+        monkeypatch.setattr(auth, "async_refresh_tokens", None)
+    else:
+        monkeypatch.setattr(ring_doorbell.Ring, "async_update_devices", None)
+    client = RingClient()
+    client._async_read_devices = AsyncMock()
+    with pytest.raises(RuntimeError, match="Incompatible Ring"):
+        if cached:
+            await client._async_authenticate_from_token({})
+        else:
+            await client._async_authenticate("fixture", "fixture", None)
+    auth.async_close.assert_awaited_once()
+    auth.async_fetch_token.assert_not_awaited()
+    query.assert_not_awaited()
+    client._async_read_devices.assert_not_awaited()
+    assert not client.is_authenticated
+    assert client._pending_auth_token is None

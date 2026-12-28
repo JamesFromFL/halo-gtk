@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import functools
 import inspect
-import logging
 import time
 from collections import deque
 
@@ -18,7 +17,7 @@ import aiortc
 from aiortc.jitterbuffer import JitterBuffer, JitterFrame
 from aiortc.rtcrtpreceiver import RTCRtpReceiver
 
-_log = logging.getLogger(__name__)
+from halo_gtk.sdk_compat import VALIDATED, Adapter, checked_adapter
 
 PACKET_CAPACITY = 512
 MAX_BUFFER_BYTES = 1024 * 1024  # payload plus aiortc's depayloaded copy
@@ -413,17 +412,17 @@ class VideoJitterBuffer:
         return self._h264.snapshot() if self._kind == "video/h264" else None
 
 
+@checked_adapter(Adapter.ASSEMBLY, "aiortc")
 def install_video_receiver_patch() -> bool:
     """Replace only the pinned receiver's video assembly boundary."""
-    if aiortc.__version__ != "1.15.0":
-        _log.warning("H.264 receive assembly is not validated for aiortc %s", aiortc.__version__)
+    if getattr(aiortc, "__version__", None) != VALIDATED["aiortc"]:
         return False
     if getattr(RTCRtpReceiver, "_halo_h264_assembly_patch_applied", False):
         return True
 
     original_init = RTCRtpReceiver.__init__
     init_code = getattr(original_init, "__code__", None)
-    handler = RTCRtpReceiver._handle_rtp_packet
+    handler = getattr(RTCRtpReceiver, "_handle_rtp_packet", None)
     handler_code = getattr(handler, "__code__", None)
     if (
         init_code is None
@@ -444,7 +443,6 @@ def install_video_receiver_patch() -> bool:
             "_send_rtcp_pli",
         }.issubset(handler_code.co_names)
     ):
-        _log.warning("aiortc 1.15.0 receiver contract changed; video assembly is unpatched")
         return False
 
     @functools.wraps(original_init)

@@ -259,3 +259,26 @@ async def test_cancel_halo_startup_closes_real_peer_without_ring(monkeypatch):
     assert resources.cleanup_started
     assert resources.pc.connectionState == "closed"
     assert closed == ["fake"]
+
+
+def test_sdk_health_in_diagnostics_uses_only_observed_statuses(monkeypatch):
+    from halo_gtk import diagnostics, sdk_compat
+
+    monkeypatch.setattr(sdk_compat, "_health", {})
+    assert ring_media.patch_aiortc_h264()
+    assert ring_media.patch_ring_doorbell_webrtc_close()
+    report = diagnostics._diagnostics_text()
+    assert "Adapter H.264 receiver: loaded" in report
+    assert "Adapter H.264 codecs: loaded" in report
+    assert "Adapter Ring WebRTC cleanup: loaded" in report
+    assert "Adapter Push headers: not attempted" in report
+    assert "firebase-messaging: 0.4.5" in report
+    assert "ring-doorbell: 0.9.14" in report
+
+    # A changed decoder must leave the receiver and SDP alone. The report
+    # must reflect the failed attempt, without reapplying patches on export.
+    before = tuple(CODECS["video"])
+    monkeypatch.setattr(H264Decoder, "decode", lambda self, frame: [])
+    assert not ring_media.patch_aiortc_h264()
+    assert "Adapter H.264 codecs: contract mismatch" in diagnostics._diagnostics_text()
+    assert tuple(CODECS["video"]) == before

@@ -229,7 +229,7 @@ def test_selecting_an_event_stops_the_previous_recording_before_requesting_url(m
         _update_event_details=lambda _event: calls.append("details"),
         _nav_split=SimpleNamespace(set_show_content=lambda _value: None),
         _on_title_change=None,
-        _load_and_play=lambda *_args: None,
+        _playback_reads=history_page.LatestRead("play"),
     )
     monkeypatch.setattr(
         history_page.threading,

@@ -52,7 +52,7 @@ modules = list(pkgutil.walk_packages(halo_gtk.__path__, halo_gtk.__name__ + ".")
 for module in modules:
     importlib.import_module(module.name)
 assert Path(halo_gtk.__file__).is_relative_to("/app")
-assert importlib.metadata.version("halo-gtk")
+assert importlib.metadata.version("halo-gtk") == halo_gtk.APP_VERSION
 diagnostics = _diagnostics_text([]).splitlines()
 assert "Install profile: Flatpak" in diagnostics
 assert f"Flatpak deployment commit: {os.environ['HALO_SMOKE_COMMIT']}" in diagnostics
@@ -92,3 +92,7 @@ assert app.run(["halo-gtk"]) == 0 and result == ["rendered"], result
 print(f"Mapped the installed window, rendered a synthetic frame, and imported {len(modules)} modules")
 PY
 SMOKE
+
+# Keep the unavailable-bus startup check above. A second invocation uses a
+# private watcher to exercise the actual Flatpak session-bus permissions.
+/usr/bin/python3 scripts/ci_tray_smoke.py --flatpak

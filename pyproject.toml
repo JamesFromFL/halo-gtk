@@ -1,6 +1,6 @@
 [project]
 name = "halo-gtk"
-version = "0.1.0"
+version = "0.2.0.dev0"
 description = "Native GTK4 + libadwaita Linux desktop app for Ring home security"
 authors = [{ name = "JamesFromFL" }]
 license = "GPL-3.0-or-later"
@@ -34,7 +34,8 @@ dependencies = [
     # Live stream frame conversion/padding via PyAV VideoFrame.to_ndarray().
     "numpy>=1.26",
     "Pillow>=13.0.0",
-    # PyAV — first-frame decode from Ring recording URLs for motion-off tiles.
+    # PyAV decodes live video and permitted event previews. Motion-off tiles
+    # reuse an obscured in-memory image without requesting another recording.
     # Validated with aiortc 1.15.0 and the threads=1 RGB conversion API.
     # PyAV 19 requires Python 3.12 and is outside aiortc's supported range.
     "av==17.1.0",

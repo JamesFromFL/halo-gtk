@@ -1,5 +1,9 @@
-"""Async StatusNotifier lifecycle; no session bus is contacted."""
+"""Async StatusNotifier lifecycle, with a private-bus integration check."""
 
+import os
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -130,13 +134,43 @@ def test_async_registration_waits_for_reply_then_cancels_retry(bus):
     assert not bus.scheduler.idles
 
 
-def test_missing_watcher_schedules_one_retry(bus):
+def test_missing_watcher_waits_for_owner_without_polling(bus):
     connection = begin(bus)
+    assert bus.owned[-1][1].startswith(systray.APP_ID + ".")
     connection.reply(0, systray.GLib.Variant("(b)", (False,)))
-    retry = bus.tray._retry_source_id
-    assert retry is not None
-    bus.tray._schedule_retry()
-    assert bus.tray._retry_source_id == retry and len(bus.scheduler.timeouts) == 1
+    assert not bus.scheduler.timeouts and not bus.tray._setup_pending
+    assert bus.tray._watcher_signal_id
+
+
+def test_registration_errors_back_off_with_a_cap_and_reset_after_success(bus):
+    connection = begin(bus)
+    for delay in [2, 4, 8, 16, 32, 60, 60]:
+        connection.reply(-1, RuntimeError("failed"))
+        bus.tray._schedule_retry()
+        assert len(bus.scheduler.timeouts) == 1
+        seconds, callback, args = bus.scheduler.timeouts.pop(bus.tray._retry_source_id)
+        assert seconds == delay
+        callback(*args)
+        bus.scheduler.run_idle()
+    connection.reply(-1, systray.GLib.Variant("(b)", (True,)))
+    connection.reply(-1, systray.GLib.Variant("()", ()))
+    assert bus.tray._retry_delay == 2
+
+
+def test_tray_icon_has_a_packaged_fallback_for_hosts_without_halo_theme(bus):
+    prop = bus.tray._on_get_property(None, None, None, None, "IconPixmap")
+    [(width, height, argb)] = prop.unpack()
+    assert (width, height) == (32, 32)
+    assert len(argb) == width * height * 4
+    assert max(argb[::4]) > 0
+
+
+@pytest.mark.skipif(
+    os.environ.get("HALO_NATIVE_LAYOUT_TESTS") != "1", reason="Requires a private session bus"
+)
+def test_register_icon_and_handle_watcher_restart_on_private_bus():
+    script = Path(__file__).resolve().parents[1] / "scripts/ci_tray_smoke.py"
+    subprocess.run([sys.executable, script], check=True, timeout=35)
 
 
 def test_shutdown_cancels_acquisition_and_ignores_late_result(bus):

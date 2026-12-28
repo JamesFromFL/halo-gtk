@@ -1,7 +1,7 @@
 # Halo product screenshots
 
-Captured on 2026-11-16 from the native Halo GTK interface at commit
-`d223dd4`, using an isolated demonstration environment.
+Captured on 2026-12-28 from the native Halo GTK 0.2.0.dev0 interface
+on an isolated GTK display with fictional data.
 
 | Image | View | Dimensions |
 | --- | --- | --- |

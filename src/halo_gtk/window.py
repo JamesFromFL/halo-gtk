@@ -270,7 +270,15 @@ class RingWindow(Adw.ApplicationWindow):
             icon = Gtk.Image(icon_name="camera-video-symbolic", pixel_size=pixel_size)
         else:
             icon = Gtk.Picture(
-                paintable=Gdk.Texture.new_for_pixbuf(pixbuf),
+                paintable=Gdk.MemoryTexture.new(
+                    pixbuf.get_width(),
+                    pixbuf.get_height(),
+                    Gdk.MemoryFormat.R8G8B8A8
+                    if pixbuf.get_has_alpha()
+                    else Gdk.MemoryFormat.R8G8B8,
+                    pixbuf.read_pixel_bytes(),
+                    pixbuf.get_rowstride(),
+                ),
                 content_fit=Gtk.ContentFit.CONTAIN,
                 can_shrink=False,
             )
@@ -597,6 +605,9 @@ class RingWindow(Adw.ApplicationWindow):
         self._dashboard_cameras_page.clear_cached_previews()
         self._cameras_page.clear_cached_previews()
         self._focused_live_page.clear_cached_previews()
+
+    def live_screenshot_pending(self) -> bool:
+        return self._focused_live_page.screenshot_pending
 
     def stop_runtime_streams(self) -> None:
         """Stop any camera stream that could otherwise survive window teardown."""

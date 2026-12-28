@@ -696,7 +696,7 @@ def test_wrappers_managed_branch_precedes_checkout_mutations():
         assert '"${1:-}" == "--managed"' in text
         assert f'managed_install.py" {command}' in text
         if name == "update":
-            assert text.index('managed_install.py" update') < text.index("pull --ff-only")
+            assert text.index('managed_install.py" update') < text.index("git_here fetch")
 
 
 def test_uninstall_does_not_follow_replaced_asset_parent(manager, repository, tmp_path):

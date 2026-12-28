@@ -82,6 +82,7 @@ async def test_push_renews_repeatedly_and_recovers_without_restarting_receiver(m
 
 def active_history_page(client):
     page = history_page.HistoryPage.__new__(history_page.HistoryPage)
+    page._history_reads = history_page.LatestRead("test-activity")
     page._history_client = client
     page._history_request_generation = 1
     page._history_exhausted_device_ids = set()
@@ -119,8 +120,8 @@ def test_failed_history_camera_retries_its_exact_cursor_and_preserves_other_rows
     workers = []
 
     class Worker:
-        def __init__(self, *, target, kwargs, **_):
-            self.target, self.kwargs = target, kwargs
+        def __init__(self, *, target, args, **_):
+            self.target, self.args = target, args
 
         def start(self):
             workers.append(self)
@@ -131,7 +132,7 @@ def test_failed_history_camera_retries_its_exact_cursor_and_preserves_other_rows
     def populate(**kwargs):
         ui._start_history_fetch(**kwargs)
         worker = workers.pop()
-        worker.target(**worker.kwargs)
+        worker.target(*worker.args)
         callback, args = pending.pop()
         callback(*args)
 
@@ -161,19 +162,23 @@ def test_retired_history_worker_cannot_fetch_or_publish_to_replacement(monkeypat
     client.event_history_page.return_value = data
     pending = []
     monkeypatch.setattr(history_page.GLib, "idle_add", lambda cb, *args: pending.append((cb, args)))
-    kwargs = dict(
-        client=client,
-        generation=1,
-        append=False,
-        device_ids=None,
-        backend_kind=None,
-        older_than=None,
-    )
-    ui._fetch_history(**kwargs)
+    workers = []
+
+    def queue(*, target, args, **_):
+        return SimpleNamespace(start=lambda: workers.append(lambda: target(*args)))
+
+    monkeypatch.setattr(history_page.threading, "Thread", queue)
+    ui._start_history_fetch(append=False)
+    workers.pop()()
     account[0] = Mock()
     callback, args = pending.pop()
     callback(*args)
-    ui._fetch_history(**kwargs)
+    account[0] = client
+    ui._start_history_fetch(append=False)
+    account[0] = Mock()
+    workers.pop()()
+    callback, args = pending.pop()
+    callback(*args)
     client.event_history_page.assert_called_once()
     account[0].event_history_page.assert_not_called()
     assert ui._history_seen_keys == set() and not pending
@@ -264,7 +269,7 @@ async def test_stalled_push_receiver_is_replaced_with_bounded_backoff(monkeypatc
             self.stopped = True
 
     async def advance(seconds):
-        if seconds != rc._LISTENER_MONITOR_INTERVAL:
+        if seconds != rc.push_listener._LISTENER_MONITOR_INTERVAL:
             assert states[-1] == rc.LISTENER_OFFLINE
             retries.append(seconds)
         if states[-1] == rc.LISTENER_CONNECTED:
@@ -342,7 +347,9 @@ async def test_sparse_sdk_history_advances_empty_filtered_pages_one_request_at_a
 @pytest.mark.asyncio
 async def test_history_page_timeout_returns_ready_peers_and_cancels_slow_calls(monkeypatch):
     client = rc.RingClient()
-    monkeypatch.setattr(rc, "_HISTORY_PAGE_TIMEOUT", 0.07)
+    from halo_gtk import camera_history
+
+    monkeypatch.setattr(camera_history, "_HISTORY_PAGE_TIMEOUT", 0.07)
     cancelled, active, maximum = [], set(), []
 
     async def history(device_id, **_kwargs):
