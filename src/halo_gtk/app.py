@@ -297,7 +297,10 @@ class RingApplication(Adw.Application):
         quit_action = Gio.SimpleAction.new("quit", None)
         quit_action.connect("activate", lambda *_: self.request_quit())
         self.add_action(quit_action)
-        self.set_accels_for_action("app.quit", ["<primary>q"])
+        from halo_gtk.navigation import ACCELERATORS
+
+        for action, key in ACCELERATORS.items():
+            self.set_accels_for_action(action, [key])
 
         about_action = Gio.SimpleAction.new("about", None)
         about_action.connect("activate", self._on_about)
@@ -337,6 +340,11 @@ class RingApplication(Adw.Application):
         window.present()
 
     def request_quit(self) -> None:
+        for window in self.get_windows():
+            if isinstance(window, SettingsWindow) and window.defer_close_for_messages(
+                self.request_quit
+            ):
+                return
         self._quitting = True
         self.quit()
 

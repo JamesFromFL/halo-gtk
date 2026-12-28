@@ -6,7 +6,8 @@ import pytest
 
 from halo_gtk import devices_page as page_module
 from halo_gtk.chime import ChimeAccountSnapshot
-from halo_gtk.devices_page import DevicesPage, _device_counts
+from halo_gtk.device_index import device_index
+from halo_gtk.devices_page import DevicesPage
 from tests import test_chime_details as detail_tests
 from tests.test_chime_details import Client, Widget, account, device
 
@@ -16,6 +17,9 @@ harness = detail_tests.harness
 class PageHarness:
     def __init__(self, context):
         self._visible = False
+        self._index_owner = None
+        self._device_search = SimpleNamespace(set_text=lambda _: None)
+        self._apply_inventory_filter = lambda: None
         self._dialog = None
         self._chime_rows = []
         self._account_group = Widget()
@@ -31,6 +35,7 @@ class PageHarness:
 
 
 for name in (
+    "_update_index",
     "refresh",
     "on_page_shown",
     "on_page_hidden",
@@ -78,10 +83,14 @@ def test_counts_replace_sdk_chimes_without_altering_other_families():
     sdk = [
         SimpleNamespace(family=family) for family in ("doorbots", "chimes", "chimes", "intercoms")
     ]
-    assert _device_counts(sdk, account(device())) == (3, 1, ["chimes", "doorbots", "intercoms"])
+    assert device_index(sdk, account(device())).counts() == (
+        3,
+        1,
+        ["chimes", "doorbots", "intercoms"],
+    )
     empty = ChimeAccountSnapshot(3, complete=True)
-    assert _device_counts(sdk, empty) == (2, 1, ["doorbots", "intercoms"])
-    assert _device_counts(sdk, ChimeAccountSnapshot(3)) == (
+    assert device_index(sdk, empty).counts() == (2, 1, ["doorbots", "intercoms"])
+    assert device_index(sdk, ChimeAccountSnapshot(3)).counts() == (
         4,
         1,
         ["chimes", "doorbots", "intercoms"],
@@ -95,7 +104,7 @@ def test_valid_empty_then_failed_read_does_not_revive_removed_sdk_chimes():
     failed_after_empty = ChimeAccountSnapshot(
         3, complete=False, devices=(), has_inventory=True, status=ChimeReadStatus.STALE
     )
-    assert _device_counts(sdk, failed_after_empty) == (1, 1, ["doorbots"])
+    assert device_index(sdk, failed_after_empty).counts() == (1, 1, ["doorbots"])
 
 
 def test_unknown_model_remains_activatable_literal_read_only_row(page, harness):
@@ -171,53 +180,151 @@ def test_refresh_failure_shows_safe_error_and_releases_button(page, harness):
     assert "SECRET" not in page._chime_message.label
 
 
-def _filter_page(query="", family="all"):
-    class Row(Widget):
-        def get_title(self):
-            return self.title
+def _filter_page(monkeypatch, query="", family="all"):
+    from tests.test_intercom_details import device as intercom_device
+    from tests.test_intercom_details import snapshot as intercom_snapshot
+    from tests.test_light_group_details import snapshot as lighting
 
-        def get_subtitle(self):
-            return self.subtitle
-
+    monkeypatch.setattr(page_module.Adw, "ActionRow", Widget)
+    monkeypatch.setattr(page_module.Gtk, "Image", Widget)
     page = SimpleNamespace(
         _selected_family=family,
         _device_search=SimpleNamespace(get_text=lambda: query),
+        _account_group=Widget(),
         _search_empty=Widget(),
-        _chime_rows=[Row(title="Hall Chime", subtitle="Chime Pro · Reported online")],
-        _light_rows=[Row(title="Garden lights", subtitle="Group reports Off")],
-        _intercom_rows=[Row(title="Entrance", subtitle="Reported offline")],
+        _index=device_index(
+            [],
+            account(device()),
+            intercom_snapshot(intercom_device(connection="offline")),
+            lighting=lighting(),
+        ),
+        _result_limit=40,
+        _shown_results=(),
+        _result_rows=[],
+        _results=Widget(),
+        _more_results=Widget(),
+        _open_result=lambda *_: None,
     )
+    page._results.set_title = lambda title: setattr(page._results, "title", title)
     page._device_sections = tuple(
-        (key, Widget(), Widget(), rows)
-        for key, rows in (
-            ("chimes", "_chime_rows"),
-            ("lighting", "_light_rows"),
-            ("intercoms", "_intercom_rows"),
-        )
+        (key, Widget(), Widget()) for key in ("chimes", "lighting", "intercoms")
     )
     return page
 
 
-def test_device_search_filters_cached_status_and_names_without_a_client():
-    page = _filter_page("  OFFLINE  ")
+def test_device_search_filters_cached_status_and_names_without_a_client(monkeypatch):
+    page = _filter_page(monkeypatch, "  OFFLINE  ")
     DevicesPage._apply_inventory_filter(page)
-    assert not page._chime_rows[0].visible
-    assert not page._light_rows[0].visible
-    assert page._intercom_rows[0].visible
+    assert len(page._result_rows) == 1 and "Entrance" in page._result_rows[0].title
     assert not page._search_empty.visible
-    assert [group.visible for _, group, _, _ in page._device_sections] == [False, False, True]
+    assert not any(group.visible for _, group, _ in page._device_sections)
 
 
-def test_device_category_keeps_empty_section_refresh_available():
-    page = _filter_page(family="lighting")
-    page._light_rows.clear()
+def test_device_category_keeps_empty_section_refresh_available(monkeypatch):
+    page = _filter_page(monkeypatch, family="lighting")
     DevicesPage._apply_inventory_filter(page)
-    assert [group.visible for _, group, _, _ in page._device_sections] == [False, True, False]
+    assert [group.visible for _, group, _ in page._device_sections] == [False, True, False]
     assert not page._search_empty.visible
 
 
-def test_device_search_respects_selected_family_and_reports_no_matches():
-    page = _filter_page("entrance", "chimes")
+def test_device_search_respects_selected_family_and_reports_no_matches(monkeypatch):
+    page = _filter_page(monkeypatch, "entrance", "chimes")
     DevicesPage._apply_inventory_filter(page)
     assert page._search_empty.visible
-    assert not any(group.visible for _, group, _, _ in page._device_sections)
+    assert not any(group.visible for _, group, _ in page._device_sections)
+
+
+def test_index_covers_all_locations_and_deduplicates_beams(monkeypatch):
+    from halo_gtk.alarm.beams import BeamsLight, BeamsSnapshot
+    from halo_gtk.alarm.models import (
+        AlarmAccountSnapshot,
+        AlarmAssetSnapshot,
+        AlarmDeviceKind,
+        AlarmDeviceSnapshot,
+        AlarmLocationSnapshot,
+        TriState,
+    )
+    from tests.test_intercom_details import device as intercom_device
+    from tests.test_intercom_details import snapshot as intercom_snapshot
+    from tests.test_light_group_details import group, location
+    from tests.test_light_group_details import snapshot as lighting_snapshot
+
+    def sensor(location_id):
+        return AlarmDeviceSnapshot(
+            location_id,
+            "asset",
+            "sensor",
+            name="Door",
+            room="Hall",
+            kind=AlarmDeviceKind.CONTACT_SENSOR,
+            contact=TriState.ACTIVE,
+            epoch=5,
+        )
+
+    light = AlarmDeviceSnapshot("home", "asset", "lamp", name="Porch")
+    locations = tuple(
+        AlarmLocationSnapshot(
+            location_id,
+            name=name,
+            assets=(AlarmAssetSnapshot(location_id, "asset", devices=devices),),
+        )
+        for location_id, name, devices in (
+            ("home", "Home", (sensor("home"), light)),
+            ("work", "Office", (sensor("work"),)),
+        )
+    )
+    alarm = AlarmAccountSnapshot(generation=7, locations=locations)
+    beams = BeamsSnapshot(7, (BeamsLight(light, "Home", None, TriState.ACTIVE, 1, 2),))
+    lighting = lighting_snapshot(
+        location(name="Home"),
+        location(group(location_id="yard"), location_id="yard", name="Garden"),
+    )
+    camera = SimpleNamespace(
+        id=42, location_id="home", family="stickup_cams", model="Floodlight", name="Camera"
+    )
+    monkeypatch.setattr("halo_gtk.device_index.device_names.display_name", lambda _: "Garden view")
+    index = device_index(
+        [
+            camera,
+            SimpleNamespace(family="chimes"),
+            SimpleNamespace(family="other", kind="intercom_handset_audio"),
+        ],
+        account(device(location_id="home")),
+        intercom_snapshot(intercom_device()),
+        alarm=alarm,
+        beams=beams,
+        lighting=lighting,
+    )
+    assert index.counts() == (6, 1, ["beams", "chimes", "intercoms", "security", "stickup_cams"])
+    assert len(index.entries) == 8
+    assert len(list(index.search("hall door", "security"))) == 2
+    (camera_entry,) = index.search("floodlight Garden", "cameras")
+    (sensor_entry,) = index.search("Office Open")
+    assert sensor_entry.target == ("work", "asset", "sensor", 5, 7)
+    assert len(list(index.search("Porch"))) == 1
+    assert next(index.search("Home Chime")).family == "chimes"
+    assert next(index.search("intercom audio")).family == "intercoms"
+    assert next(index.search("Garden lights", "lighting")).target == (5, "yard", 3, "lights", 2)
+    assert next(index.search("porch", "lighting")).family == "beams"
+
+    opened = []
+    client = SimpleNamespace(
+        is_authenticated=True, get_alarm_snapshot=lambda: alarm, get_device_by_id=lambda _: camera
+    )
+    monkeypatch.setattr(page_module, "get_client", lambda: client)
+    row = object()
+    page = SimpleNamespace(
+        _index_owner=client,
+        _result_rows=[row],
+        _visible=True,
+        _on_open_camera=opened.append,
+        _on_open_security=lambda loc, **kw: opened.append((loc, kw)),
+    )
+    DevicesPage._open_result(page, row, camera_entry)
+    DevicesPage._open_result(page, row, sensor_entry)
+    # A reused device ID or location in a different generation cannot be followed.
+    client.get_device_by_id = lambda _: SimpleNamespace(id=42)
+    client.get_alarm_snapshot = lambda: AlarmAccountSnapshot(generation=8, locations=locations)
+    DevicesPage._open_result(page, row, camera_entry)
+    DevicesPage._open_result(page, row, sensor_entry)
+    assert opened == [42, ("work", {"asset_id": "asset", "zid": "sensor"})]

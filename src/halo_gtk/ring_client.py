@@ -84,7 +84,12 @@ from halo_gtk.light_groups_client import LightGroupsClientState
 from halo_gtk.lighting_actions import LightingActions
 from halo_gtk.local_alarm_history import LocalAlarmHistory, LocalHistoryError
 from halo_gtk.preview import CachedSnapshot, PreviewManager
-from halo_gtk.ring_events import camera_event, event_field
+from halo_gtk.ring_events import (
+    RecentCameraActivity,
+    camera_event,
+    event_field,
+    normalized_event_kind,
+)
 from halo_gtk.secret_store import (
     clear_ring_account_email,
     clear_ring_event_credentials,
@@ -125,6 +130,10 @@ _REFRESH_WRITES: ContextVar[list[concurrent.futures.Future] | None] = ContextVar
 
 _APP_USER_AGENT = "android:com.ringapp"
 _DEFAULT_CALL_TIMEOUT = 90
+_HISTORY_RAW_LIMIT = 50
+_HISTORY_CONCURRENCY = 3
+_HISTORY_PAGE_TIMEOUT = 24.0
+_HISTORY_CAMERA_TIMEOUT = 8.0
 _PREVIEW_CALL_TIMEOUT = 15
 _LISTENER_STOP_TIMEOUT = 4
 _ALARM_STOP_TIMEOUT = 4
@@ -589,6 +598,9 @@ def _set_listener_state(
             _client is not expected_client or expected_client._published_generation != generation
         ):
             return
+        activity = getattr(_client, "recent_activity", None)
+        if activity is not None:
+            activity.connection(state == LISTENER_CONNECTED)
         if state == _listener_state:
             return
         _listener_state = state
@@ -831,6 +843,7 @@ class RingClient:
         self._preview_tasks_lock = threading.Lock()
         self._preview_tasks = {}
         self._event_callbacks: list = []
+        self.recent_activity = RecentCameraActivity()
         self._recent_camera_events: OrderedDict[tuple, float] = OrderedDict()
         self._alarm_callbacks: list = []
         self._alarm_snapshot_lock = threading.Lock()
@@ -2289,6 +2302,7 @@ class RingClient:
         older_than: int | dict[int, int] | None = None,
         device_ids: set[int] | None = None,
         enforce_limit: bool = False,
+        cancel_event: threading.Event | None = None,
     ) -> CameraHistoryPage:
         if self._ring is None:
             return CameraHistoryPage([])
@@ -2299,6 +2313,7 @@ class RingClient:
                 older_than=older_than,
                 device_ids=device_ids,
                 enforce_limit=enforce_limit,
+                cancel_event=cancel_event,
             )
         )
 
@@ -2310,33 +2325,76 @@ class RingClient:
         older_than: int | dict[int, int] | None = None,
         device_ids: set[int] | None = None,
         enforce_limit: bool = False,
+        cancel_event: threading.Event | None = None,
     ) -> CameraHistoryPage:
-        page = CameraHistoryPage(self.all_devices)
+        """Read at most one bounded raw page per camera, even for sparse filters.
+
+        The SDK's enforce_limit doubles the request on every miss. Keep the
+        legacy argument for callers but never send it or the filter to Ring.
+        """
+        cameras = [
+            device
+            for device in self.all_devices
+            if getattr(device, "family", None) in CAMERA_FAMILIES
+        ]
+        page = CameraHistoryPage(cameras)
         if device_ids is not None:
-            page.exhausted.update(device_ids - {int(device.id) for device in page.devices})
-        for device in page.devices:
-            device_id = int(device.id)
-            if device_ids is not None and device_id not in device_ids:
-                continue
+            page.exhausted.update(device_ids - {device.id for device in cameras})
+        slots = asyncio.Semaphore(_HISTORY_CONCURRENCY)
+        raw_limit = max(1, min(limit, _HISTORY_RAW_LIMIT))
+        wanted = normalized_event_kind(kind) if kind else None
+
+        def cancelled():
+            return self._stop_event.is_set() or (cancel_event is not None and cancel_event.is_set())
+
+        async def read_camera(device):
+            device_id = device.id
             cursor = older_than.get(device_id) if isinstance(older_than, dict) else older_than
-            kwargs = {"limit": limit, "enforce_limit": enforce_limit}
-            if kind:
-                kwargs["kind"] = kind
-            if cursor:
+            kwargs = {"limit": raw_limit}
+            if cursor is not None:
                 kwargs["older_than"] = cursor
             try:
-                history = await device.async_history(**kwargs)
-                rows = [dict(event, _device=device) for event in history]
+                async with slots:
+                    if cancelled():
+                        return
+                    async with asyncio.timeout(_HISTORY_CAMERA_TIMEOUT):
+                        raw = await device.async_history(**kwargs)
+                rows = raw[:raw_limit]
                 oldest = min((int(event["id"]) for event in rows), default=None)
+                matched = [
+                    dict(event, _device=device)
+                    for event in rows
+                    if wanted is None or normalized_event_kind(event) == wanted
+                ]
             except Exception as exc:
                 page.failed.add(device_id)
                 _log.debug("Camera history fetch failed (%s)", type(exc).__name__)
-                continue
-            page.events.extend(rows)
+                return
+            page.events.extend(matched)
             if oldest is None or (cursor is not None and oldest >= cursor):
                 page.exhausted.add(device_id)
             else:
                 page.cursors[device_id] = oldest
+
+        # A slow camera cannot discard results from its peers. Cancel outstanding
+        # calls, including semaphore waiters, on navigation or the page deadline.
+        async with asyncio.TaskGroup() as group:
+            requests = {
+                group.create_task(read_camera(device)): device.id
+                for device in cameras
+                if device_ids is None or device.id in device_ids
+            }
+            pending = set(requests)
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + _HISTORY_PAGE_TIMEOUT
+            while pending:
+                remaining = deadline - loop.time()
+                if cancelled() or remaining <= 0:
+                    for task in pending:
+                        task.cancel()
+                        page.failed.add(requests[task])
+                    break
+                _, pending = await asyncio.wait(pending, timeout=min(remaining, 0.1))
         return page
 
     def recording_target_current(self, device, generation: int) -> bool:
@@ -2628,6 +2686,7 @@ class RingClient:
         """Stop the listener, close the ring auth session, shut down the loop."""
         with self._loop_lock:
             self._stopped = True
+        self.recent_activity.clear()
         self.camera_privacy.invalidate()
         privacy_future = self._privacy_future
         self._privacy_future = None
@@ -3169,8 +3228,10 @@ class RingClient:
         return False
 
     def _dispatch_event(self, event, target) -> bool:
-        if not _is_active_client_generation(self, target.generation):
-            return False
+        with _session_lock:
+            if self._stopped or not _is_active_client_generation(self, target.generation):
+                return False
+            self.recent_activity.record(event)
         from halo_gtk.notifications import send_ring_notification
 
         send_ring_notification(event, target)

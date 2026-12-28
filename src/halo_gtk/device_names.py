@@ -19,6 +19,11 @@ NICKNAMES_FILE = CONFIG_DIR / "device-nicknames.json"
 _cache_lock = threading.Lock()
 _cached_nicknames: dict[str, str] | None = None
 _cached_key: tuple[str, float | None] | None = None
+_unreadable = None
+
+
+def read_failed() -> bool:
+    return _unreadable == profile.device_file(NICKNAMES_FILE)
 
 
 def device_key(device: Any) -> str | None:
@@ -119,17 +124,23 @@ def _invalidate_cache() -> None:
 
 
 def _read_nicknames_from_disk(path, *, strict=False) -> dict[str, str]:
+    global _unreadable
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
         nicknames = payload.get("nicknames", payload) if isinstance(payload, dict) else None
-        if not isinstance(nicknames, dict):
+        if not isinstance(nicknames, dict) or not all(
+            isinstance(value, str) for value in nicknames.values()
+        ):
             raise ValueError("Invalid nickname data")
     except FileNotFoundError:
+        _unreadable = None
         return {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
+        _unreadable = path
         if strict:
             raise
         return {}
+    _unreadable = None
     return {str(key): str(value).strip() for key, value in nicknames.items() if str(value).strip()}
 
 

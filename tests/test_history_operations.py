@@ -323,3 +323,24 @@ def test_local_only_clip_actions_require_confirmation(monkeypatch, tmp_path, act
             assert destination.read_bytes() == source.read_bytes()
             assert destination.parent == tmp_path / "exported"
     assert source.read_bytes() == b"last copy"
+
+
+def test_local_copy_action_uses_literal_path_and_opens_its_folder(tmp_path):
+    target = tmp_path / "Front Door" / "camera video.mp4"
+    actions = []
+    page = SimpleNamespace(
+        _current_event={"_local_video_path": target},
+        _selected_recording=lambda: SimpleNamespace(local_path=target),
+        _do_copy_clipboard=lambda text, *, local: actions.append(("copy", text, local)),
+        _open_folder=lambda folder: actions.append(("open", folder)),
+    )
+    HistoryPage._on_share(page)
+    HistoryPage._on_download(page)
+    assert actions == [("copy", str(target), True), ("open", target.parent)]
+
+
+def test_combined_tag_filter_does_not_exclude_favorites_of_other_types():
+    page = SimpleNamespace(_active_filter_keys={"person", "favorite"})
+    assert HistoryPage._backend_history_kind(page) is None
+    page._active_filter_keys = {"person", "vehicle"}
+    assert HistoryPage._backend_history_kind(page) == "motion"

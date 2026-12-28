@@ -44,7 +44,7 @@ def test_camera_info_sections_include_overview_and_health_details():
 
     overview = next(section for section in sections if section["title"] == "Overview")
     assert ("Power", "Plugged-In / Hardwired") in overview["rows"]
-    assert ("Connection", "Good: 77%") in overview["rows"]
+    assert ("Connection", "Online · Wi-Fi Good") in overview["rows"]
 
 
 def test_camera_info_sections_redact_sensitive_metadata():

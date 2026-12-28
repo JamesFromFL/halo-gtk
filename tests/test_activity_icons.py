@@ -61,3 +61,10 @@ def test_local_favorites_and_missing_metadata_have_favorite_icon_and_missing_lab
     assert activity_icons.activity_label(event) == "Favorite"
     assert activity_icons.activity_key(missing) == "favorite"
     assert activity_icons.activity_label(missing) == "Missing Metadata"
+
+
+def test_unrecognized_activity_is_not_classified_as_motion():
+    for payload in [None, {}, {"kind": "future-event"}]:
+        assert activity_icons.activity_key(payload) == "unknown"
+        assert activity_icons.activity_label(payload) == "Camera Event"
+        assert activity_icons.activity_icon_name(payload) == "document-open-recent-symbolic"

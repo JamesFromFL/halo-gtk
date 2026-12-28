@@ -249,15 +249,29 @@ diagnostic material into an issue report.
 
 The five main views are **Overview**, **Cameras**, **Activity**, **Devices**,
 and **Security**. Navigation appears in the header on wide windows and a bottom
-bar on narrow ones.
+bar on narrow ones. **Alt+1** through **Alt+5** open those views in order.
+Use **Alt+Left** to go back, **Ctrl+F** to search Devices and **Ctrl+,** for
+Settings. The application menu lists the shortcuts under **Go To** and
+beside the corresponding actions.
 
 | View | What to use it for |
 | --- | --- |
-| Overview | Reported security state, camera snapshots with freshness labels, and recent events received while the view is open. Continue to Activity for history. |
+| Overview | Reported security state, camera previews, and recent camera alerts received anywhere in Halo during this session. Continue to Activity for history. |
 | Cameras | All camera previews and device health. Choose a group of live streams and save a reusable layout. |
 | Activity | Filter camera events, review available recordings, or open the separate Alarm history view. |
-| Devices | Browse cameras, Chimes, lighting, and recognized Intercoms; open supported controls and reported device details. |
+| Devices | Find cameras, Chimes, security sensors, Beams lights, light groups, and Intercoms across cached locations. Open a result to see its details or controls. |
 | Security | Select a Ring location to review reported Alarm modes, transitions, sensor supervision, and health. |
+
+Overview shows the three most recent camera alerts it can match to current
+devices, with the local date and time Halo received them. An interruption in
+live delivery can leave gaps. This summary stays in memory and clears when
+you sign out. Opening Overview does not load recordings to fill the list.
+
+Devices searches names, models, rooms, locations, and reported status where
+available. Light groups are counted separately. To include a location’s
+groups, select it in **Light Groups** and let the list load. Searching uses
+the cached lists. Opening a camera result selects its controls without
+starting a stream.
 
 ### Live cameras
 
@@ -301,9 +315,12 @@ A camera alert warning at the top of Halo concerns push delivery. Check
 **Settings → Account** for the separate connection and Alarm status.
 
 When one camera's history is unavailable, Activity keeps the other cameras'
-events. Select **Retry Unavailable Camera History** to fetch the missing camera
+events. Select **Retry Cameras** to fetch the missing camera
 from its last successful position. A recording playback error also offers
-**Retry** so Halo can request the recording again.
+**Retry** so Halo can request the recording again. Each **Load Older Events**
+request checks one page of up to 50 events per camera. A narrow filter may
+need several pages to reach an older match. Local clips offer **Show in Folder**
+and **Copy Local Path**.
 
 Activity provides recording playback with previous/next navigation, scrubbing,
 volume, fullscreen, and screenshots. You can copy an available recording URL,

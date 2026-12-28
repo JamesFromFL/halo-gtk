@@ -434,8 +434,15 @@ class CameraSettingsWindow(Adw.ApplicationWindow):
     def _build_setting_row(self, spec: CameraSetting) -> Gtk.Widget | None:
         if spec.key == "nickname":
             row = Adw.ActionRow(title=spec.title, subtitle=spec.description)
+            nickname = device_names.get_nickname(self.device)
+            if device_names.read_failed():
+                row.set_subtitle(
+                    "Could not read nicknames. Restore the nickname file to edit them."
+                )
+                row.set_sensitive(False)
+                return row
             entry = Gtk.Entry(
-                text=device_names.get_nickname(self.device),
+                text=nickname,
                 placeholder_text=device_names.ring_name(self.device),
                 hexpand=True,
                 valign=Gtk.Align.CENTER,

@@ -28,16 +28,23 @@ class SettingsWindow(Adw.ApplicationWindow):
     def _build_ui(self) -> None:
         self._settings_page = SettingsPage()
         self.set_content(self._settings_page)
+        self.connect("close-request", self._on_close_request)
 
         # Start compact so the first size negotiation does not inherit the
         # combined minimum width of both split-view panes. The breakpoint then
         # expands Settings when the window has enough room.
         self._settings_page.split_view.set_collapsed(True)
         wide = Adw.Breakpoint.new(
-            Adw.BreakpointCondition.parse("min-width: 600px"),
+            Adw.BreakpointCondition.parse("min-width: 600sp"),
         )
         wide.add_setter(self._settings_page.split_view, "collapsed", False)
         self.add_breakpoint(wide)
+
+    def _on_close_request(self, *_args):
+        return self.defer_close_for_messages(self.close)
+
+    def defer_close_for_messages(self, close):
+        return self._settings_page.defer_close_for_messages(close)
 
     def refresh(self) -> None:
         self._settings_page.refresh()

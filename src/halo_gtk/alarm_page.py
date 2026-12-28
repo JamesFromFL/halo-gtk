@@ -11,7 +11,7 @@ import gi
 gi.require_version("Adw", "1")
 gi.require_version("Gtk", "4.0")
 
-from gi.repository import Adw, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, GLib, Gtk, Pango  # noqa: E402
 
 from halo_gtk.alarm import (  # noqa: E402
     AlarmAccountSnapshot,
@@ -197,6 +197,10 @@ def _inventory_label(inventory: AlarmInventoryStatus) -> str:
         AlarmInventoryStatus.STALE: "Device status stale",
         AlarmInventoryStatus.EMPTY: "No device status",
     }[inventory]
+
+
+def _compare_sensor_rows(left, right):
+    return (left._rank > right._rank) - (left._rank < right._rank)
 
 
 def _device_group(device: AlarmDeviceSnapshot) -> str:
@@ -454,6 +458,17 @@ class AlarmPage(Gtk.Box):
         location_row.append(location_label)
         self._location_model = Gtk.StringList()
         self._location_selector = Gtk.DropDown(model=self._location_model)
+        factory = Gtk.SignalListItemFactory()
+        factory.connect(
+            "setup",
+            lambda _, item: item.set_child(
+                Gtk.Label(xalign=0, max_width_chars=24, ellipsize=Pango.EllipsizeMode.END)
+            ),
+        )
+        factory.connect(
+            "bind", lambda _, item: item.get_child().set_label(item.get_item().get_string())
+        )
+        self._location_selector.set_factory(factory)
         self._location_selector.set_hexpand(True)
         self._location_selector.set_tooltip_text("Choose Alarm location")
         self._location_selector.update_property(
@@ -462,7 +477,14 @@ class AlarmPage(Gtk.Box):
         )
         self._location_selector.connect("notify::selected", self._on_location_selected)
         location_row.append(self._location_selector)
-        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        toolbar = Gtk.FlowBox(
+            selection_mode=Gtk.SelectionMode.NONE,
+            min_children_per_line=1,
+            max_children_per_line=2,
+            halign=Gtk.Align.START,
+            column_spacing=8,
+            row_spacing=8,
+        )
         self._refresh_button = Gtk.Button(label="Refresh")
         self._refresh_button.set_tooltip_text("Refresh alarm status and devices")
         self._refresh_button.connect("clicked", self._on_refresh_clicked)
@@ -489,10 +511,14 @@ class AlarmPage(Gtk.Box):
         self._state_symbol.add_css_class("halo-security-icon")
         state_row.append(self._state_symbol)
         state_copy = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7, hexpand=True)
-        self._state_title = Gtk.Label(label="Alarm status unknown", xalign=0, wrap=True)
+        self._state_title = Gtk.Label(
+            label="Alarm status unknown", xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR
+        )
         self._state_title.add_css_class("halo-security-state")
         state_copy.append(self._state_title)
-        self._state_detail = Gtk.Label(label="", xalign=0, wrap=True)
+        self._state_detail = Gtk.Label(
+            label="", xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR
+        )
         self._state_detail.add_css_class("dim-label")
         state_copy.append(self._state_detail)
         self._transition_label = Gtk.Label(label="", xalign=0, wrap=True, visible=False)
@@ -548,7 +574,7 @@ class AlarmPage(Gtk.Box):
         overview.append(command_status)
 
         sensor_heading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        sensor_title = Gtk.Label(label="Sensors & Devices", xalign=0)
+        sensor_title = Gtk.Label(label="Sensors & Devices", xalign=0, wrap=True)
         sensor_title.add_css_class("halo-section-heading")
         sensor_heading.append(sensor_title)
         self._sensor_summary = Gtk.Label(label="", xalign=0, wrap=True)
@@ -1039,60 +1065,69 @@ class AlarmPage(Gtk.Box):
                 )
 
     def _rebuild_device_groups(self, devices: tuple[AlarmDeviceSnapshot, ...]) -> None:
-        while child := self._sensor_groups.get_first_child():
-            self._sensor_groups.remove(child)
-
-        ordered_groups = ("Entry Sensors", "Motion Sensors", "Safety Sensors", "System Devices")
-        grouped = {name: [] for name in ordered_groups}
-        for device in devices:
-            grouped[_device_group(device)].append(device)
+        # Reuse the row under keyboard focus, including when attention moves
+        # it to the top. Only a changed membership needs new groups.
+        keyed = {(d.location_id, d.asset_id, d.zid, _device_group(d)): d for d in devices}
         attention = sum(_device_needs_attention(device) for device in devices)
         summary = f"{len(devices)} devices"
         if attention:
             summary += f" · {attention} need attention"
         self._sensor_summary.set_label(summary)
-
-        if not devices:
-            empty = Adw.StatusPage(
-                icon_name="view-list-symbolic",
-                title="No Alarm devices reported",
-                description="Halo has not received a device inventory for this location.",
-            )
-            empty.set_vexpand(False)
-            self._sensor_groups.append(empty)
+        rows = getattr(self, "_sensor_rows", None)
+        if rows and keyed.keys() == rows.keys():
+            for key, device in keyed.items():
+                row = rows[key]
+                if row._device != device:
+                    self._update_device_row(row, device)
+                    row.changed()
             return
-
-        for group_name in ordered_groups:
-            group_devices = grouped[group_name]
-            if not group_devices:
-                continue
-            group = Adw.PreferencesGroup(title=group_name)
-            group_devices.sort(
-                key=lambda device: (
-                    not _device_needs_attention(device),
-                    (device.name or _device_kind_label(device)).casefold(),
+        self._sensor_rows = {}
+        while child := self._sensor_groups.get_first_child():
+            self._sensor_groups.remove(child)
+        if not devices:
+            self._sensor_groups.append(
+                Adw.StatusPage(
+                    icon_name="view-list-symbolic",
+                    title="No Alarm devices reported",
+                    description="Halo has not received a device inventory for this location.",
+                    vexpand=False,
                 )
             )
-            for device in group_devices:
-                group.add(self._build_device_row(device))
-            self._sensor_groups.append(group)
+            return
+
+        for name in ("Entry Sensors", "Motion Sensors", "Safety Sensors", "System Devices"):
+            group = Adw.PreferencesGroup(title=name)
+            listing = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE)
+            listing.set_sort_func(_compare_sensor_rows)
+            for key, device in keyed.items():
+                if key[-1] == name:
+                    row = self._build_device_row(device)
+                    self._sensor_rows[key] = row
+                    listing.append(row)
+            if listing.get_first_child() is not None:
+                group.add(listing)
+                self._sensor_groups.append(group)
 
     def _build_device_row(self, device: AlarmDeviceSnapshot) -> Adw.ActionRow:
-        title = device.name.strip() or _device_kind_label(device)
-        row = Adw.ActionRow(title=title, subtitle=_device_subtitle(device), use_markup=False)
-        icon = Gtk.Image.new_from_icon_name(
-            _KIND_ICONS.get(device.kind, "dialog-question-symbolic")
-        )
-        icon.add_css_class("event-symbol")
-        row.add_prefix(icon)
-        state, severity = _device_state(device)
-        state_label = Gtk.Label(label=state, xalign=1, wrap=True)
-        state_label.set_max_width_chars(20)
-        self._set_semantic_class(state_label, severity)
-        row.add_suffix(state_label)
-        row.set_activatable(True)
-        row.connect("activated", lambda *_args: self._present_device_details(device))
+        row = Adw.ActionRow(use_markup=False, activatable=True)
+        row._icon = Gtk.Image(css_classes=["event-symbol"])
+        row._state = Gtk.Label(xalign=1, wrap=True, max_width_chars=20)
+        row.add_prefix(row._icon)
+        row.add_suffix(row._state)
+        self._update_device_row(row, device)
+        row.connect("activated", lambda active: self._present_device_details(active._device))
         return row
+
+    def _update_device_row(self, row, device):
+        row._device = device
+        title = device.name.strip() or _device_kind_label(device)
+        row._rank = (not _device_needs_attention(device), title.casefold(), device.zid)
+        row.set_title(title)
+        row.set_subtitle(_device_subtitle(device))
+        row._icon.set_from_icon_name(_KIND_ICONS.get(device.kind, "dialog-question-symbolic"))
+        state, severity = _device_state(device)
+        row._state.set_label(state)
+        self._set_semantic_class(row._state, severity)
 
     @staticmethod
     def _set_semantic_class(widget: Gtk.Widget, semantic: str) -> None:

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime
-
 import gi
 
 gi.require_version("Adw", "1")
@@ -12,9 +10,14 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Adw, Gtk, Pango  # noqa: E402
 
 from halo_gtk import device_names  # noqa: E402
+from halo_gtk.device_index import client_device_index  # noqa: E402
+from halo_gtk.display_time import clock_label  # noqa: E402
 from halo_gtk.overview_state import security_summary  # noqa: E402
-from halo_gtk.ring_client import get_client  # noqa: E402
-from halo_gtk.ring_events import normalized_event_kind  # noqa: E402
+from halo_gtk.ring_client import (  # noqa: E402
+    add_connection_state_callback,
+    get_client,
+    remove_connection_state_callback,
+)
 
 
 class DashboardPage(Gtk.ScrolledWindow):
@@ -34,7 +37,6 @@ class DashboardPage(Gtk.ScrolledWindow):
         self._callback_generation = 0
         self._alarm_callback = None
         self._event_callback = None
-        self._account_client = None
         self._events = []
         self._active = False
         self._inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24)
@@ -55,8 +57,12 @@ class DashboardPage(Gtk.ScrolledWindow):
         )
         summary.append(self._status_icon)
         status_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, hexpand=True)
-        self._status_title = Gtk.Label(xalign=0, wrap=True, css_classes=["title-2"])
-        self._status_detail = Gtk.Label(xalign=0, wrap=True, css_classes=["dim-label"])
+        self._status_title = Gtk.Label(
+            xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, css_classes=["title-2"]
+        )
+        self._status_detail = Gtk.Label(
+            xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, css_classes=["dim-label"]
+        )
         status_text.append(self._status_title)
         status_text.append(self._status_detail)
         summary.append(status_text)
@@ -83,16 +89,20 @@ class DashboardPage(Gtk.ScrolledWindow):
             valign=Gtk.Align.START,
         )
         recent = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, hexpand=True)
-        recent.set_size_request(260, -1)
+        recent.set_size_request(220, -1)
         recent.append(self._section("Recent activity", "View all", "history"))
         self._events_list = Gtk.ListBox(
             selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"]
         )
+        self._coverage = Gtk.Label(
+            xalign=0, wrap=True, visible=False, css_classes=["dim-label", "caption"]
+        )
+        recent.append(self._coverage)
         recent.append(self._events_list)
         self._render_events()
         lower.append(recent)
         controls = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, hexpand=True)
-        controls.set_size_request(260, -1)
+        controls.set_size_request(220, -1)
         controls.append(
             Gtk.Label(
                 label="Quick access",
@@ -161,6 +171,7 @@ class DashboardPage(Gtk.ScrolledWindow):
         if self._client is not None:
             self._client.remove_alarm_callback(self._alarm_callback)
             self._client.remove_event_callback(self._event_callback)
+            remove_connection_state_callback(self._event_callback)
         self._client = client
         self._alarm_callback = None
         self._event_callback = None
@@ -178,24 +189,24 @@ class DashboardPage(Gtk.ScrolledWindow):
             self._event_callback = on_event
             client.add_alarm_callback(on_alarm)
             client.add_event_callback(on_event)
+            add_connection_state_callback(on_event)
 
     def refresh(self):
         self._active = True
         client = get_client()
         signed_in = client is not None and client.is_authenticated
         client = client if signed_in else None
-        if client is not self._account_client:
-            self._events.clear()
-            self._account_client = client
-            self._render_events()
         self._bind_client(client)
-        count = len(client.all_devices) if client else 0
+        self._render_recent()
+        alarm = client.get_alarm_snapshot() if client else None
+        count, _, _ = client_device_index(client, alarm=alarm).counts()
         self._subtitle.set_label(
-            f"{count} Ring devices · Cameras, activity and security at a glance"
+            f"{count} Ring {'device' if count == 1 else 'devices'} cached"
+            " · Cameras, activity and security at a glance"
             if client
             else "Cameras, activity and security in one place"
         )
-        self._show_security(client.get_alarm_snapshot() if client else None, signed_in)
+        self._show_security(alarm, signed_in)
         if self._camera_grid is not None:
             self._camera_grid.refresh()
 
@@ -212,39 +223,38 @@ class DashboardPage(Gtk.ScrolledWindow):
         if self._active and self._client is not None and self._client is get_client():
             self._show_security(snapshot, True)
 
-    def _on_event(self, event):
-        if not self._active or self._client is None or self._client is not get_client():
-            return
-        kind = normalized_event_kind(event)
-        if kind not in {"ding", "motion"}:
-            return
+    def _on_event(self, _event):
+        if self._active and self._client is not None and self._client is get_client():
+            self._render_recent()
 
-        def field(key):
-            return event.get(key) if isinstance(event, dict) else getattr(event, key, None)
-
-        try:
-            device_id = int(field("doorbot_id"))
-        except (ValueError, TypeError):
-            return
-        device = self._client.get_device_by_id(device_id)
-        if device is None:
-            return
-        event_id = field("id")
-        try:
-            event_id = int(event_id) if event_id is not None else None
-        except (ValueError, TypeError):
-            event_id = None
-        item = (
-            device_id,
-            event_id,
-            "Doorbell rang" if kind == "ding" else "Motion detected",
-            device_names.display_name(device),
-            datetime.now().astimezone().strftime("%H:%M"),
-        )
-        if event_id is not None:
-            self._events = [old for old in self._events if old[:2] != item[:2]]
-        self._events.insert(0, item)
-        del self._events[3:]
+    def _render_recent(self):
+        self._events.clear()
+        client = self._client
+        self._coverage.set_visible(client is not None)
+        if client is not None:
+            alerts, connected, gap = client.recent_activity.snapshot()
+            coverage = "Latest camera alerts received this session."
+            if not connected:
+                coverage += " Live alerts are disconnected. Check Activity for missed events."
+            elif gap:
+                coverage += " Delivery was interrupted. Some events may be missing."
+            self._coverage.set_label(coverage)
+            for item in alerts:
+                device = client.get_device_by_id(item.device_id)
+                if device is None:
+                    continue
+                received = item.received.astimezone()
+                self._events.append(
+                    (
+                        item.device_id,
+                        item.event_id,
+                        "Doorbell rang" if item.kind == "ding" else "Motion detected",
+                        device_names.display_name(device),
+                        f"{received:%x} · {clock_label(received)}",
+                    )
+                )
+                if len(self._events) == 3:
+                    break
         self._render_events()
 
     def _render_events(self):
@@ -252,7 +262,7 @@ class DashboardPage(Gtk.ScrolledWindow):
             self._events_list.remove(child)
         if not self._events:
             row = Adw.ActionRow(
-                title="No new activity in this view",
+                title="No recent camera alerts",
                 subtitle="Open Activity for your full event history.",
                 activatable=True,
             )
@@ -263,7 +273,7 @@ class DashboardPage(Gtk.ScrolledWindow):
         for device_id, event_id, title, name, received in self._events:
             row = Adw.ActionRow(
                 title=title,
-                subtitle=f"{name} · Received at {received}",
+                subtitle=f"{received} · {name}",
                 activatable=True,
                 use_markup=False,
             )
@@ -274,7 +284,12 @@ class DashboardPage(Gtk.ScrolledWindow):
             )
             row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
             row.connect(
-                "activated", lambda _, did=device_id, eid=event_id: self._open_event(did, eid)
+                "activated",
+                lambda _, did=device_id, eid=event_id, owner=self._client: (
+                    self._open_event(did, eid)
+                    if self._active and owner is self._client and owner is get_client()
+                    else None
+                ),
             )
             self._events_list.append(row)
 
@@ -287,6 +302,7 @@ class DashboardPage(Gtk.ScrolledWindow):
     def on_page_hidden(self):
         self._active = False
         self._bind_client(None)
+        self._render_recent()
 
     def do_unroot(self):
         self.on_page_hidden()

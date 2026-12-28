@@ -406,6 +406,7 @@ def test_alarm_rows_use_literal_text_and_no_camera_action(monkeypatch):
     )
     monkeypatch.setattr(alarm_history.Adw, "ActionRow", lambda **kw: SimpleNamespace(**kw))
     AlarmHistoryView._render(obj)
+    AlarmHistoryView._render(obj)  # A snapshot alone should preserve the row.
     assert len(constructed) == 1
     assert constructed[0].use_markup is False
     assert constructed[0]._alarm_history_event.event_id is None

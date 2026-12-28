@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import threading
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from ring_doorbell.const import (
@@ -79,3 +82,59 @@ def normalized_event_kind(event_or_kind: Any) -> str:
     if kind in _DING_KINDS:
         return KIND_DING
     return kind
+
+
+@dataclass(frozen=True, slots=True)
+class RecentAlert:
+    device_id: int
+    event_id: int | None
+    kind: str
+    received: datetime
+
+
+def _positive_id(value):
+    if type(value) is int:
+        return value if value > 0 else None
+    if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 20:
+        return int(value) or None
+    return None
+
+
+class RecentCameraActivity:
+    """One client's recent push receipts, without images, device names or URLs."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._alerts = deque(maxlen=24)
+        self._connected = False
+        self._gap = False
+
+    def connection(self, connected: bool):
+        with self._lock:
+            if not connected and (self._connected or self._alerts):
+                self._gap = True
+            self._connected = connected
+
+    def record(self, event):
+        kind = normalized_event_kind(event)
+        device_id = _positive_id(event_field(event, "doorbot_id"))
+        if kind not in {"ding", "motion"} or device_id is None:
+            return
+        event_id = _positive_id(event_field(event, "id"))
+        receipt = RecentAlert(device_id, event_id, kind, datetime.now().astimezone())
+        with self._lock:
+            if event_id is not None:
+                for old in self._alerts:
+                    if old.device_id == device_id and old.event_id == event_id:
+                        self._alerts.remove(old)
+                        break
+            self._alerts.appendleft(receipt)
+
+    def snapshot(self):
+        with self._lock:
+            return tuple(self._alerts), self._connected, self._gap
+
+    def clear(self):
+        with self._lock:
+            self._alerts.clear()
+            self._connected = self._gap = False

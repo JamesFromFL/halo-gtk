@@ -459,6 +459,14 @@ def _invalidate_cache() -> None:
         _cached_key = None
 
 
+def update(changes: dict) -> None:
+    """Merge a delayed edit with the current settings, not an earlier snapshot."""
+    with _cache_lock:
+        current = load()
+        current.update(changes)
+        save(current)
+
+
 def save(config: dict) -> None:
     key = profile.active_profile()
     with _cache_lock:

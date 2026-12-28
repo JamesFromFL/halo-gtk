@@ -117,6 +117,11 @@ class Client:
         self.cancelled_intents = []
         self.all_devices = []
 
+    def get_intercom_snapshot(self):
+        return None
+
+    get_alarm_snapshot = get_beams_snapshot = get_light_group_snapshot = get_intercom_snapshot
+
     def get_chime_snapshot(self):
         return self.snapshot
 

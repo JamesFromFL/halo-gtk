@@ -7,6 +7,7 @@ from typing import Any
 from halo_gtk.ring_events import normalized_event_kind
 
 _ICON_NAMES = {
+    "unknown": "document-open-recent-symbolic",
     "answered_ring": "call-start-symbolic",
     "default_ring": "alarm-symbolic",
     "favorite": "starred-symbolic",
@@ -20,6 +21,7 @@ _ICON_NAMES = {
 }
 
 _LABELS = {
+    "unknown": "Camera Event",
     "answered_ring": "Answered Ring",
     "default_ring": "Ring",
     "favorite": "Favorite",
@@ -36,7 +38,7 @@ _LABELS = {
 def activity_key(event: dict[str, Any] | None) -> str:
     """Return the canonical activity key for a Ring history event."""
     if not event:
-        return "motion"
+        return "unknown"
     if event.get("_is_local_favorite") or event.get("kind") == "favorite":
         return "favorite"
 
@@ -54,7 +56,7 @@ def activity_key(event: dict[str, Any] | None) -> str:
         return "default_ring"
     if kind == "motion":
         return _motion_activity_key(event)
-    return "motion"
+    return "unknown"
 
 
 def activity_label(event: dict[str, Any] | None) -> str:

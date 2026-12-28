@@ -30,6 +30,7 @@ from halo_gtk.preview import CachedSnapshot  # noqa: E402
 from halo_gtk.ring_client import get_client  # noqa: E402
 from halo_gtk.ring_events import normalized_event_kind  # noqa: E402
 from halo_gtk.ring_media import supports_ring_camera_intercom  # noqa: E402
+from halo_gtk.ui_feedback import save_preferences, show_toast  # noqa: E402
 
 _log = logging.getLogger(__name__)
 
@@ -73,6 +74,12 @@ def _safe_device_text(device, attribute: str, fallback: str) -> str:
         return fallback
     text = str(value or "").strip()
     return text or fallback
+
+
+def _session_for_camera(device):
+    """An old tile must never attach to or release a replacement camera by ID."""
+    session = get_live_session_manager().session_for(device.id)
+    return session if session is not None and session.device is device else None
 
 
 def _reorder_ids(order: list[int], available_ids: set[int], src_id: int, dst_id: int) -> list[int]:
@@ -236,6 +243,7 @@ class CameraTile(Gtk.Frame):
         is_layout_editing,
         *,
         live_monitoring: bool = False,
+        on_play=None,
         move_by=None,
         on_light_toggle=None,
         on_siren_toggle=None,
@@ -263,10 +271,6 @@ class CameraTile(Gtk.Frame):
         self._previous_volume = 1.0
         self.set_focusable(True)
         self.set_accessible_role(Gtk.AccessibleRole.BUTTON)
-        self.update_property(
-            [Gtk.AccessibleProperty.LABEL],
-            [f"Open {device_names.display_name(device)}"],
-        )
         self.set_hexpand(True)
         self.set_vexpand(False)
         self.set_halign(Gtk.Align.FILL)
@@ -390,12 +394,16 @@ class CameraTile(Gtk.Frame):
             )
             self._open_btn.connect("clicked", lambda *_args: self._on_activate(self.device))
             title_row.append(self._open_btn)
-            self._next_icon = None
         else:
             self._settings_btn = None
-            self._open_btn = None
-            self._next_icon = Gtk.Image.new_from_icon_name("go-next-symbolic")
-            title_row.append(self._next_icon)
+            self._open_btn = Gtk.Button(
+                icon_name="media-playback-start-symbolic",
+                valign=Gtk.Align.CENTER,
+                css_classes=["flat"],
+            )
+            self._open_btn.connect("clicked", lambda *_: (on_play or on_activate)(self.device))
+            title_row.append(self._open_btn)
+        self.refresh_display_name()
         footer.append(title_row)
         self._lighting_label = Gtk.Label(
             xalign=0,
@@ -513,11 +521,9 @@ class CameraTile(Gtk.Frame):
         self._details_grid.set_visible(
             not compact and not self._live_monitoring and self._size_mode != "small"
         )
-        for button in (self._settings_btn, self._open_btn):
-            if button is not None:
-                button.set_visible(not compact)
-        if self._next_icon is not None:
-            self._next_icon.set_visible(not compact)
+        if self._settings_btn is not None:
+            self._settings_btn.set_visible(not compact)
+        self._open_btn.set_visible(self._live_monitoring or not compact)
 
     # ------------------------------------------------------------------
     # Snapshot
@@ -617,9 +623,26 @@ class CameraTile(Gtk.Frame):
     def refresh_display_name(self) -> None:
         display_name = device_names.display_name(self.device)
         self._name_label.set_label(display_name)
+        self._open_btn.set_tooltip_text(f"Play {display_name} live")
+        self._open_btn.update_property(
+            [Gtk.AccessibleProperty.LABEL], [f"Play {display_name} live"]
+        )
+        self.refresh_activation()
+
+    def refresh_activation(self):
+        editing = self._is_layout_editing()
+        action = (
+            "Drag or use arrow keys to move this camera"
+            if editing
+            else "Show camera controls"
+            if self._live_monitoring
+            else "Open live view"
+        )
+        self._open_btn.set_sensitive(not editing)
+        self.set_tooltip_text(action)
         self.update_property(
             [Gtk.AccessibleProperty.LABEL],
-            [f"Open {display_name}"],
+            [f"{action} · {device_names.display_name(self.device)}"],
         )
 
     def _update_power_status(self) -> None:
@@ -724,7 +747,7 @@ class CameraTile(Gtk.Frame):
             self.refresh_privacy()
             return False
         if self._live_active:
-            session = get_live_session_manager().session_for(self.device.id)
+            session = _session_for_camera(self.device)
             if session is not None and session.active and LIVE_MONITORING_OWNER in session.owners:
                 return True
             self._live_active = False
@@ -751,12 +774,11 @@ class CameraTile(Gtk.Frame):
         return True
 
     def attach_existing_live_session(self) -> None:
-        if self._live_session is None:
-            session = get_live_session_manager().session_for(self.device.id)
-            if session is None:
-                self.mark_live_monitoring_stopped()
-                return
-            self._live_session = session
+        session = _session_for_camera(self.device)
+        if session is None:
+            self.mark_live_monitoring_stopped()
+            return
+        self._live_session = session
         self._set_volume_state(self._live_session.volume)
         self._live_session.attach_to(self._live_container)
         self._live_active = True
@@ -777,7 +799,8 @@ class CameraTile(Gtk.Frame):
         if not self._live_monitoring:
             return
         self.stop_talking()
-        get_live_session_manager().release(self.device.id, owner=LIVE_MONITORING_OWNER)
+        if _session_for_camera(self.device) is not None:
+            get_live_session_manager().release(self.device.id, owner=LIVE_MONITORING_OWNER)
         self.mark_live_monitoring_stopped()
 
     def stop_talking(self) -> None:
@@ -880,7 +903,7 @@ class CameraTile(Gtk.Frame):
             self._on_stream_status_changed(self.device, label)
 
     def _refresh_stream_state(self) -> None:
-        session = get_live_session_manager().session_for(self.device.id)
+        session = _session_for_camera(self.device)
         owned = session is not None and LIVE_MONITORING_OWNER in session.owners
         if owned and session.active:
             state = getattr(session.state, "value", str(session.state))
@@ -943,10 +966,17 @@ class CameraTile(Gtk.Frame):
     def _on_click_released(
         self, gesture: Gtk.GestureClick, n_press: int, x: float, y: float
     ) -> None:
+        target = self.pick(x, y, Gtk.PickFlags.DEFAULT)
+        if isinstance(target, Gtk.Button) or (
+            target and target.get_ancestor(Gtk.Button) is not None
+        ):
+            return
         if n_press == 1 and not self._is_layout_editing():
             self._on_activate(self.device)
 
     def _on_key_pressed(self, _controller, keyval: int, _keycode: int, _state) -> bool:
+        if _controller is not None and not self.has_focus():
+            return False
         if self._is_layout_editing() and self._move_by is not None:
             offsets = {Gdk.KEY_Left: -1, Gdk.KEY_Up: -1, Gdk.KEY_Right: 1, Gdk.KEY_Down: 1}
             if keyval in offsets:
@@ -1048,12 +1078,23 @@ class CamerasPage(Gtk.Box):
         self._active_monitoring_stream_ids: set[int] = set()
         self._selected_device_id: int | None = None
 
+        self._load_wall_preferences()
+        self._layout_records: list[dict] = []
+        self._current_saved_layout_id: str | None = None
+        self._current_layout_label = live_layouts.DEFAULT_LAYOUT_NAME
+        self._build_ui()
+        self._privacy_watch = camera_privacy.PrivacyWatch(self._on_camera_receipt)
+
+    def _load_wall_preferences(self):
+        self._preference_generation = getattr(get_client(), "_published_generation", None)
         cfg = _cfg.load()
         default_size = (
             live_layouts.DEFAULT_LAYOUT_SIZE if self._show_monitoring_controls else "medium"
         )
         self._size_mode: str = (
-            "medium" if self._embedded else cfg.get(self._grid_size_config_key, default_size)
+            "medium"
+            if getattr(self, "_embedded", False)
+            else cfg.get(self._grid_size_config_key, default_size)
         )
         if self._size_mode not in _SIZE_MODES:
             self._size_mode = default_size
@@ -1061,11 +1102,6 @@ class CamerasPage(Gtk.Box):
         selected_ids = cfg.get("live_monitoring_camera_ids")
         self._live_camera_ids: set[int] | None = None if selected_ids is None else set(selected_ids)
         self._legacy_hidden_ids = set(cfg.get("live_monitoring_hidden_camera_ids", []))
-        self._layout_records: list[dict] = []
-        self._current_saved_layout_id: str | None = None
-        self._current_layout_label = live_layouts.DEFAULT_LAYOUT_NAME
-        self._build_ui()
-        self._privacy_watch = camera_privacy.PrivacyWatch(self._on_camera_receipt)
 
     def _on_camera_receipt(self) -> None:
         """Reconcile the visible wall after an inventory change without restarting streams."""
@@ -1205,7 +1241,7 @@ class CamerasPage(Gtk.Box):
             valign=Gtk.Align.START,
         )
         self._grid.add_css_class("camera-grid")
-        self._apply_size_mode_layout(self._size_mode)
+        self._rebuild_grid()
         if self._embedded:
             self._scroll.append(self._grid)
         else:
@@ -1293,8 +1329,14 @@ class CamerasPage(Gtk.Box):
             margin_end=8,
         )
         self._layout_popover = Gtk.Popover(child=self._layout_menu_box)
-        self._layout_select_btn = Gtk.MenuButton(
+        self._layout_name = Gtk.Label(
             label=live_layouts.DEFAULT_LAYOUT_NAME,
+            ellipsize=Pango.EllipsizeMode.END,
+            xalign=0,
+        )
+        self._layout_select_btn = Gtk.MenuButton(
+            child=self._layout_name,
+            always_show_arrow=True,
             tooltip_text="Choose saved layout",
             popover=self._layout_popover,
             hexpand=True,
@@ -1324,7 +1366,7 @@ class CamerasPage(Gtk.Box):
         action_rows = Gtk.FlowBox(
             selection_mode=Gtk.SelectionMode.NONE,
             min_children_per_line=1,
-            max_children_per_line=2,
+            max_children_per_line=3,
             column_spacing=12,
             row_spacing=8,
             homogeneous=False,
@@ -1359,7 +1401,7 @@ class CamerasPage(Gtk.Box):
             popover=Gtk.Popover(child=selection_contents),
             sensitive=False,
         )
-        stream_row.append(self._live_camera_btn)
+        action_rows.append(self._live_camera_btn)
         self._play_btn = Gtk.Button(
             label="Start Live",
             tooltip_text="Start selected live streams",
@@ -1369,8 +1411,8 @@ class CamerasPage(Gtk.Box):
         self._play_btn.connect("clicked", self._on_monitoring_play)
         stream_row.append(self._play_btn)
         self._stop_btn = Gtk.Button(
-            icon_name="media-playback-stop-symbolic",
-            tooltip_text="Stop live monitoring",
+            label="Stop All",
+            tooltip_text="Stop all live cameras",
             sensitive=False,
         )
         self._stop_btn.connect("clicked", self._on_monitoring_stop)
@@ -1379,7 +1421,6 @@ class CamerasPage(Gtk.Box):
 
         display_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         display_row.set_halign(Gtk.Align.END)
-        display_row.append(Gtk.Label(label="Density", css_classes=["dim-label"]))
         display_row.append(self._build_density_controls())
         self._layout_btn = self._build_reorder_button()
         display_row.append(self._layout_btn)
@@ -1404,10 +1445,14 @@ class CamerasPage(Gtk.Box):
         scroller.set_child(content)
         inspector.append(scroller)
 
-        self._selected_name = Gtk.Label(label="Select a camera", xalign=0, wrap=True)
+        self._selected_name = Gtk.Label(
+            label="Select a camera", xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR
+        )
         self._selected_name.add_css_class("title-2")
         content.append(self._selected_name)
-        self._selected_model = Gtk.Label(label="Camera controls and health", xalign=0)
+        self._selected_model = Gtk.Label(
+            label="Camera controls and health", xalign=0, ellipsize=Pango.EllipsizeMode.END
+        )
         self._selected_model.add_css_class("dim-label")
         content.append(self._selected_model)
 
@@ -1436,7 +1481,7 @@ class CamerasPage(Gtk.Box):
         controls_title.add_css_class("heading")
         content.append(controls_title)
 
-        audio_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        audio_row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         audio_copy = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True)
         incoming = Gtk.Label(label="Incoming audio", xalign=0)
         incoming.add_css_class("heading")
@@ -1520,6 +1565,10 @@ class CamerasPage(Gtk.Box):
         ):
             self._remove_all_children(container)
 
+    def select_after_refresh(self, device):
+        """Carry a Devices selection across one asynchronous wall refresh."""
+        self._requested_controls = (self._devices_request_generation, device)
+
     def _select_monitoring_camera(self, device, *, reveal: bool = True) -> None:
         if not self._show_monitoring_controls:
             return
@@ -1559,7 +1608,7 @@ class CamerasPage(Gtk.Box):
         tile = self._cards.get(self._selected_device_id)
         if tile is None:
             return
-        session = get_live_session_manager().session_for(self._selected_device_id)
+        session = _session_for_camera(tile.device)
         if session is not None and session.active:
             state = getattr(session.state, "value", str(session.state))
             status = "Live" if state == "active" else "Connecting"
@@ -1636,6 +1685,7 @@ class CamerasPage(Gtk.Box):
 
     def _on_monitoring_stop(self, *_args) -> None:
         self._monitoring_active = False
+        get_live_session_manager().stop_all()
         self._stop_monitoring_streams()
         self._update_monitoring_buttons()
         self._refresh_monitoring_inspector()
@@ -1645,6 +1695,7 @@ class CamerasPage(Gtk.Box):
             return
         count = len(self._current_live_camera_ids())
         limit = self._max_live_monitoring_streams()
+        self._live_camera_btn.set_label(f"Live Cameras · {count}/{limit}")
         if count == 0:
             tooltip = "Choose cameras to stream in Live Cameras"
         elif count > limit:
@@ -1862,16 +1913,21 @@ class CamerasPage(Gtk.Box):
                 label = matched["name"]
 
         self._current_layout_label = label
-        self._layout_select_btn.set_label(label)
+        self._layout_name.set_label(label)
+        unreadable = live_layouts.read_failed()
         if hasattr(self, "_layout_status_label"):
             count = len(self._devices)
             noun = "camera" if count == 1 else "cameras"
-            self._layout_status_label.set_label(f"{count} {noun}")
+            self._layout_status_label.set_label(
+                "Saved layouts unreadable · restore the layout file"
+                if unreadable
+                else f"{count} {noun}"
+            )
         is_default = label == live_layouts.DEFAULT_LAYOUT_NAME
         has_saved_match = self._current_saved_layout_id is not None
-        self._save_layout_btn.set_sensitive(not is_default)
-        self._rename_layout_btn.set_visible(has_saved_match)
-        self._delete_layout_btn.set_visible(has_saved_match)
+        self._save_layout_btn.set_sensitive(not is_default and not unreadable)
+        self._rename_layout_btn.set_visible(has_saved_match and not unreadable)
+        self._delete_layout_btn.set_visible(has_saved_match and not unreadable)
         self._rebuild_live_layout_menu()
 
     def _rebuild_live_layout_menu(self) -> None:
@@ -1886,7 +1942,16 @@ class CamerasPage(Gtk.Box):
         self._layout_menu_box.append(default_btn)
 
         for layout in self._layout_records:
-            btn = Gtk.Button(label=layout["name"], css_classes=["flat"])
+            btn = Gtk.Button(
+                child=Gtk.Label(
+                    label=layout["name"],
+                    max_width_chars=18,
+                    ellipsize=Pango.EllipsizeMode.END,
+                    xalign=0,
+                ),
+                tooltip_text=layout["name"],
+                css_classes=["flat"],
+            )
             btn.connect("clicked", self._on_select_saved_live_layout, layout["id"])
             self._layout_menu_box.append(btn)
 
@@ -1897,8 +1962,8 @@ class CamerasPage(Gtk.Box):
         self._live_camera_ids = None
         self._legacy_hidden_ids.clear()
         self._set_size_button_state()
-        self._persist_live_monitoring_state(default_order=True)
-        self._populate_devices(self._devices)
+        if self._persist_live_monitoring_state(default_order=True):
+            self._populate_devices(self._devices)
 
     def _on_select_saved_live_layout(self, _button: Gtk.Button, layout_id: str) -> None:
         self._layout_popover.popdown()
@@ -1918,8 +1983,8 @@ class CamerasPage(Gtk.Box):
         # Saved layouts used "visible" for their live stream membership.
         self._live_camera_ids = set(layout.get("visible", []))
         self._set_size_button_state()
-        self._persist_live_monitoring_state()
-        self._populate_devices(self._devices)
+        if self._persist_live_monitoring_state():
+            self._populate_devices(self._devices)
 
     def _set_size_button_state(self) -> None:
         if not hasattr(self, "_size_btns"):
@@ -1928,7 +1993,28 @@ class CamerasPage(Gtk.Box):
         if button is not None and not button.get_active():
             button.set_active(True)
 
-    def _persist_live_monitoring_state(self, *, default_order: bool = False) -> None:
+    def _save_wall(self, write, *, restore=None) -> bool:
+        if getattr(self, "_preference_generation", None) != getattr(
+            get_client(), "_published_generation", None
+        ):
+            show_toast(self, "The Ring account changed. Reopen Cameras before editing layouts.")
+            return False
+        return save_preferences(
+            write,
+            lambda message: show_toast(self, message),
+            restore=restore,
+            subject="camera layout",
+        )
+
+    def _restore_wall(self):
+        self._load_wall_preferences()
+        self._order = self._complete_order()
+        self._set_size_button_state()
+        self._rebuild_grid()
+        self._rebuild_live_camera_selection(self._devices)
+        self._refresh_live_layout_state()
+
+    def _persist_live_monitoring_state(self, *, default_order: bool = False) -> bool:
         cfg = _cfg.load()
         cfg[self._grid_size_config_key] = self._size_mode
         cfg[self._camera_order_config_key] = [] if default_order else self._complete_order()
@@ -1936,7 +2022,7 @@ class CamerasPage(Gtk.Box):
             None if self._live_camera_ids is None else sorted(self._live_camera_ids)
         )
         cfg["live_monitoring_hidden_camera_ids"] = sorted(self._legacy_hidden_ids)
-        _cfg.save(cfg)
+        return self._save_wall(lambda: _cfg.save(cfg), restore=self._restore_wall)
 
     def _current_live_layout_payload(self) -> tuple[str, list[int], list[int]]:
         selected = self._current_live_camera_ids()
@@ -1960,6 +2046,10 @@ class CamerasPage(Gtk.Box):
         )
 
     def _save_live_layout(self, text: str, fallback_name: str) -> None:
+        if self._save_wall(lambda: self._write_live_layout(text, fallback_name)):
+            self._refresh_live_layout_state()
+
+    def _write_live_layout(self, text, fallback_name):
         size, order, visible = self._current_live_layout_payload()
         if self._current_saved_layout_id is not None:
             updated = live_layouts.update_layout(
@@ -1980,7 +2070,6 @@ class CamerasPage(Gtk.Box):
                 visible=visible,
             )
             self._current_saved_layout_id = saved["id"]
-        self._refresh_live_layout_state()
 
     def _on_rename_live_layout(self, *_args) -> None:
         if self._current_saved_layout_id is None:
@@ -1998,8 +2087,10 @@ class CamerasPage(Gtk.Box):
             return
         if not text.strip() or text.strip() == current_name:
             return
-        live_layouts.update_layout(self._current_saved_layout_id, name=text)
-        self._refresh_live_layout_state()
+        if self._save_wall(
+            lambda: live_layouts.update_layout(self._current_saved_layout_id, name=text)
+        ):
+            self._refresh_live_layout_state()
 
     def _on_delete_live_layout(self, *_args) -> None:
         if self._current_saved_layout_id is None:
@@ -2014,14 +2105,24 @@ class CamerasPage(Gtk.Box):
         dialog.set_default_response("cancel")
         dialog.set_close_response("cancel")
         dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
-        dialog.connect("response", self._on_delete_live_layout_confirmed)
+        dialog.connect(
+            "response",
+            self._on_delete_live_layout_confirmed,
+            get_client(),
+            self._current_saved_layout_id,
+        )
         root = self.get_root()
         dialog.present(root if isinstance(root, Gtk.Window) else self)
 
-    def _on_delete_live_layout_confirmed(self, _dialog, response: str) -> None:
-        if response != "delete" or self._current_saved_layout_id is None:
+    def _on_delete_live_layout_confirmed(self, _dialog, response: str, owner, layout_id) -> None:
+        if (
+            response != "delete"
+            or get_client() is not owner
+            or self._current_saved_layout_id != layout_id
+        ):
             return
-        live_layouts.delete_layout(self._current_saved_layout_id)
+        if not self._save_wall(lambda: live_layouts.delete_layout(self._current_saved_layout_id)):
+            return
         self._current_saved_layout_id = None
         self._refresh_live_layout_state()
 
@@ -2050,8 +2151,14 @@ class CamerasPage(Gtk.Box):
         dialog.set_close_response("cancel")
         dialog.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
 
+        owner, layout_id = get_client(), self._current_saved_layout_id
+
         def _on_response(_dialog, response: str) -> None:
-            if response == "save":
+            if (
+                response == "save"
+                and get_client() is owner
+                and layout_id == self._current_saved_layout_id
+            ):
                 on_save(entry.get_text())
 
         dialog.connect("response", _on_response)
@@ -2066,7 +2173,13 @@ class CamerasPage(Gtk.Box):
         self._live_camera_checks.clear()
         selection = set(self._current_live_camera_ids())
         for device in devices:
-            check = Gtk.CheckButton(label=device_names.display_name(device))
+            label = device_names.display_name(device)
+            check = Gtk.CheckButton(
+                child=Gtk.Label(
+                    label=label, max_width_chars=18, ellipsize=Pango.EllipsizeMode.END, xalign=0
+                ),
+                tooltip_text=label,
+            )
             check.set_active(device.id in selection)
             check.connect("toggled", self._on_live_camera_toggled, device.id)
             self._live_camera_list.append(check)
@@ -2106,7 +2219,8 @@ class CamerasPage(Gtk.Box):
         else:
             self._live_camera_ids.discard(device_id)
 
-        self._persist_live_monitoring_state()
+        if not self._persist_live_monitoring_state():
+            return
         self._update_live_camera_selection()
         self._refresh_live_layout_state()
 
@@ -2120,18 +2234,18 @@ class CamerasPage(Gtk.Box):
     # ------------------------------------------------------------------
 
     def _on_size_toggled(self, button: Gtk.ToggleButton, mode: str) -> None:
-        if not button.get_active():
+        if not button.get_active() or mode == self._size_mode:
             return
-        self._size_mode = mode
-        self._apply_size_mode_layout(mode)
-        for tile in self._cards.values():
-            tile.update_ratio(mode)
         cfg = _cfg.load()
         cfg[self._grid_size_config_key] = mode
-        _cfg.save(cfg)
+        if not self._save_wall(lambda: _cfg.save(cfg), restore=self._set_size_button_state):
+            return
+        self._size_mode = mode
+        self._rebuild_grid()
         self._refresh_live_layout_state()
 
     def _on_layout_toggled(self, button: Gtk.ToggleButton) -> None:
+        was_editing = self._layout_editing
         self._layout_editing = button.get_active()
         if self._layout_editing:
             button.set_icon_name("document-save-symbolic")
@@ -2139,18 +2253,11 @@ class CamerasPage(Gtk.Box):
         else:
             button.set_icon_name("view-list-symbolic")
             button.set_tooltip_text("Edit camera layout")
-            self._save_camera_order()
+            if was_editing:
+                self._save_camera_order()
 
         for tile in self._cards.values():
-            tile.set_tooltip_text(
-                "Drag or use arrow keys to move this camera"
-                if self._layout_editing
-                else "Open live view"
-            )
-
-    def _apply_size_mode_layout(self, mode: str) -> None:
-        self._grid.set_max_children_per_line(3 if self._embedded else _density_columns(mode))
-        self._rebuild_grid()
+            tile.refresh_activation()
 
     # ------------------------------------------------------------------
     # Drag-and-drop reorder
@@ -2176,8 +2283,8 @@ class CamerasPage(Gtk.Box):
             cfg[self._camera_order_config_key] = self._complete_order()
         else:
             cfg[self._camera_order_config_key] = [did for did in self._order if did in self._cards]
-        _cfg.save(cfg)
-        self._refresh_live_layout_state()
+        if self._save_wall(lambda: _cfg.save(cfg), restore=self._restore_wall):
+            self._refresh_live_layout_state()
 
     # ------------------------------------------------------------------
     # Public refresh
@@ -2185,8 +2292,15 @@ class CamerasPage(Gtk.Box):
 
     def refresh(self) -> None:
         """Re-fetch device list and repopulate the grid."""
+        self._requested_controls = None
         self._refresh_density_control_labels()
         client = get_client()
+        if self._preference_generation != getattr(client, "_published_generation", None):
+            # Discard an unfinished drag before changing account profiles.
+            self._layout_editing = False
+            self._layout_btn.set_active(False)
+            self._load_wall_preferences()
+            self._set_size_button_state()
         if client is None or not client.is_authenticated:
             self.deactivate_snapshot_updates()
             self._show_signed_out_state()
@@ -2252,13 +2366,13 @@ class CamerasPage(Gtk.Box):
         previous_selected_id = self._selected_device_id
 
         if not devices:
+            self._devices = []
             self._clear_grid()
             self._snapshot_cache.clear()
             self._status_page.set_title("No cameras found")
             self._status_page.set_description("No Ring cameras are linked to your account.")
             self._status_page.set_visible(True)
             self._scroll.set_visible(False)
-            self._devices = []
             self._obscured_previews.clear()
             self._order = []
             self._monitoring_active = False
@@ -2293,17 +2407,13 @@ class CamerasPage(Gtk.Box):
                 on_reorder=self._on_reorder,
                 move_by=self._move_camera_by,
                 on_activate=self._on_tile_activated,
+                on_play=self._show_live,
                 on_camera_settings=self._show_camera_settings,
                 is_layout_editing=lambda: self._layout_editing,
                 live_monitoring=self._show_monitoring_controls,
                 on_light_toggle=self._on_tile_light_toggle,
                 on_siren_toggle=self._on_tile_siren_toggle,
                 on_stream_status_changed=self._on_tile_stream_status_changed,
-            )
-            tile.set_tooltip_text(
-                "Drag or use arrow keys to move this camera"
-                if self._layout_editing
-                else "Open live view"
             )
             tile.update_ratio(self._size_mode)
             self._cards[device.id] = tile
@@ -2327,11 +2437,18 @@ class CamerasPage(Gtk.Box):
                 (device for device in visible_devices if int(device.id) == previous_selected_id),
                 visible_devices[0],
             )
-            self._select_monitoring_camera(selected, reveal=False)
+            request = getattr(self, "_requested_controls", None)
+            self._requested_controls = None
+            requested = request and request[0] == self._devices_request_generation
+            if requested and any(camera is request[1] for camera in visible_devices):
+                self._select_monitoring_camera(request[1], reveal=True)
+            else:
+                self._select_monitoring_camera(selected, reveal=False)
         # A newly discovered or replaced camera must not inherit an active stream.
         if (
             not reconcile
             and self._show_monitoring_controls
+            and not requested
             and (self._monitoring_active or _cfg.load().get("live_monitoring_autostart", False))
         ):
             if self._can_start_live_monitoring():
@@ -2777,10 +2894,9 @@ class CamerasPage(Gtk.Box):
         """Reattach running sessions to grid tiles after leaving focused view."""
         if not self._show_monitoring_controls:
             return
-        manager = get_live_session_manager()
         active_ids: set[int] = set()
         for device_id, tile in self._cards.items():
-            session = manager.session_for(device_id)
+            session = _session_for_camera(tile.device)
             if session is not None and session.active and LIVE_MONITORING_OWNER in session.owners:
                 tile.attach_existing_live_session()
                 active_ids.add(device_id)
@@ -2940,6 +3056,9 @@ class CamerasPage(Gtk.Box):
         self._snapshot_cancel_event = threading.Event()
 
     def _rebuild_grid(self) -> None:
+        self._grid.set_max_children_per_line(
+            3 if self._embedded else _density_columns(self._size_mode)
+        )
         while (child := self._grid.get_first_child()) is not None:
             self._grid.remove(child)
 

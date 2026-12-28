@@ -7,6 +7,7 @@ import pytest
 from ring_doorbell.const import PUSH_ACTION_DING, PUSH_NOTIFICATION_MOTION
 
 from halo_gtk import dashboard_page as ui
+from halo_gtk import ring_events
 from halo_gtk.dashboard_page import DashboardPage
 from tests.test_chime_details import Widget
 
@@ -35,13 +36,24 @@ class _Client:
 
     def __init__(self, name="Front door"):
         self.all_devices = (
-            SimpleNamespace(id=42, name=name),
-            SimpleNamespace(id=43, name="Garage"),
+            SimpleNamespace(id=42, name=name, family="doorbots"),
+            SimpleNamespace(id=43, name="Garage", family="stickup_cams"),
         )
+        self.recent_activity = ring_events.RecentCameraActivity()
         self.snapshot = object()
         self.calls = []
         self.alarm_callbacks = []
         self.event_callbacks = []
+
+    def publish(self, event):
+        self.recent_activity.record(event)
+        for callback in self.event_callbacks:
+            callback(event)
+
+    def get_chime_snapshot(self):
+        return None
+
+    get_intercom_snapshot = get_beams_snapshot = get_light_group_snapshot = get_chime_snapshot
 
     def add_alarm_callback(self, callback):
         self.alarm_callbacks.append(callback)
@@ -67,7 +79,7 @@ class _Client:
 class _Page:
     def __init__(self):
         self._client = None
-        self._account_client = None
+        self._coverage = Widget()
         self._callback_generation = 0
         self._alarm_callback = None
         self._event_callback = None
@@ -93,6 +105,7 @@ for _method in (
     "_on_alarm",
     "_on_event",
     "_render_events",
+    "_render_recent",
     "_open_event",
     "_navigate",
     "on_page_hidden",
@@ -108,8 +121,10 @@ def context(monkeypatch):
     monkeypatch.setattr(ui.Gtk, "Image", lambda **kwargs: SimpleNamespace(**kwargs))
     monkeypatch.setattr(ui.device_names, "display_name", lambda device: device.name)
     now = datetime(2026, 11, 16, 14, 41, tzinfo=UTC)
-    monkeypatch.setattr(ui, "datetime", SimpleNamespace(now=lambda: now))
-    state.received_time = now.astimezone().strftime("%H:%M")
+    monkeypatch.setattr(ring_events, "datetime", SimpleNamespace(now=lambda: now))
+    monkeypatch.setattr(ui, "add_connection_state_callback", lambda _: None)
+    monkeypatch.setattr(ui, "remove_connection_state_callback", lambda _: None)
+    state.received_time = f"{now.astimezone():%x} · {ui.clock_label(now.astimezone())}"
     return state
 
 
@@ -135,7 +150,7 @@ def test_refresh_reads_caches_and_binds_callbacks_once(context):
 def test_hiding_unsubscribes_idempotently_and_showing_keeps_same_account_activity(context):
     page, client = context.page, context.client
     page.refresh()
-    client.event_callbacks[0](_event())
+    client.publish(_event())
     retained = list(page._events)
 
     page.on_page_hidden()
@@ -152,7 +167,7 @@ def test_hiding_unsubscribes_idempotently_and_showing_keeps_same_account_activit
 def test_account_change_clears_old_activity_and_releases_old_callbacks(context, change):
     page, previous = context.page, context.client
     page.refresh()
-    previous.event_callbacks[0](_event())
+    previous.publish(_event())
     assert page._events
 
     if change == "replace":
@@ -166,7 +181,7 @@ def test_account_change_clears_old_activity_and_releases_old_callbacks(context, 
     assert page._events == []
     assert previous.alarm_callbacks == previous.event_callbacks == []
     assert len(page._events_list.children) == 1
-    assert page._events_list.children[0].title == "No new activity in this view"
+    assert page._events_list.children[0].title == "No recent camera alerts"
     expected = (context.client.snapshot, True) if change == "replace" else (None, False)
     assert page.shown_security[-1] == expected
 
@@ -201,7 +216,7 @@ def test_account_replaced_before_refresh_rejects_current_page_callbacks(context)
     context.client = _Client()
 
     previous.alarm_callbacks[0](object())
-    previous.event_callbacks[0](_event())
+    previous.publish(_event())
 
     assert page.shown_security == shown
     assert page._events == []
@@ -251,12 +266,12 @@ def test_event_names_and_ids_normalize_from_mapping_or_sdk_object(context, kind,
     if not mapping:
         event = SimpleNamespace(**event)
 
-    client.event_callbacks[0](event)
+    client.publish(event)
 
     assert page._events == [(42, 123, title, "Front door", context.received_time)]
     row = page._events_list.children[0]
     assert row.title == title
-    assert row.subtitle == f"Front door · Received at {context.received_time}"
+    assert row.subtitle == f"{context.received_time} · Front door"
 
 
 @pytest.mark.parametrize(
@@ -273,17 +288,17 @@ def test_unrelated_or_unresolvable_events_do_not_create_activity(context, event)
     page, client = context.page, context.client
     page.refresh()
 
-    client.event_callbacks[0](event)
+    client.publish(event)
 
     assert page._events == []
-    assert page._events_list.children[0].title == "No new activity in this view"
+    assert page._events_list.children[0].title == "No recent camera alerts"
 
 
 def test_event_deduplication_is_scoped_to_device_and_reorders_newest_first(context):
     page, client = context.page, context.client
     page.refresh()
     for event in (_event(1), _event(1, device_id=43), _event(2), _event(1, kind="ding")):
-        client.event_callbacks[0](event)
+        client.publish(event)
 
     assert [(item[0], item[1]) for item in page._events] == [(42, 1), (42, 2), (43, 1)]
     assert page._events[0][2] == "Doorbell rang"
@@ -294,18 +309,19 @@ def test_recent_activity_remains_bounded_without_history_fetches(context):
     page, client = context.page, context.client
     page.refresh()
     for event_id in range(20):
-        client.event_callbacks[0](_event(event_id))
+        client.publish(_event(event_id))
 
     assert [item[1] for item in page._events] == [19, 18, 17]
     assert len(page._events_list.children) == 3
-    assert client.calls == ["alarm-cache", *[("device-cache", 42)] * 20]
+    assert client.calls[0] == "alarm-cache"
+    assert set(client.calls[1:]) == {("device-cache", 42)}
 
 
 def test_activity_rows_bind_their_own_device_and_event_targets(context):
     page, client = context.page, context.client
     page.refresh()
-    client.event_callbacks[0](_event(1))
-    client.event_callbacks[0](_event(2, device_id=43))
+    client.publish(_event(1))
+    client.publish(_event(2, device_id=43))
 
     for row in page._events_list.children:
         row.activate()
@@ -318,7 +334,7 @@ def test_activity_rows_bind_their_own_device_and_event_targets(context):
 def test_unavailable_event_id_keeps_activity_but_routes_to_full_history(context, event_id):
     page, client = context.page, context.client
     page.refresh()
-    client.event_callbacks[0](_event(event_id))
+    client.publish(_event(event_id))
 
     page._events_list.children[0].activate()
 
@@ -350,8 +366,60 @@ def test_activity_device_names_render_as_literal_text(context):
     page, client = context.page, context.client
     client.all_devices[0].name = "<b>Front & rear</b>"
     page.refresh()
-    client.event_callbacks[0](_event())
+    client.publish(_event())
 
     row = page._events_list.children[0]
-    assert row.subtitle == f"<b>Front & rear</b> · Received at {context.received_time}"
+    assert row.subtitle == f"{context.received_time} · <b>Front & rear</b>"
     assert row.use_markup is False
+
+
+def test_camera_alerts_arriving_elsewhere_reappear_with_date_and_gap(context):
+    page, client = context.page, context.client
+    client.recent_activity.connection(True)
+    page.refresh()
+    client.publish(_event(1))
+    old_row = page._events_list.children[0]
+    page.on_page_hidden()
+    assert not page._events
+    client.publish(_event(2, device_id=43))
+    client.recent_activity.connection(False)
+    client.recent_activity.connection(True)
+    assert not page._events
+    page.refresh()
+    assert [event[:2] for event in page._events] == [(43, 2), (42, 1)]
+    assert page._events[0][-1] == context.received_time
+    assert "missing" in page._coverage.label
+    context.client = _Client()
+    old_row.activate()
+    assert not page.opened_events
+    page.refresh()
+    assert not page._events and "interrupted" not in page._coverage.label
+
+
+def test_alerts_hidden_by_device_removal_do_not_display_retired_names(context):
+    page, client = context.page, context.client
+    page.refresh()
+    page.on_page_hidden()
+    client.publish(_event(1))
+    client.all_devices = client.all_devices[1:]
+    page.refresh()
+    assert not page._events
+
+
+def test_real_client_records_even_without_overview_and_empties_on_stop(monkeypatch):
+    from halo_gtk import notifications, ring_client
+
+    client = ring_client.RingClient()
+    client._published_generation = 7
+    monkeypatch.setattr(ring_client, "_client", client)
+    monkeypatch.setattr(ring_client, "_active_client_generation", 7)
+    monkeypatch.setattr(notifications, "send_ring_notification", lambda *_: None)
+    target = SimpleNamespace(generation=7)
+    for number in range(1, 101):
+        client._dispatch_event(_event(number), target)
+    alerts, _, _ = client.recent_activity.snapshot()
+    assert len(alerts) == 24 and alerts[0].event_id == 100
+    assert not hasattr(alerts[0], "name")
+    client.stop()
+    client._dispatch_event(_event(101), target)
+    assert client.recent_activity.snapshot() == ((), False, False)

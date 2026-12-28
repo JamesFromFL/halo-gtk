@@ -19,6 +19,11 @@ MAX_LAYOUT_NAME_LENGTH = 50
 
 _CUSTOM_RE = re.compile(r"^Custom (?P<number>\d+)$")
 _VALID_SIZES = {"small", "medium", "large"}
+_unreadable = None
+
+
+def read_failed() -> bool:
+    return _unreadable == profile.device_file(LAYOUTS_FILE)
 
 
 def _normalise_ids(value: Any) -> list[int]:
@@ -71,20 +76,42 @@ def _normalise_layout(value: Any) -> dict[str, Any] | None:
 
 def load_layouts() -> list[dict[str, Any]]:
     """Load saved custom layouts from disk."""
+    global _unreadable
+    path = profile.device_file(LAYOUTS_FILE)
     try:
-        raw_layouts = _existing(profile.device_file(LAYOUTS_FILE))
-    except (OSError, ValueError):
+        raw_layouts = _existing(path)
+    except (OSError, ValueError, RecursionError):
+        _unreadable = path
         return []
 
+    _unreadable = None
     layouts: list[dict[str, Any]] = []
     seen: set[str] = set()
     for item in raw_layouts:
         layout = _normalise_layout(item)
         if layout is None or layout["id"] in seen:
+            _unreadable = path
             continue
+        if not _valid_layout(item):
+            _unreadable = path
         layouts.append(layout)
         seen.add(layout["id"])
     return layouts
+
+
+def _valid_layout(item):
+    return (
+        isinstance(item, dict)
+        and isinstance(item.get("id"), str)
+        and bool(item["id"].strip())
+        and isinstance(item.get("name"), str)
+        and isinstance(item.get("size"), str)
+        and item["size"] in _VALID_SIZES
+        and all(
+            isinstance(item.get(key), list) and len(_normalise_ids(item[key])) == len(item[key])
+            for key in ("visible", "order")
+        )
+    )
 
 
 def _existing(path):
@@ -100,7 +127,11 @@ def _existing(path):
 def save_layouts(layouts: list[dict[str, Any]]) -> None:
     """Persist custom layouts, discarding malformed records."""
     path = profile.device_file(LAYOUTS_FILE, writing=True)
-    _existing(path)
+    previous = _existing(path)
+    if any(not _valid_layout(item) for item in previous) or len(
+        {item["id"].strip() for item in previous}
+    ) != len(previous):
+        raise ValueError("Repair the saved layouts before editing them.")
     normalised = [
         layout for layout in (_normalise_layout(item) for item in layouts) if layout is not None
     ]

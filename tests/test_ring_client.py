@@ -918,9 +918,9 @@ async def test_async_event_history_attaches_device_to_events():
 
 
 @pytest.mark.asyncio
-async def test_async_event_history_passes_backend_history_parameters():
+async def test_async_event_history_filters_locally_and_advances_from_oldest_raw_event():
     client = RingClient()
-    included = _FakeDevice(history=[{"id": 4}])
+    included = _FakeDevice(history=[{"id": 4, "kind": "motion"}, {"id": 2, "kind": "ding"}])
     skipped = _FakeDevice(history=[{"id": 9}])
     client._ring = _FakeRing([included, skipped])
 
@@ -933,14 +933,8 @@ async def test_async_event_history_passes_backend_history_parameters():
     )
 
     assert [event["id"] for event in page.events] == [4]
-    assert included.history_calls == [
-        {
-            "limit": 25,
-            "kind": "motion",
-            "older_than": 99,
-            "enforce_limit": True,
-        }
-    ]
+    assert included.history_calls == [{"limit": 25, "older_than": 99}]
+    assert page.cursors == {included.id: 2}
     assert skipped.history_calls == []
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from gettext import gettext as _
 from pathlib import Path
 
 import gi
@@ -11,7 +12,7 @@ gi.require_version("Adw", "1")
 gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
 
-from gi.repository import Adw, Gdk, GdkPixbuf, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk  # noqa: E402
 
 from halo_gtk import APP_ID, config, device_names  # noqa: E402
 from halo_gtk.alarm_page import AlarmPage  # noqa: E402
@@ -22,6 +23,7 @@ from halo_gtk.devices_page import DevicesPage  # noqa: E402
 from halo_gtk.focused_live_page import FocusedLivePage  # noqa: E402
 from halo_gtk.history_page import HistoryPage  # noqa: E402
 from halo_gtk.live_sessions import get_live_session_manager  # noqa: E402
+from halo_gtk.navigation import DESTINATIONS  # noqa: E402
 from halo_gtk.ring_client import (  # noqa: E402
     LISTENER_CONNECTED,
     LISTENER_CONNECTING,
@@ -35,14 +37,7 @@ from halo_gtk.ui_style import install_ui_style  # noqa: E402
 
 _log = logging.getLogger(__name__)
 
-_PAGE_LABELS: dict[str, str] = {
-    "dashboard": "Overview",
-    "cameras": "Cameras",
-    "history": "Activity",
-    "devices": "Devices",
-    "alarm": "Security",
-    "focused_live": "Live",
-}
+_PAGE_LABELS = {**DESTINATIONS, "focused_live": _("Live")}
 
 
 class RingWindow(Adw.ApplicationWindow):
@@ -61,6 +56,10 @@ class RingWindow(Adw.ApplicationWindow):
         self._resume_after_hide = True
         self.connect("close-request", self._on_close_request)
         self.connect("map", self._on_map)
+        for name in (*DESTINATIONS, "back", "search"):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", self._navigate, name)
+            self.add_action(action)
         self._build_ui()
         add_connection_state_callback(self._on_listener_state)
         self.refresh()
@@ -182,6 +181,8 @@ class RingWindow(Adw.ApplicationWindow):
         )
 
         self._devices_page = DevicesPage(
+            on_open_camera=self.open_camera_controls,
+            on_open_security=self.open_alarm_location,
             on_show_cameras=lambda: self._show_page("cameras"),
             on_show_security=lambda: self._show_page("alarm"),
         )
@@ -344,13 +345,36 @@ class RingWindow(Adw.ApplicationWindow):
         finally:
             self._syncing_appearance = False
 
-    def _build_menu(self):
-        from gi.repository import Gio
+    def _navigate(self, _action, _parameter, name):
+        if name == "back":
+            self._on_back_clicked()
+        elif name == "search":
+            if self._active_page_name != "devices":
+                self._show_page("devices")
+            self._devices_page.focus_search()
+        elif name != self._active_page_name:
+            self._show_page(name)
 
+    def open_camera_controls(self, device_id):
+        client = get_client()
+        device = client.get_device_by_id(device_id) if client is not None else None
+        if device is None:
+            self._toast_overlay.add_toast(Adw.Toast(title=_("Camera unavailable")))
+            return
+        self._show_page("cameras")
+        self._cameras_page.select_after_refresh(device)
+
+    def _build_menu(self):
         menu = Gio.Menu()
-        menu.append("Settings", "app.settings")
-        menu.append("About", "app.about")
-        menu.append("Quit", "app.quit")
+        routes = Gio.Menu()
+        for page, label in DESTINATIONS.items():
+            routes.append(label, "win." + page)
+        routes.append(_("Back"), "win.back")
+        menu.append(_("Search Devices"), "win.search")
+        menu.append_submenu(_("Go To"), routes)
+        menu.append(_("Settings"), "app.settings")
+        menu.append(_("About"), "app.about")
+        menu.append(_("Quit"), "app.quit")
         return menu
 
     # ------------------------------------------------------------------

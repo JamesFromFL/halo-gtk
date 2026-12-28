@@ -21,11 +21,17 @@ from halo_gtk.alarm.history import (  # noqa: E402
     coverage_summary,
     pagination_overlap,
 )
+from halo_gtk.display_time import clock_label  # noqa: E402
 from halo_gtk.local_alarm_history import SAVED_COVERAGE, LocalHistoryError  # noqa: E402
 from halo_gtk.ring_client import get_client  # noqa: E402
 
 # No unbounded thread/executor queue when selection changes rapidly.
 _WORKERS = threading.BoundedSemaphore(2)
+
+
+def _display_time(value):
+    local = value.astimezone()
+    return f"{local:%x} {clock_label(local, seconds=True)} {local:%Z}"
 
 
 class AlarmHistoryView(Gtk.Box):
@@ -57,10 +63,19 @@ class AlarmHistoryView(Gtk.Box):
         self._account_generation = None
         self._saved_mode = False
         header = Gtk.Box(spacing=8)
-        back = Gtk.Button(label="Camera history")
+        back = Gtk.Button(icon_name="go-previous-symbolic", tooltip_text="Camera history")
+        back.update_property([Gtk.AccessibleProperty.LABEL], ["Camera history"])
         back.connect("clicked", lambda *_: on_camera_history() if on_camera_history else None)
         header.append(back)
-        self._refresh_button = Gtk.Button(label="Refresh", halign=Gtk.Align.END, hexpand=True)
+        self._refresh_button = Gtk.Button(
+            icon_name="view-refresh-symbolic",
+            tooltip_text="Refresh alarm history",
+            halign=Gtk.Align.END,
+            hexpand=True,
+        )
+        self._refresh_button.update_property(
+            [Gtk.AccessibleProperty.LABEL], ["Refresh alarm history"]
+        )
         self._refresh_button.connect("clicked", lambda *_: self.refresh(force=True))
         header.append(self._refresh_button)
         settings = Gtk.Button(
@@ -82,7 +97,14 @@ class AlarmHistoryView(Gtk.Box):
         self._location.update_property([Gtk.AccessibleProperty.LABEL], ["Alarm location"])
         self._location.connect("notify::selected", self._location_changed)
         self.append(self._location)
-        filters = Gtk.Box(spacing=8, homogeneous=True)
+        filters = Gtk.FlowBox(
+            selection_mode=Gtk.SelectionMode.NONE,
+            min_children_per_line=1,
+            max_children_per_line=2,
+            homogeneous=True,
+            row_spacing=8,
+            column_spacing=8,
+        )
         self._category = Gtk.DropDown.new_from_strings(
             ["All event types", "Mode", "Alarm", "Other"]
         )
@@ -90,11 +112,13 @@ class AlarmHistoryView(Gtk.Box):
         self._category.update_property([Gtk.AccessibleProperty.LABEL], ["Alarm event type"])
         self._category.connect("notify::selected", lambda *_: self._render())
         filters.append(self._category)
+        self._category.get_parent().set_focusable(False)
         self._device = Gtk.DropDown.new_from_strings(["All devices"])
         self._device.set_tooltip_text("Alarm device")
         self._device.update_property([Gtk.AccessibleProperty.LABEL], ["Alarm device"])
         self._device.connect("notify::selected", lambda *_: self._render())
         filters.append(self._device)
+        self._device.get_parent().set_focusable(False)
         self.append(filters)
         self._message = Gtk.Label(wrap=True, xalign=0, selectable=True)
         self.append(self._message)
@@ -107,7 +131,7 @@ class AlarmHistoryView(Gtk.Box):
         scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
         scroll.set_child(self._rows)
         self.append(scroll)
-        self._older = Gtk.Button(label="Load older Alarm events", halign=Gtk.Align.CENTER)
+        self._older = Gtk.Button(label="Load Older Events", halign=Gtk.Align.CENTER)
         self._older.connect("clicked", lambda *_: self._fetch(append=True))
         self._older.set_visible(False)
         self.append(self._older)
@@ -451,8 +475,6 @@ class AlarmHistoryView(Gtk.Box):
     def _render(self) -> None:
         if self._updating:
             return
-        while (row := self._rows.get_first_child()) is not None:
-            self._rows.remove(row)
         category_index = self._category.get_selected()
         category = (None, "mode", "alarm", "other")[min(category_index, 3)]
         index = self._device.get_selected()
@@ -462,17 +484,25 @@ class AlarmHistoryView(Gtk.Box):
             for event in self._events
             if (category is None or event.kind == category) and (zid is None or event.zid == zid)
         ]
-        for event in events:
+        saved = getattr(self, "_saved_mode", False)
+        previous = getattr(self, "_rendered_events", ())
+        if getattr(self, "_rendered_saved", None) != saved or events[: len(previous)] != list(
+            previous
+        ):
+            while (row := self._rows.get_first_child()) is not None:
+                self._rows.remove(row)
+            previous = ()
+        self._rendered_saved = saved
+        self._rendered_events = tuple(events)
+        for event in events[len(previous) :]:
             when = (
-                event.occurred_at.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+                _display_time(event.occurred_at)
                 if (event.occurred_at is not None)
                 else "Ring timestamp unavailable"
             )
             detail = f"{when} · {event.provenance}"
             if getattr(self, "_saved_mode", False):
-                detail += " · Retrieved " + event.retrieved_at.astimezone().strftime(
-                    "%Y-%m-%d %H:%M:%S %Z"
-                )
+                detail += " · Retrieved " + _display_time(event.retrieved_at)
             if event.actor:
                 detail += f" · {event.actor}"
             row = Adw.ActionRow(

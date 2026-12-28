@@ -300,3 +300,96 @@ def test_delayed_banner_callback_cannot_replace_newer_status(monkeypatch):
     rc._dispatch_connection_state(seen.append, rc.LISTENER_CONNECTING, 21)
     rc._dispatch_connection_state(seen.append, rc.LISTENER_CONNECTED, 21)
     assert seen == [rc.LISTENER_CONNECTED]
+
+
+@pytest.mark.asyncio
+async def test_sparse_sdk_history_advances_empty_filtered_pages_one_request_at_a_time():
+    from ring_doorbell import Ring
+
+    client = rc.RingClient()
+    ring = client._ring = Ring(None)
+    ring.devices_data = {"doorbots": {7: {"kind": "doorbell", "description": "Test"}}}
+    requests = []
+
+    async def query(_url, *, extra_params):
+        requests.append(extra_params)
+        offset = extra_params.get("older_than", 201)
+        rows = [
+            {
+                "id": number,
+                "kind": "ding" if number == 16 else "motion",
+                "created_at": "2026-11-20T10:50:41Z",
+            }
+            for number in range(offset - 1, max(0, offset - 51), -1)
+        ]
+        return SimpleNamespace(json=lambda: rows)
+
+    ring.async_query = query
+    cursor = {}
+    for index in range(5):
+        page = await client._async_event_history(
+            6400, kind="ding", enforce_limit=True, older_than=cursor
+        )
+        assert not page.failed
+        assert len(requests) == index + 1
+        assert requests[-1]["limit"] == 50
+        assert requests[-1].get("older_than") == cursor.get(7)
+        assert [item["id"] for item in page.events] == ([16] if index == 3 else [])
+        assert page.exhausted == ({7} if index == 4 else set())
+        cursor = page.cursors
+
+
+@pytest.mark.asyncio
+async def test_history_page_timeout_returns_ready_peers_and_cancels_slow_calls(monkeypatch):
+    client = rc.RingClient()
+    monkeypatch.setattr(rc, "_HISTORY_PAGE_TIMEOUT", 0.07)
+    cancelled, active, maximum = [], set(), []
+
+    async def history(device_id, **_kwargs):
+        if device_id == 1:
+            return [{"id": 82}]
+        active.add(device_id)
+        maximum.append(len(active))
+        try:
+            await asyncio.Event().wait()
+        finally:
+            active.remove(device_id)
+            cancelled.append(device_id)
+
+    cameras = [
+        SimpleNamespace(
+            id=index,
+            family="doorbots",
+            async_history=lambda index=index, **kwargs: history(index, **kwargs),
+        )
+        for index in range(1, 8)
+    ]
+    client._ring = SimpleNamespace(devices=lambda: SimpleNamespace(all_devices=cameras))
+    page = await client._async_event_history(50)
+    assert page.cursors == {1: 82}
+    assert [row["id"] for row in page.events] == [82]
+    assert page.failed == set(range(2, 8))
+    assert not active and len(cancelled) == max(maximum) == 3
+
+
+@pytest.mark.asyncio
+async def test_navigation_cancels_camera_history_in_flight():
+    client = rc.RingClient()
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+    cancel = threading.Event()
+
+    async def history(**_kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    camera = SimpleNamespace(id=7, family="doorbots", async_history=history)
+    client._ring = SimpleNamespace(devices=lambda: SimpleNamespace(all_devices=[camera]))
+    task = asyncio.create_task(client._async_event_history(50, cancel_event=cancel))
+    await asyncio.wait_for(started.wait(), 1)
+    history_page._cancel_history_fetch(SimpleNamespace(_history_cancel=cancel))
+    await asyncio.wait_for(task, 1)
+    assert stopped.is_set()

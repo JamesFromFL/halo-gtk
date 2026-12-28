@@ -107,6 +107,11 @@ This section tracks the work toward Halo GTK's first tagged release.
   compatibility contracts.
 
 ### Fixed
+- Reflow compact views, separate camera selection from Play, and show original
+  Wi-Fi readings. Devices search includes cameras, sensors and other locations.
+- Keep recent alerts across navigation and update Activity and sensor rows
+  incrementally. Bound filtered history reads and allow independent retries.
+- Surface settings save failures and preserve unsaved changes during close.
 - Renew owned camera sessions, release waiting views and discard stale decoded
   frames under load. Optional diagnostics now measure each stream separately.
 - Talk waits for microphone input and reports stalls. Live screenshots require

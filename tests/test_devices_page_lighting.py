@@ -5,7 +5,8 @@ from types import SimpleNamespace
 import pytest
 
 from halo_gtk import devices_page as ui
-from halo_gtk.devices_page import DevicesPage, _device_counts
+from halo_gtk.device_index import device_index
+from halo_gtk.devices_page import DevicesPage
 from tests import test_light_group_details as helpers
 from tests.test_chime_details import account as chime_account
 from tests.test_devices_page import PageHarness as ChimePageHarness
@@ -62,7 +63,7 @@ def test_hidden_refresh_reads_cache_only(page, lighting):
 
 def test_groups_are_not_added_to_physical_device_count():
     sdk = [SimpleNamespace(family=family) for family in ("doorbots", "chimes", "groups", "groups")]
-    assert _device_counts(sdk, chime_account()) == (2, 1, ["chimes", "doorbots"])
+    assert device_index(sdk, chime_account()).counts() == (2, 1, ["chimes", "doorbots"])
 
 
 def test_shown_loads_locations_then_only_selected_list_and_is_idempotent(page, lighting):
@@ -145,3 +146,25 @@ def test_authoritative_location_removal_retires_selection(page, lighting):
     lighting.timer.drain()
     assert page._light_selected_id is None
     assert page._light_rows[0].title == "No lighting locations reported"
+
+
+def test_search_opens_cached_other_location_without_switching_selected_list(
+    page, lighting, monkeypatch
+):
+    lighting.client.light_snapshot = snapshot(
+        location(), location(group(location_id="garden"), location_id="garden", name="Garden")
+    )
+    page.on_page_shown()
+    assert page._light_selected_id == "home"
+    opened = []
+
+    def details(_client, loc, gid):
+        opened.append((loc, gid))
+        return SimpleNamespace(connect=lambda *_: None, present=lambda *_: None)
+
+    monkeypatch.setattr(ui, "LightGroupDetails", details)
+    before = list(lighting.client.calls)
+    page._open_light_group(None, 5, "garden", 3, "lights", 2, from_search=True)
+    page._open_light_group(None, 5, "garden", 3, "lights", 99, from_search=True)
+    assert opened == [("garden", "lights")]
+    assert page._light_selected_id == "home" and before == lighting.client.calls

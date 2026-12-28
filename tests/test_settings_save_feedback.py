@@ -1,5 +1,6 @@
 """Local save failures preserve persisted controls and expose an outcome."""
 
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -30,20 +31,38 @@ def test_disk_failure_reverts_tray_switch_without_app_side_effect(monkeypatch):
     assert applied == []
 
 
-def test_entry_save_failure_restores_persisted_text(monkeypatch):
+@pytest.fixture
+def messages_page(monkeypatch):
     page = module.SettingsPage.__new__(module.SettingsPage)
     page._refreshing = False
+    page._pending_messages = {}
+    page._writing_messages = {}
+    page._message_timeout = 0
+    page._close_after_save = None
+    monkeypatch.setattr(module.GLib, "idle_add", lambda callback, *args: callback(*args))
+    return page
+
+
+def test_entry_save_failure_restores_persisted_text(monkeypatch, messages_page):
+    page = messages_page
     row = SimpleNamespace(text="changed")
     row.get_text = lambda: row.text
     messages = []
-    page._show_save_error = messages.append
+    finished = threading.Event()
+    page._show_save_error = lambda msg: (messages.append(msg), finished.set())
     page.refresh = lambda: setattr(row, "text", "saved")
     monkeypatch.setattr(module._config, "load", lambda: {"custom_motion_message": "saved"})
     monkeypatch.setattr(
         module._config, "save", lambda _cfg: (_ for _ in ()).throw(OSError("read only"))
     )
     page._on_custom_message_changed(row, None, "custom_motion_message")
+    closed = []
+    assert page.defer_close_for_messages(lambda: closed.append(True))
+    assert finished.wait(2) and not closed
     assert row.text == "saved" and len(messages) == 1
+    assert page._close_after_save is None
+    # The failed close was cancelled. A new close can keep the prior setting.
+    assert not page.defer_close_for_messages(lambda: closed.append(True))
 
 
 def test_failed_config_save_restores_autostart_file(monkeypatch):
@@ -146,3 +165,119 @@ def test_account_worker_error_does_not_render_signed_query(monkeypatch, operatio
     assert len(displayed) == 1
     assert "secret-token" not in displayed[0] and "Signature" not in displayed[0]
     assert "https://" not in displayed[0]
+
+
+def test_typing_coalesces_and_close_waits_for_last_write_without_blocking(
+    monkeypatch, messages_page
+):
+    started, release, closed = threading.Event(), threading.Event(), threading.Event()
+    writes = []
+
+    def delayed(changes):
+        writes.append(changes)
+        started.set()
+        assert release.wait(3)
+
+    page = messages_page
+    monkeypatch.setattr(module._config, "update", delayed)
+    row = SimpleNamespace(get_text=lambda: row.text)
+    for row.text in ("F", "Fr", "Front"):
+        page._on_custom_message_changed(row, None, "custom_motion_message")
+    assert not writes
+    page._flush_custom_messages()
+    assert started.wait(1)
+    try:
+        row.text = "Front door"
+        page._on_custom_message_changed(row, None, "custom_motion_message")
+        assert page.defer_close_for_messages(closed.set)
+        assert not closed.is_set()
+        assert writes == [{"custom_motion_message": "Front"}]
+    finally:
+        release.set()
+    assert closed.wait(2)
+    assert writes[-1] == {"custom_motion_message": "Front door"} and len(writes) == 2
+    assert not page.defer_close_for_messages(closed.set)
+
+
+def test_delete_all_layouts_failure_never_reports_success(monkeypatch):
+    page = module.SettingsPage.__new__(module.SettingsPage)
+    messages = []
+    page._set_live_monitoring_message = messages.append
+    page._refresh_main_window = lambda: pytest.fail("Unchanged layouts should not be refreshed")
+
+    def denied(_layouts):
+        raise PermissionError("synthetic error")
+
+    monkeypatch.setattr(module.live_layouts, "save_layouts", denied)
+    page._on_delete_live_monitoring_layouts_confirmed(None, "delete", module.get_client())
+    assert len(messages) == 1 and "Could not save" in messages[0]
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_app_quit_waits_for_pending_settings_and_cancels_on_error(
+    monkeypatch, messages_page, failed
+):
+    from halo_gtk import app
+
+    page = messages_page
+    closed, errors, writes = [], [], []
+    page._pending_messages = {"custom_alarm_message": "New text"}
+    page.refresh = lambda: None
+    page._show_save_error = errors.append
+    monkeypatch.setattr(app, "SettingsWindow", module.SettingsPage)
+    monkeypatch.setattr(
+        module.threading,
+        "Thread",
+        lambda *, target, name: SimpleNamespace(start=lambda: writes.append(target)),
+    )
+    application = SimpleNamespace(
+        get_windows=lambda: [page], quit=lambda: closed.append(True), _quitting=False
+    )
+    application.request_quit = lambda: app.RingApplication.request_quit(application)
+
+    def save(changes):
+        assert changes == {"custom_alarm_message": "New text"}
+        if failed:
+            raise PermissionError
+
+    monkeypatch.setattr(module._config, "update", save)
+    application.request_quit()
+    assert not application._quitting and not closed and len(writes) == 1
+    writes[0]()
+    assert bool(errors) == failed
+    if failed:
+        assert not application._quitting and not closed
+        application.request_quit()
+    assert application._quitting and closed == [True]
+
+
+@pytest.mark.parametrize(
+    "unreadable",
+    [
+        "invalid",
+        '{"layouts":[null]}',
+        '{"layouts":[{"id":"x","size":"small","order":[false],"visible":[],"name":true}]}',
+    ],
+)
+def test_malformed_layout_original_is_preserved(tmp_path, monkeypatch, unreadable):
+    path = tmp_path / "layouts.json"
+    path.write_text(unreadable)
+    monkeypatch.setattr(module.live_layouts, "LAYOUTS_FILE", path)
+    module.live_layouts.load_layouts()
+    assert module.live_layouts.read_failed()
+    with pytest.raises(ValueError):
+        module.live_layouts.save_layouts([])
+    assert path.read_text() == unreadable
+
+
+def test_malformed_nickname_original_is_preserved(tmp_path, monkeypatch):
+    from halo_gtk import device_names
+
+    path = tmp_path / "names.json"
+    original = '{"nicknames":{"1": {"invalid":true}}}'
+    path.write_text(original)
+    monkeypatch.setattr(device_names, "NICKNAMES_FILE", path)
+    assert device_names.get_nickname("1") == "" and device_names.read_failed()
+    with pytest.raises(ValueError):
+        device_names.set_nickname("1", "new")
+    assert path.read_text() == original

@@ -197,6 +197,7 @@ def test_async_stream_failure_clears_tile_active_state_for_retry(monkeypatch):
     )
     monkeypatch.setattr(cameras_page, "get_live_session_manager", lambda: manager)
 
+    session.device = tile.device
     CameraTile._refresh_stream_state(tile)
 
     assert tile._live_active is False
@@ -267,7 +268,7 @@ def test_refresh_keeps_saved_layouts_that_match_a_partial_inventory(tmp_path, mo
         _devices=[SimpleNamespace(id=1)],
         _layout_is_default_equivalent=lambda _layout: True,
         _is_default_live_layout=lambda: True,
-        _layout_select_btn=SimpleNamespace(set_label=lambda _label: None),
+        _layout_name=SimpleNamespace(set_label=lambda _label: None),
         _save_layout_btn=SimpleNamespace(set_sensitive=lambda _value: None),
         _rename_layout_btn=SimpleNamespace(set_visible=lambda _value: None),
         _delete_layout_btn=SimpleNamespace(set_visible=lambda _value: None),
@@ -292,7 +293,7 @@ def test_saved_layout_restores_live_selection_without_discarding_missing_members
     page._legacy_hidden_ids = set()
     page._layout_popover = SimpleNamespace(popdown=lambda: None)
     page._set_size_button_state = lambda: None
-    page._persist_live_monitoring_state = lambda: None
+    page._persist_live_monitoring_state = lambda: True
     populated = []
     page._populate_devices = populated.append
     monkeypatch.setattr(
@@ -708,3 +709,53 @@ def test_repeated_fallback_retains_receipt_time(monkeypatch, origin):
     assert page._snapshot_cache[12].origin == origin
     page._set_card_snapshot(12, CameraPreview(b"different", lease, 155.0, origin))
     assert page._snapshot_cache[12].received_at == 155.0
+
+
+def test_old_camera_tile_cannot_detach_or_display_same_id_replacement(monkeypatch):
+    from unittest.mock import Mock
+
+    from halo_gtk import cameras_page
+
+    tile = Mock(_live_monitoring=True, device=SimpleNamespace(id=1))
+    session = Mock(device=SimpleNamespace(id=1))
+    manager = Mock()
+    manager.session_for.return_value = session
+    monkeypatch.setattr(cameras_page, "get_live_session_manager", lambda: manager)
+    CameraTile.attach_existing_live_session(tile)
+    CameraTile.stop_live_monitoring(tile)
+    session.attach_to.assert_not_called()
+    manager.release.assert_not_called()
+    assert tile.mark_live_monitoring_stopped.call_count == 2
+
+
+def test_dragging_writes_only_on_save_and_failed_save_restores_wall(monkeypatch):
+    from halo_gtk import cameras_page
+
+    page = CamerasPage.__new__(CamerasPage)
+    page._show_monitoring_controls = True
+    page._devices = [SimpleNamespace(id=i, name=str(i)) for i in [1, 2, 3]]
+    page._cards = {device.id: device for device in page._devices}
+    page._order = [1, 2, 3]
+    page._camera_order_config_key = "live_monitoring_camera_order"
+    page._grid_size_config_key = "live_monitoring_grid_size"
+    page._set_size_button_state = page._rebuild_grid = page._refresh_live_layout_state = lambda: (
+        None
+    )
+    page._rebuild_live_camera_selection = lambda *_: None
+    writes, errors = [], []
+
+    def denied(cfg):
+        writes.append(cfg)
+        raise PermissionError("read only")
+
+    monkeypatch.setattr(
+        cameras_page._cfg, "load", lambda: {"live_monitoring_camera_order": [1, 2, 3]}
+    )
+    monkeypatch.setattr(cameras_page._cfg, "save", denied)
+    monkeypatch.setattr(cameras_page, "show_toast", lambda _, message: errors.append(message))
+    page._on_reorder(3, 1)
+    page._on_reorder(2, 1)
+    assert not writes and page._order == [3, 2, 1]
+    page._save_camera_order()
+    assert page._order == [1, 2, 3] and len(writes) == 1
+    assert len(errors) == 1 and "Could not save" in errors[0]

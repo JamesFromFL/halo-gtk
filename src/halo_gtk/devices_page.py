@@ -22,6 +22,7 @@ from halo_gtk.chime_details import (  # noqa: E402
     _connection_text,
     _write_reason,
 )
+from halo_gtk.device_index import DeviceIndex, client_device_index  # noqa: E402
 from halo_gtk.intercom_details import IntercomDetails, IntercomViewSession  # noqa: E402
 from halo_gtk.intercom_details import _fresh as _intercom_fresh  # noqa: E402
 from halo_gtk.intercom_details import _retry as _intercom_retry  # noqa: E402
@@ -33,7 +34,6 @@ from halo_gtk.light_group_details import (  # noqa: E402
 )
 from halo_gtk.ring_client import get_client  # noqa: E402
 
-_CAMERA_FAMILIES = frozenset({"doorbots", "authorized_doorbots", "stickup_cams"})
 _FAMILY_LABELS = {
     "doorbots": "Doorbells",
     "authorized_doorbots": "Shared doorbells",
@@ -41,6 +41,8 @@ _FAMILY_LABELS = {
     "chimes": "Chimes",
     "intercoms": "Intercoms",
     "other": "Other devices",
+    "security": "Security",
+    "beams": "Beams lights",
 }
 
 
@@ -60,42 +62,6 @@ def _location_factory():
     return factory
 
 
-def _device_counts(devices, snapshot, intercom_snapshot=None):
-    """Replace the SDK Chime contribution once a DTO inventory is available."""
-    devices = [device for device in devices if getattr(device, "family", None) != "groups"]
-    intercom_count = 0
-    if intercom_snapshot is not None and intercom_snapshot.has_inventory:
-        from halo_gtk.intercom import KINDS
-
-        devices = [
-            device
-            for device in devices
-            if not (
-                getattr(device, "family", None) == "other"
-                and getattr(device, "kind", None) in KINDS
-            )
-        ]
-        intercom_count = len(intercom_snapshot.devices)
-    families = {getattr(device, "family", None) or "other" for device in devices}
-    if intercom_count:
-        families.add("intercoms")
-    sdk_chimes = sum(getattr(device, "family", None) == "chimes" for device in devices)
-    chime_count = (
-        len(snapshot.devices)
-        if (
-            snapshot is not None
-            and (snapshot.has_inventory or snapshot.complete or snapshot.devices)
-        )
-        else sdk_chimes
-    )
-    if chime_count:
-        families.add("chimes")
-    else:
-        families.discard("chimes")
-    cameras = sum(getattr(device, "family", None) in _CAMERA_FAMILIES for device in devices)
-    return len(devices) - sdk_chimes + chime_count + intercom_count, cameras, sorted(families)
-
-
 class DevicesPage(Gtk.ScrolledWindow):
     """Overview rendering is cache-only, including when the page is hidden."""
 
@@ -104,6 +70,8 @@ class DevicesPage(Gtk.ScrolledWindow):
         *,
         on_show_cameras: Callable[[], None] | None = None,
         on_show_security: Callable[[], None] | None = None,
+        on_open_camera: Callable[[int], None] | None = None,
+        on_open_security: Callable | None = None,
     ) -> None:
         super().__init__(
             hscrollbar_policy=Gtk.PolicyType.NEVER,
@@ -113,6 +81,13 @@ class DevicesPage(Gtk.ScrolledWindow):
         )
         self._on_show_cameras = on_show_cameras
         self._on_show_security = on_show_security
+        self._on_open_camera = on_open_camera
+        self._on_open_security = on_open_security
+        self._index = DeviceIndex()
+        self._index_owner = None
+        self._result_rows = []
+        self._result_limit = 40
+        self._shown_results = ()
         self._visible = False
         self._dialog = None
         self._chime_rows = []
@@ -145,6 +120,10 @@ class DevicesPage(Gtk.ScrolledWindow):
         self._build_ui()
         self.refresh()
 
+    def focus_search(self):
+        self._device_search.grab_focus()
+        self._device_search.select_region(0, -1)
+
     def _build_ui(self):
         heading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         heading.append(Gtk.Label(label="Devices", xalign=0, css_classes=["halo-page-heading"]))
@@ -158,18 +137,18 @@ class DevicesPage(Gtk.ScrolledWindow):
         )
         self._inner.append(heading)
         self._device_search = Gtk.SearchEntry(
-            placeholder_text="Search device names, models, or status",
+            placeholder_text="Search cached devices and locations",
             hexpand=True,
         )
         self._device_search.update_property(
             [Gtk.AccessibleProperty.LABEL], ["Search cached devices"]
         )
-        self._device_search.connect("search-changed", lambda *_: self._apply_inventory_filter())
+        self._device_search.connect("search-changed", self._search_changed)
         self._inner.append(self._device_search)
         filters = Gtk.FlowBox(
             selection_mode=Gtk.SelectionMode.NONE,
             min_children_per_line=1,
-            max_children_per_line=4,
+            max_children_per_line=6,
             column_spacing=6,
             row_spacing=6,
             halign=Gtk.Align.START,
@@ -178,6 +157,8 @@ class DevicesPage(Gtk.ScrolledWindow):
         first = None
         for key, label in (
             ("all", "All devices"),
+            ("cameras", "Cameras"),
+            ("security", "Security"),
             ("chimes", "Chimes"),
             ("lighting", "Lighting"),
             ("intercoms", "Intercoms"),
@@ -191,6 +172,11 @@ class DevicesPage(Gtk.ScrolledWindow):
             button.connect("toggled", self._device_family_changed, key)
             filters.append(button)
         self._inner.append(filters)
+        self._results = Adw.PreferencesGroup(title="Matches", visible=False)
+        self._inner.append(self._results)
+        self._more_results = Gtk.Button(label="Show more", halign=Gtk.Align.CENTER, visible=False)
+        self._more_results.connect("clicked", self._show_more)
+        self._inner.append(self._more_results)
 
         self._account_group = Adw.PreferencesGroup(title="Connected devices")
         self._account_group.add_css_class("halo-device-group")
@@ -249,15 +235,18 @@ class DevicesPage(Gtk.ScrolledWindow):
         )
         self._inner.append(self._intercom_message)
         self._device_sections = (
-            ("chimes", self._chime_group, self._chime_message, "_chime_rows"),
-            ("lighting", self._light_group, self._light_message, "_light_rows"),
-            ("lighting", self._beams_group, self._beams_message, "_beams_rows"),
-            ("intercoms", self._intercom_group, self._intercom_message, "_intercom_rows"),
+            ("chimes", self._chime_group, self._chime_message),
+            ("lighting", self._light_group, self._light_message),
+            ("lighting", self._beams_group, self._beams_message),
+            ("intercoms", self._intercom_group, self._intercom_message),
         )
         self._search_empty = Adw.StatusPage(
             icon_name="system-search-symbolic",
-            title="No matching devices",
-            description="Try another name or choose a different device type.",
+            title="No matches in cached devices",
+            description=(
+                "Try another name or category. "
+                "Load a location in Light Groups to include its groups."
+            ),
             visible=False,
         )
         self._inner.append(self._search_empty)
@@ -265,28 +254,111 @@ class DevicesPage(Gtk.ScrolledWindow):
     def _device_family_changed(self, button, family):
         if button.get_active():
             self._selected_family = family
-            self._apply_inventory_filter()
+            self._search_changed()
+
+    def _search_changed(self, *_args):
+        self._result_limit = 40
+        self._apply_inventory_filter()
+
+    def _show_more(self, *_args):
+        self._result_limit += 40
+        self._apply_inventory_filter()
 
     def _apply_inventory_filter(self):
-        """Filter rendered cached rows; searching never fetches or changes a device."""
-        if not hasattr(self, "_device_sections"):
-            return
-        query = self._device_search.get_text().strip().casefold()
-        any_visible = False
-        for family, group, message, rows_name in self._device_sections:
-            selected = self._selected_family in {"all", family}
-            matching = False
-            for row in getattr(self, rows_name):
-                text = f"{row.get_title()} {row.get_subtitle()}".casefold()
-                visible = selected and (not query or query in text)
-                row.set_visible(visible)
-                matching = matching or visible
-            # Keep an unfiltered section's refresh action available, even while empty.
-            visible = selected and (matching or not query)
+        """Search every cached location without changing selection or fetching data."""
+        query = self._device_search.get_text().strip()
+        family = self._selected_family
+        searching = bool(query) or family in {"cameras", "security"}
+        self._account_group.set_visible(not searching and family == "all")
+        for key, group, message in self._device_sections:
+            visible = not searching and family in {"all", key}
             group.set_visible(visible)
             message.set_visible(visible)
-            any_visible = any_visible or visible
-        self._search_empty.set_visible(bool(query) and not any_visible)
+        matches = tuple(self._index.search(query, family)) if searching else ()
+        shown = matches[: self._result_limit]
+        self._results.set_visible(bool(matches))
+        self._results.set_title(f"Search results ({len(matches)})")
+        self._search_empty.set_visible(searching and not matches)
+        self._more_results.set_visible(len(matches) > len(shown))
+        if shown == self._shown_results:
+            return
+        for row in self._result_rows:
+            self._results.remove(row)
+        self._result_rows.clear()
+        self._shown_results = shown
+        for entry in shown:
+            row = Adw.ActionRow(title=entry.title, subtitle=entry.subtitle, use_markup=False)
+            row.set_title_lines(2)
+            row.set_subtitle_lines(3)
+            if entry.target:
+                row.set_activatable(True)
+                row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+                row.connect("activated", self._open_result, entry)
+            self._results.add(row)
+            self._result_rows.append(row)
+
+    def _open_result(self, row, entry):
+        client = get_client()
+        if (
+            not self._visible
+            or client is None
+            or not client.is_authenticated
+            or client is not self._index_owner
+            or row not in self._result_rows
+            or not entry.target
+        ):
+            return
+        if entry.category == "cameras":
+            if self._on_open_camera and client.get_device_by_id(entry.target[0]) is entry.camera:
+                self._on_open_camera(*entry.target)
+        elif entry.family == "security":
+            location_id, asset_id, zid, epoch, generation = entry.target
+            snapshot = client.get_alarm_snapshot()
+            location = snapshot.find_location(location_id)
+            asset = location.find_asset(asset_id) if location else None
+            device = asset.find_device(zid) if asset else None
+            if (
+                self._on_open_security
+                and snapshot.generation == generation
+                and device is not None
+                and device.epoch == epoch
+            ):
+                self._on_open_security(location_id, asset_id=asset_id, zid=zid)
+        elif entry.family == "chimes":
+            self._open_chime(row, *entry.target)
+        elif entry.family == "intercoms":
+            self.open_intercom(*entry.target)
+        elif entry.family == "beams":
+            self._open_beams(row, *entry.target)
+        elif entry.family == "groups":
+            self._open_light_group(row, *entry.target, from_search=True)
+
+    def _update_index(self, client):
+        if client is not self._index_owner:
+            self._shown_results = None
+            if self._index_owner is not None:
+                self._device_search.set_text("")
+            self._index_owner = client
+        self._index = client_device_index(client)
+        count, cameras, families = self._index.counts()
+        groups = len(self._index.entries) - count
+        self._device_count_label.set_label(str(count))
+        if client is None:
+            self._account_group.set_description("Connect your Ring account to load devices.")
+            self._summary_row.set_subtitle("Sign in to load Ring devices")
+            self._camera_row.set_subtitle("Sign in to load cameras")
+        else:
+            description = f"{count} {'device' if count == 1 else 'devices'} cached"
+            if groups:
+                description += f" · {groups} light {'group' if groups == 1 else 'groups'}"
+            self._account_group.set_description(description)
+            self._summary_row.set_subtitle(
+                ", ".join(_FAMILY_LABELS.get(f, f.replace("_", " ").title()) for f in families)
+                or "No devices cached"
+            )
+            camera_label = "camera" if cameras == 1 else "cameras"
+            self._camera_row.set_subtitle(f"{cameras} {camera_label} linked to this account")
+        self._apply_inventory_filter()
 
     def refresh(self) -> None:
         """Render cached snapshots; never start HTTP or a worker from here."""
@@ -296,27 +368,7 @@ class DevicesPage(Gtk.ScrolledWindow):
             self._session.close()
             self._close_dialog()
         snapshot = client.get_chime_snapshot() if signed_in else None
-        if not signed_in:
-            self._account_group.set_description("Connect your Ring account to load devices.")
-            self._summary_row.set_subtitle("Sign in to load Ring devices")
-            self._device_count_label.set_label("0")
-            self._camera_row.set_subtitle("Sign in to load cameras")
-        else:
-            intercom_snapshot = (
-                client.get_intercom_snapshot() if hasattr(client, "get_intercom_snapshot") else None
-            )
-            count, cameras, families = _device_counts(
-                client.all_devices, snapshot, intercom_snapshot
-            )
-            label = "device" if count == 1 else "devices"
-            self._account_group.set_description(f"{count} {label} cached")
-            self._device_count_label.set_label(str(count))
-            self._summary_row.set_subtitle(
-                ", ".join(_FAMILY_LABELS.get(f, f.replace("_", " ").title()) for f in families)
-                or "No devices cached"
-            )
-            camera_label = "camera" if cameras == 1 else "cameras"
-            self._camera_row.set_subtitle(f"{cameras} {camera_label} linked to this account")
+        self._update_index(client if signed_in else None)
         self._render_chimes(snapshot)
         beams = getattr(self, "_beams_session", None)
         if beams is not None:
@@ -375,6 +427,7 @@ class DevicesPage(Gtk.ScrolledWindow):
 
     def on_page_hidden(self):
         self._visible = False
+        self._update_index(None)
         self._session.close()
         self._close_dialog()
         self._render_chimes(None)
@@ -474,8 +527,6 @@ class DevicesPage(Gtk.ScrolledWindow):
             self._chime_message.set_label(
                 "Reported cloud status does not prove that a Chime speaker is reachable."
             )
-        if hasattr(self, "_device_sections"):
-            self._apply_inventory_filter()
 
     def _open_chime(self, _row, api_id, identity_epoch, generation):
         snapshot = self._session.current() if self._visible else None
@@ -523,6 +574,7 @@ class DevicesPage(Gtk.ScrolledWindow):
         if not self._visible:
             return
         self._render_beams(snapshot)
+        self._update_index(get_client())
         if "inventory" in completed:
             try:
                 self._beams_message.set_label(refresh_text(completed["inventory"].result()))
@@ -571,7 +623,6 @@ class DevicesPage(Gtk.ScrolledWindow):
             else "Light Groups and individual lights have separate reported states. "
             "Automatic may leave a light on."
         )
-        self._apply_inventory_filter()
 
     def _open_beams(self, _row, identity, epoch, generation):
         snapshot = self._beams_session.current() if self._visible else None
@@ -638,6 +689,7 @@ class DevicesPage(Gtk.ScrolledWindow):
             self._lighting_retired()
             return
         self._render_lighting(snapshot)
+        self._update_index(get_client())
         if self._light_needs_groups and not self._lighting_session.pending("locations"):
             self._light_needs_groups = False
             location_id = self._light_selected_id
@@ -704,8 +756,6 @@ class DevicesPage(Gtk.ScrolledWindow):
             self._light_message.set_label(
                 "Choose a Ring location to load its existing logical groups."
             )
-            if hasattr(self, "_device_sections"):
-                self._apply_inventory_filter()
             return
         for group in selected.groups:
             count = group.member_count
@@ -751,8 +801,6 @@ class DevicesPage(Gtk.ScrolledWindow):
                 "Lighting inventory is unavailable or stale. "
                 "Cached groups are not current evidence."
             )
-        if hasattr(self, "_device_sections"):
-            self._apply_inventory_filter()
 
     def _add_light_row(self, row):
         self._light_group.add(row)
@@ -776,7 +824,15 @@ class DevicesPage(Gtk.ScrolledWindow):
             self._lighting_changed(snapshot, {}) if snapshot is not None else None
 
     def _open_light_group(
-        self, _row, generation, location_id, location_epoch, group_id, identity_epoch
+        self,
+        _row,
+        generation,
+        location_id,
+        location_epoch,
+        group_id,
+        identity_epoch,
+        *,
+        from_search=False,
     ):
         snapshot = self._lighting_session.current() if self._visible else None
         location = snapshot.find_location(location_id) if snapshot else None
@@ -787,7 +843,7 @@ class DevicesPage(Gtk.ScrolledWindow):
             or snapshot.generation != generation
             or location.identity_epoch != location_epoch
             or group.identity_epoch != identity_epoch
-            or location_id != self._light_selected_id
+            or (not from_search and location_id != self._light_selected_id)
         ):
             return
         self._close_dialog()
@@ -806,10 +862,12 @@ class DevicesPage(Gtk.ScrolledWindow):
     def _intercom_changed(self, snapshot, completed):
         if self._visible:
             self._render_intercoms(snapshot)
+            self._update_index(get_client())
 
     def _intercom_retired(self):
         self._close_dialog()
         self._render_intercoms(None)
+        self._update_index(None)
 
     def _render_intercoms(self, snapshot):
         for row in self._intercom_rows:
@@ -859,8 +917,6 @@ class DevicesPage(Gtk.ScrolledWindow):
         if snapshot and snapshot.omitted_events:
             message += f" Intercom alerts skipped this session: {snapshot.omitted_events}."
         self._intercom_message.set_label(message)
-        if hasattr(self, "_device_sections"):
-            self._apply_inventory_filter()
 
     def _open_intercom_row(self, _row, api_id, epoch, generation):
         return self.open_intercom(api_id, epoch, generation)

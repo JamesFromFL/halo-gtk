@@ -22,9 +22,11 @@ from gi.repository import Adw, Gdk, GLib, Gst, Gtk, Pango  # noqa: E402
 
 from halo_gtk import activity_icons, device_names, favorites, media_paths, save_jobs  # noqa: E402
 from halo_gtk import config as _cfg  # noqa: E402
+from halo_gtk.display_time import clock_label  # noqa: E402
 from halo_gtk.http_download import DownloadError, async_download_https  # noqa: E402
 from halo_gtk.ring_client import RingClient, get_client  # noqa: E402
 from halo_gtk.ring_events import normalized_event_kind  # noqa: E402
+from halo_gtk.timeline import TimelineModel  # noqa: E402
 from halo_gtk.zoom_view import (  # noqa: E402
     ZOOM_MAX,
     ZOOM_MIN,
@@ -34,36 +36,19 @@ from halo_gtk.zoom_view import (  # noqa: E402
 
 _log = logging.getLogger(__name__)
 
-_ALL_FILTERS = [
-    ("answered_ring", "Answered Ring", "event", True),
-    ("missed_ring", "Missed Ring", "event", True),
-    ("answered_knock", "Answered Knock", "event", False),
-    ("missed_knock", "Missed Knock", "event", False),
-    ("motion", "Motion", "event", True),
-    ("animal", "Animal Detected", "event", False),
-    ("sound", "Sound Event", "event", False),
-    ("door_intrusion", "Door Intrusion", "event", False),
-    ("door_unlocked", "Door Unlocked", "event", False),
-    ("live_view", "Live View", "event", True),
-    ("key_delivery", "Key Delivery", "event", False),
-    ("linked_alarm", "Linked Alarm", "event", False),
-    ("linked_motion", "Linked Motion", "event", True),
-    ("alexa_greetings", "Alexa Greetings", "event", False),
-    ("quick_replies", "Quick Replies", "event", False),
-    ("package", "Package Detected", "event", True),
-    ("critical", "Critical Event", "event", False),
-    ("favorite", "Favorited", "tag", True),
-    ("person", "Person Detected", "tag", True),
-    ("persistent_visitor", "Persistent Visitor", "tag", False),
-    ("third_party_reviewed", "Third-Party App Reviewed", "tag", False),
-    ("guard_reviewed", "Guard Reviewed", "tag", False),
-    ("guard_intervened", "Guard Intervened", "tag", False),
-    ("important", "Important", "tag", False),
-    ("static_image", "Static Image", "tag", False),
-    ("vehicle", "Vehicle Detected", "tag", True),
+_EVENT_FILTERS = [
+    ("answered_ring", "Answered Ring"),
+    ("missed_ring", "Missed Ring"),
+    ("motion", "Motion"),
+    ("live_view", "Live View"),
+    ("linked_motion", "Linked Motion"),
+    ("package", "Package Detected"),
 ]
-
-_VISIBLE_FILTERS = {key: label for key, label, _section, visible in _ALL_FILTERS if visible}
+_TAG_FILTERS = [
+    ("favorite", "Favorited"),
+    ("person", "Person Detected"),
+    ("vehicle", "Vehicle Detected"),
+]
 
 _HISTORY_PAGE_LIMIT = 50
 _HISTORY_DEVICE_FAMILIES = frozenset({"doorbots", "authorized_doorbots", "stickup_cams"})
@@ -106,7 +91,7 @@ def _event_datetime_label(dt: object) -> str:
     if dt is None:
         return ""
     local_dt = dt.astimezone()
-    return local_dt.strftime("%A, %B %d, %I:%M %p").replace(" 0", " ").replace(", 0", ", ")
+    return local_dt.strftime("%A, %B %d").replace(" 0", " ") + ", " + clock_label(local_dt)
 
 
 def _event_list_time_parts(dt: object) -> tuple[str, str]:
@@ -126,7 +111,7 @@ def _event_list_time_parts(dt: object) -> tuple[str, str]:
 
 
 def _time_label(dt: datetime) -> str:
-    return dt.strftime("%I:%M %p").lstrip("0")
+    return clock_label(dt)
 
 
 def _set_activity_image(image: Gtk.Image, event: dict | None) -> None:
@@ -321,6 +306,9 @@ class _VideoPlayer(Gtk.Box):
 
         self._placeholder = Gtk.Label(
             label="Select an event to begin playback",
+            wrap=True,
+            wrap_mode=Pango.WrapMode.WORD_CHAR,
+            justify=Gtk.Justification.CENTER,
             css_classes=["dim-label", "title-4"],
             halign=Gtk.Align.CENTER,
             valign=Gtk.Align.CENTER,
@@ -857,6 +845,12 @@ def _dismiss_removal(page) -> None:
         dialog.force_close()
 
 
+def _cancel_history_fetch(page) -> None:
+    if (cancel := getattr(page, "_history_cancel", None)) is not None:
+        cancel.set()
+        page._history_cancel = None
+
+
 class HistoryPage(Gtk.Box):
     """Adw.NavigationSplitView — event list on left, player on right."""
 
@@ -883,6 +877,7 @@ class HistoryPage(Gtk.Box):
         self._removal_dialog = None
         self._history_loading = False
         self._history_exhausted = False
+        self._history_cancel: threading.Event | None = None
         self._history_request_generation = 0
         self._playback_request_generation = 0
         self._alarm_history_active = False
@@ -896,6 +891,7 @@ class HistoryPage(Gtk.Box):
     def do_unroot(self) -> None:
         _dismiss_removal(self)
         self._alarm_history.deactivate(clear=True)
+        _cancel_history_fetch(self)
         self._history_request_generation += 1
         self._playback_request_generation += 1
         self._history_loading = False
@@ -1004,23 +1000,30 @@ class HistoryPage(Gtk.Box):
             margin_end=8,
             margin_bottom=8,
         )
-        event_sidebar.append(scroll)
-
-        self._event_list = Gtk.ListBox(
+        self._list_stack = Gtk.Stack(vexpand=True, hhomogeneous=False, vhomogeneous=False)
+        event_sidebar.append(self._list_stack)
+        self._list_stack.add_named(scroll, "events")
+        self._timeline = TimelineModel()
+        factory = Gtk.SignalListItemFactory()
+        factory.connect("bind", self._bind_event_item)
+        factory.connect("unbind", lambda _, item: item.set_child(None))
+        self._event_list = Gtk.ListView(
+            model=self._timeline.selection,
+            factory=factory,
+            single_click_activate=True,
             css_classes=["boxed-list", "halo-timeline-list"],
-            selection_mode=Gtk.SelectionMode.SINGLE,
-            valign=Gtk.Align.START,
         )
-        self._event_list.connect("row-activated", self._on_event_selected)
-        self._event_list.set_header_func(self._event_date_header)
+        self._event_list.connect("activate", self._activate_index)
         scroll.set_child(self._event_list)
-
         self._list_placeholder = Adw.StatusPage(
             icon_name="document-open-recent-symbolic",
             title="No events",
             description="No recorded events found.",
         )
-        self._event_list.set_placeholder(self._list_placeholder)
+        self._list_stack.add_named(self._list_placeholder, "empty")
+        self._list_stack.set_visible_child_name("empty")
+        self._paging_actions = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        event_sidebar.append(self._paging_actions)
 
         filter_sidebar = self._build_filter_sidebar()
         self._sidebar_stack.add_named(filter_sidebar, "filters")
@@ -1119,35 +1122,43 @@ class HistoryPage(Gtk.Box):
         )
         event_text.append(self._event_detail_label)
 
-        actions_box = Gtk.Box(
-            orientation=Gtk.Orientation.HORIZONTAL,
-            spacing=4,
+        actions_box = Gtk.FlowBox(
+            selection_mode=Gtk.SelectionMode.NONE,
+            min_children_per_line=1,
+            max_children_per_line=2,
+            row_spacing=4,
+            column_spacing=4,
             halign=Gtk.Align.END,
             valign=Gtk.Align.CENTER,
         )
         self._details_row.append(actions_box)
+        clip_actions = Gtk.Box(spacing=4)
+        file_actions = Gtk.Box(spacing=4)
+        for group in (clip_actions, file_actions):
+            actions_box.append(group)
+            group.get_parent().set_focusable(False)
 
         def _action_btn(icon, tip, cb):
             b = Gtk.Button(icon_name=icon, tooltip_text=tip, css_classes=["flat"])
             b.connect("clicked", cb)
             return b
 
-        actions_box.append(
+        clip_actions.append(
             _action_btn("camera-photo-symbolic", "Save screenshot", self._on_screenshot)
         )
         self._favorite_btn = _action_btn("non-starred-symbolic", "Favorite", self._on_favorite)
-        actions_box.append(self._favorite_btn)
-        actions_box.append(_action_btn("send-to-symbolic", "Copy recording URL", self._on_share))
-        actions_box.append(
-            _action_btn(
-                "document-save-symbolic", "Download to ~/Videos/halo-gtk/", self._on_download
-            )
+        clip_actions.append(self._favorite_btn)
+        self._share_btn = _action_btn("edit-copy-symbolic", "Copy Recording URL", self._on_share)
+        clip_actions.append(self._share_btn)
+        self._download_btn = _action_btn(
+            "document-save-symbolic", "Download Recording", self._on_download
         )
+        file_actions.append(self._download_btn)
         self._delete_local_btn = _action_btn(
             "edit-delete-symbolic", "Delete local copy…", self._on_delete
         )
         self._delete_local_btn.set_visible(False)
-        actions_box.append(self._delete_local_btn)
+        file_actions.append(self._delete_local_btn)
         self._clear_event_details()
 
         from halo_gtk.alarm_history import AlarmHistoryView
@@ -1168,6 +1179,7 @@ class HistoryPage(Gtk.Box):
 
     def show_alarm_history(self, location_id: str | None = None) -> None:
         """Open cloud Alarm rows without starting any camera history/media work."""
+        _cancel_history_fetch(self)
         self._history_request_generation += 1
         self._history_loading = False
         self._alarm_history_active = True
@@ -1231,16 +1243,14 @@ class HistoryPage(Gtk.Box):
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
         scroll.set_child(content)
 
-        event_filters = [item for item in _ALL_FILTERS if item[2] == "event" and item[3]]
-        tag_filters = [item for item in _ALL_FILTERS if item[2] == "tag" and item[3]]
-        content.append(self._build_filter_section("Event Type", event_filters))
-        content.append(self._build_filter_section("Event Tags", tag_filters))
+        content.append(self._build_filter_section("Event Type", _EVENT_FILTERS))
+        content.append(self._build_filter_section("Event Tags", _TAG_FILTERS))
         return sidebar
 
     def _build_filter_section(
         self,
         title: str,
-        filters: list[tuple[str, str, str, bool]],
+        filters: list[tuple[str, str]],
     ) -> Gtk.Box:
         section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
@@ -1250,7 +1260,7 @@ class HistoryPage(Gtk.Box):
         header.append(select_all)
         section.append(header)
 
-        for key, label, _section, _visible in filters:
+        for key, label in filters:
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             row.set_margin_bottom(2)
             image = Gtk.Image(pixel_size=20)
@@ -1276,6 +1286,7 @@ class HistoryPage(Gtk.Box):
         _dismiss_removal(self)
         self._selection = None
         self._save_ui_generation = getattr(self, "_save_ui_generation", 0) + 1
+        _cancel_history_fetch(self)
         self._history_request_generation += 1
         self._playback_request_generation += 1
         self._history_loading = False
@@ -1337,6 +1348,7 @@ class HistoryPage(Gtk.Box):
             view.deactivate(clear=True)
             self._alarm_history_active = False
             self._mode_stack.set_visible_child_name("camera")
+        _cancel_history_fetch(self)
         self._history_request_generation += 1
         self._playback_request_generation += 1
         self._history_loading = False
@@ -1403,6 +1415,8 @@ class HistoryPage(Gtk.Box):
             if not device_ids:
                 return
 
+        _cancel_history_fetch(self)
+        self._history_cancel = threading.Event()
         self._history_loading = True
         backend_kind = self._backend_history_kind()
         older_than = dict(self._history_older_than_by_device) if append else None
@@ -1414,6 +1428,7 @@ class HistoryPage(Gtk.Box):
                 "generation": generation,
                 "device_ids": device_ids,
                 "backend_kind": backend_kind,
+                "cancel_event": self._history_cancel,
                 "older_than": older_than,
             },
             daemon=True,
@@ -1428,8 +1443,9 @@ class HistoryPage(Gtk.Box):
         device_ids: set[int] | None,
         backend_kind: str | None,
         older_than: dict[int, int] | None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
-        if client is None or client is not get_client():
+        if client is None or client is not get_client() or (cancel_event and cancel_event.is_set()):
             return
         try:
             page = client.event_history_page(
@@ -1437,11 +1453,16 @@ class HistoryPage(Gtk.Box):
                 kind=backend_kind,
                 older_than=older_than,
                 device_ids=device_ids,
-                enforce_limit=backend_kind is not None,
+                cancel_event=cancel_event,
             )
-            GLib.idle_add(self._populate_events, page, append, generation, client)
+            if cancel_event is None or not cancel_event.is_set():
+                GLib.idle_add(self._populate_events, page, append, generation, client)
         except Exception as exc:
-            GLib.idle_add(self._show_fetch_error, str(exc), generation, client)
+            if cancel_event is None or not cancel_event.is_set():
+                _log.debug("Camera history unavailable (%s)", type(exc).__name__)
+                GLib.idle_add(
+                    self._show_fetch_error, "Check your connection and retry.", generation, client
+                )
 
     def _populate_events(self, page, append: bool, generation: int, client) -> bool:
         if (
@@ -1517,8 +1538,10 @@ class HistoryPage(Gtk.Box):
     def _fill_event_rows(self) -> None:
         if getattr(self, "_alarm_history_active", False):
             return
-        self._clear_event_list()
         visible_events = self._visible_events()
+        self._timeline.update(visible_events)
+        self._list_stack.set_visible_child_name("events" if visible_events else "empty")
+        self._paging_actions.remove_all()
         if not visible_events:
             if self._history_failed_device_ids:
                 self._list_placeholder.set_title("Some camera history is unavailable")
@@ -1537,7 +1560,7 @@ class HistoryPage(Gtk.Box):
                 not self._history_exhausted
                 and self._selected_device_index != len(self._device_options) + 1
             ):
-                self._event_list.append(self._make_load_older_row())
+                self._paging_actions.append(self._make_load_older_row(empty=True))
             return
 
         pending_row = None
@@ -1547,9 +1570,7 @@ class HistoryPage(Gtk.Box):
             if self._current_event is not None
             else None
         )
-        for ev in visible_events:
-            row = self._make_event_row(ev)
-            self._event_list.append(row)
+        for row, ev in enumerate(visible_events):
             if ev is self._current_event or (
                 current_id is not None and favorites.favorite_id_for_event(ev) == current_id
             ):
@@ -1562,18 +1583,31 @@ class HistoryPage(Gtk.Box):
                 pending_row = row
 
         if not self._history_exhausted:
-            self._event_list.append(self._make_load_older_row())
+            self._paging_actions.append(self._make_load_older_row())
 
         if pending_row is not None:
             self._pending_event_id = None
-            self._event_list.select_row(pending_row)
-            self._on_event_selected(self._event_list, pending_row)
+            self._activate_index(self._event_list, pending_row)
         elif current_row is not None:
             # Rebuilding rows must retain navigation for the clip already playing.
             # Selecting the replacement row does not reactivate or reload it.
-            self._event_list.select_row(current_row)
+            self._timeline.select(current_row)
 
-    def _make_event_row(self, event: dict) -> Adw.ActionRow:
+    def _activate_index(self, view, index):
+        if (item := self._timeline.select(index)) is not None:
+            self._on_event_selected(view, item)
+
+    def _bind_event_item(self, _factory, item):
+        position = item.get_position()
+        before = self._timeline.store.get_item(position - 1) if position else None
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, can_target=False)
+        header = self._event_date_header(item.get_item(), before)
+        if header is not None:
+            box.append(header)
+        box.append(self._make_event_row(item.get_item()._event_data))
+        item.set_child(box)
+
+    def _make_event_row(self, event: dict) -> Gtk.Box:
         device = event.get("_device")
         created_at = event.get("created_at")
         metadata_missing = bool(event.get("_metadata_missing"))
@@ -1592,46 +1626,34 @@ class HistoryPage(Gtk.Box):
             )
             title = activity_icons.activity_label(event)
 
-        row = Adw.ActionRow(title=title, subtitle=subtitle, activatable=True, use_markup=False)
-        row.set_title_lines(2)
-        row.set_subtitle_lines(2)
+        row = Gtk.Box(spacing=10, margin_start=10, margin_end=10, margin_top=8, margin_bottom=8)
         row.set_tooltip_text(_event_datetime_label(created_at) or "Event time unavailable")
-        row._event_data = event  # type: ignore[attr-defined]
-
-        icon = Gtk.Image()
-        icon.set_pixel_size(20)
-        icon.add_css_class("event-symbol")
-        icon.add_css_class("halo-event-icon")
+        icon = Gtk.Image(pixel_size=20, css_classes=["event-symbol", "halo-event-icon"])
         _set_activity_image(icon, event)
-        row.add_prefix(icon)
-
+        row.append(icon)
+        labels = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+        labels.append(Gtk.Label(label=title, xalign=0, ellipsize=Pango.EllipsizeMode.END))
+        labels.append(
+            Gtk.Label(
+                label=subtitle,
+                xalign=0,
+                ellipsize=Pango.EllipsizeMode.END,
+                css_classes=["dim-label", "caption"],
+            )
+        )
+        row.append(labels)
         if created_at is not None:
-            _date_text, time_text = _event_list_time_parts(created_at)
-            ts_box = Gtk.Box(
-                orientation=Gtk.Orientation.VERTICAL,
-                valign=Gtk.Align.CENTER,
-                halign=Gtk.Align.END,
-                spacing=3,
-            )
-            ts_box.append(
-                Gtk.Label(
-                    label=time_text,
-                    xalign=1,
-                    css_classes=["dim-label", "caption"],
-                )
-            )
-            row.add_suffix(ts_box)
-        row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
-
+            _, time_text = _event_list_time_parts(created_at)
+            row.append(Gtk.Label(label=time_text, xalign=1, css_classes=["dim-label", "caption"]))
+        row.append(Gtk.Image(icon_name="go-next-symbolic"))
         return row
 
     @staticmethod
-    def _event_date_header(row, before) -> None:
+    def _event_date_header(row, before):
         """Group adjacent timeline rows without introducing selectable fake events."""
         event = getattr(row, "_event_data", None)
         if event is None:
-            row.set_header(None)
-            return
+            return None
         current = _normalized_event_datetime(event.get("created_at"))
         previous_event = getattr(before, "_event_data", None)
         previous = (
@@ -1642,24 +1664,35 @@ class HistoryPage(Gtk.Box):
         current_date = current.astimezone().date() if current else None
         previous_date = previous.astimezone().date() if previous else None
         if previous_event is not None and current_date == previous_date:
-            row.set_header(None)
-            return
+            return None
         date_text, _time_text = _event_list_time_parts(event.get("created_at"))
-        row.set_header(
-            Gtk.Label(
-                label=date_text or "Date unavailable",
-                xalign=0,
-                margin_top=14,
-                margin_bottom=8,
-                margin_start=12,
-                margin_end=12,
-                css_classes=["halo-section-heading", "halo-timeline-date"],
-            )
+        return Gtk.Label(
+            label=date_text or "Date unavailable",
+            xalign=0,
+            margin_top=14,
+            margin_bottom=8,
+            margin_start=12,
+            margin_end=12,
+            css_classes=["halo-section-heading", "halo-timeline-date"],
         )
 
-    def _make_load_older_row(self) -> Gtk.ListBoxRow:
+    def _make_load_older_row(self, *, empty: bool = False) -> Gtk.ListBoxRow:
         row = Gtk.ListBoxRow(activatable=False, selectable=False)
-        actions = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER, margin_top=10, margin_bottom=10)
+        actions = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=8,
+            halign=Gtk.Align.CENTER,
+            margin_top=10,
+            margin_bottom=10,
+        )
+        if self._history_failed_device_ids:
+            message = "Some cameras did not respond."
+        elif self._active_filter_keys and empty:
+            message = "No matches on these pages. Try older events."
+        else:
+            message = None
+        if message:
+            actions.append(Gtk.Label(label=message, wrap=True, justify=Gtk.Justification.CENTER))
         available = (
             self._history_older_than_by_device.keys()
             - self._history_exhausted_device_ids
@@ -1670,7 +1703,9 @@ class HistoryPage(Gtk.Box):
             button.connect("clicked", self._on_load_older_clicked)
             actions.append(button)
         if self._history_failed_device_ids:
-            retry = Gtk.Button(label="Retry Unavailable Camera History")
+            retry = Gtk.Button(
+                label="Retry Cameras", tooltip_text="Retry unavailable camera history"
+            )
             retry.connect(
                 "clicked", lambda *_: self._start_history_fetch(append=True, retry_failed=True)
             )
@@ -1694,7 +1729,7 @@ class HistoryPage(Gtk.Box):
     # Event selection → playback
     # ------------------------------------------------------------------
 
-    def _on_event_selected(self, list_box: Gtk.ListBox, row) -> None:
+    def _on_event_selected(self, list_box: Gtk.ListView, row) -> None:
         if getattr(self, "_alarm_history_active", False):
             return
         if row is None:
@@ -2000,11 +2035,11 @@ class HistoryPage(Gtk.Box):
         return GLib.SOURCE_REMOVE
 
     def _on_share(self, *_) -> None:
-        """Copy the recording URL to the clipboard."""
+        """Copy the local filesystem path or a Ring recording URL."""
         if (selection := self._selected_recording()) is None:
             return
         if selection.local_path:
-            self._do_copy_clipboard(Path(selection.local_path).resolve().as_uri())
+            self._do_copy_clipboard(str(selection.local_path), local=True)
             return
         threading.Thread(
             target=self._copy_url_to_clipboard,
@@ -2030,12 +2065,12 @@ class HistoryPage(Gtk.Box):
             playback_generation=playback,
         )
 
-    def _do_copy_clipboard(self, text: str) -> bool:
+    def _do_copy_clipboard(self, text: str, *, local: bool = False) -> bool:
         display = self.get_display()
         if display is not None:
             clipboard = display.get_clipboard()
             clipboard.set(text)
-            self._show_save_toast("Recording URL copied")
+            self._show_save_toast("Local path copied" if local else "Recording URL copied")
         return GLib.SOURCE_REMOVE
 
     def _on_download(self, *_) -> None:
@@ -2176,14 +2211,9 @@ class HistoryPage(Gtk.Box):
         self._select_adjacent_event(1)
 
     def _select_adjacent_event(self, offset: int) -> None:
-        row = self._event_list.get_selected_row()
-        if row is None:
-            return
-        target = self._event_list.get_row_at_index(row.get_index() + offset)
-        if target is None:
-            return
-        self._event_list.select_row(target)
-        self._on_event_selected(self._event_list, target)
+        selected = self._timeline.selection.get_selected()
+        if selected != Gtk.INVALID_LIST_POSITION:
+            self._activate_index(self._event_list, selected + offset)
 
     # ------------------------------------------------------------------
     # Sidebar filters
@@ -2334,11 +2364,8 @@ class HistoryPage(Gtk.Box):
         self._start_history_fetch(append=True)
 
     def _backend_history_kind(self) -> str | None:
-        kinds = {
-            _BACKEND_KIND_FILTERS[key]
-            for key in self._active_filter_keys
-            if key in _BACKEND_KIND_FILTERS
-        }
+        # A tag such as Favorite can match recordings of any kind.
+        kinds = {_BACKEND_KIND_FILTERS.get(key) for key in self._active_filter_keys}
         if len(kinds) == 1:
             return next(iter(kinds))
         return None
@@ -2357,8 +2384,9 @@ class HistoryPage(Gtk.Box):
     # ------------------------------------------------------------------
 
     def _clear_event_list(self) -> None:
-        while (row := self._event_list.get_first_child()) is not None:
-            self._event_list.remove(row)
+        self._timeline.update([])
+        self._paging_actions.remove_all()
+        self._list_stack.set_visible_child_name("empty")
 
     def _visible_events(self) -> list:
         if self._selected_device_index == len(self._device_options) + 1:
@@ -2403,6 +2431,15 @@ class HistoryPage(Gtk.Box):
         self._details_row.set_sensitive(True)
         _set_activity_image(self._event_icon, event)
         self._event_type_label.set_label(activity_icons.activity_label(event))
+        local = bool(event.get("_local_video_path"))
+        copy_name = "Copy Local Path" if local else "Copy Recording URL"
+        download_name = "Show in Folder" if local else "Download Recording"
+        self._download_btn.set_icon_name(
+            "folder-open-symbolic" if local else "document-save-symbolic"
+        )
+        for button, name in ((self._download_btn, download_name), (self._share_btn, copy_name)):
+            button.set_tooltip_text(name)
+            button.update_property([Gtk.AccessibleProperty.LABEL], [name])
 
         if event.get("_metadata_missing"):
             detail = event.get("_missing_metadata_filename") or "Unknown local clip"

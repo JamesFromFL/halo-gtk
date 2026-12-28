@@ -488,3 +488,191 @@ def test_inventory_changes_replace_only_affected_tiles(isolated_native_ui, monke
     finally:
         page._privacy_watch.close()
         page._clear_grid()
+
+
+@pytest.mark.parametrize("font", ["Sans 11", "Sans 17"])
+def test_primary_routes_and_settings_minimum_width(isolated_native_ui, font):
+    from halo_gtk.navigation import DESTINATIONS
+    from halo_gtk.settings_window import SettingsWindow
+
+    prefs = Gtk.Settings.get_default()
+    old = prefs.get_property("gtk-font-name")
+    prefs.set_property("gtk-font-name", font)
+    window = RingWindow()
+    settings = SettingsWindow()
+    failures = []
+    try:
+        for host in (window, settings):
+            host.set_default_size(360, 620)
+            host.present()
+        _settle()
+        for width in (360, 420, 600, 980):
+            for host in (window, settings):
+                host.allocate(width, 620, -1, None)
+            for name in DESTINATIONS:
+                assert window.activate_action("win." + name, None)
+                _settle()
+                assert window._content_stack.get_visible_child_name() == name
+                minimum = window._content_stack.measure(Gtk.Orientation.HORIZONTAL, -1).minimum
+                if minimum > width:
+                    failures.append((name, width, minimum))
+            assert window.activate_action("win.back", None)
+            assert window._active_page_name == "devices"
+            assert window.activate_action("win.search", None)
+            page = settings._settings_page
+            for name, row in page._rows.items():
+                page._on_category_activated(page._category_list, row)
+                _settle()
+                minimum = page.measure(Gtk.Orientation.HORIZONTAL, -1).minimum
+                if minimum > width:
+                    failures.append(("settings-" + name, width, minimum))
+        assert not failures, failures
+    finally:
+        window.stop_runtime_streams()
+        window.destroy()
+        settings.destroy()
+        prefs.set_property("gtk-font-name", old)
+        _settle()
+
+
+def test_long_timeline_builds_visible_rows_only(isolated_native_ui, monkeypatch):
+    from datetime import UTC, datetime
+
+    window = RingWindow()
+    try:
+        window.set_default_size(980, 720)
+        window.present()
+        window._show_page("history")
+        page = window._history_page
+        _settle()
+        created = []
+        make_row = page._make_event_row
+
+        def build(event):
+            created.append(event["id"])
+            return make_row(event)
+
+        monkeypatch.setattr(page, "_make_event_row", build)
+        events = [
+            dict(id=i, device_id=2, kind="motion", created_at=datetime.now(UTC)) for i in range(750)
+        ]
+        page._events = events[:700]
+        page._history_exhausted = True
+        page._fill_event_rows()
+        _settle()
+        assert 0 < len(created) < 700
+        first = page._timeline.select(1)
+        changes = []
+        page._timeline.store.connect("items-changed", lambda _, *args: changes.append(args))
+        page._events.extend(events[700:])
+        page._fill_event_rows()
+        _settle()
+        assert page._timeline.selection.get_selected_item() is first
+        assert changes == [(700, 0, 50)]
+    finally:
+        window.stop_runtime_streams()
+        window.destroy()
+        _settle()
+
+
+def test_activity_controls_reflow_and_reflect_recording_source(isolated_native_ui):
+    from halo_gtk.history_page import HistoryPage
+
+    settings = Gtk.Settings.get_default()
+    previous = settings.get_property("gtk-font-name")
+    settings.set_property("gtk-font-name", "Sans 17")
+    page = HistoryPage()
+    page.split_view.set_collapsed(True)
+    try:
+        page._update_event_details(
+            {"kind": "motion", "_local_video_path": "/fixture/video.mov", "camera_name": "W" * 200}
+        )
+        assert page._share_btn.get_tooltip_text() == "Copy Local Path"
+        assert page._download_btn.get_tooltip_text() == "Show in Folder"
+        assert page._share_btn.get_focusable() and page._download_btn.get_focusable()
+        page._delete_local_btn.set_visible(True)
+        page._history_older_than_by_device = {1: 42}
+        page._history_failed_device_ids = {2}
+        page._paging_actions.append(page._make_load_older_row())
+        for widget in (page, page._alarm_history, page._details_row, page._player):
+            assert widget.measure(Gtk.Orientation.HORIZONTAL, -1).minimum <= 360
+        page._update_event_details({"kind": "motion"})
+        assert page._share_btn.get_tooltip_text() == "Copy Recording URL"
+        assert page._download_btn.get_tooltip_text() == "Download Recording"
+    finally:
+        page._player.stop()
+        settings.set_property("gtk-font-name", previous)
+
+
+@pytest.mark.parametrize("font", ["Sans 11", "Sans 17"])
+def test_wall_selection_and_play_are_separate_at_minimum_width(
+    isolated_native_ui, monkeypatch, font
+):
+    from gi.repository import Gdk
+
+    prefs = Gtk.Settings.get_default()
+    old = prefs.get_property("gtk-font-name")
+    prefs.set_property("gtk-font-name", font)
+    device = SimpleNamespace(id=42, name="Front Yard " * 30, model="Camera" * 25)
+    client = grant(SimpleNamespace(), device)
+    monkeypatch.setattr(ring_client, "get_client", lambda: client)
+    opened = []
+    page = CamerasPage(lambda *args: opened.append(args[0]), show_monitoring_controls=True)
+    monkeypatch.setattr(page, "_queue_snapshot_load", lambda *_args, **_kwargs: None)
+    host = Adw.Window(content=page, default_width=360, default_height=620)
+    try:
+        page.inspector_split_view.set_collapsed(True)
+        page._populate_devices([device])
+        page._layout_name.set_label("x" * 50)
+        page._rename_layout_btn.set_visible(True)
+        page._delete_layout_btn.set_visible(True)
+        host.present()
+        _settle()
+        assert page.measure(Gtk.Orientation.HORIZONTAL, -1).minimum <= 360
+        tile = page._cards[42]
+        assert tile.get_tooltip_text() == "Show camera controls"
+        assert tile._open_btn.get_tooltip_text().startswith("Play ")
+        assert "1/4" in page._live_camera_btn.get_label()
+        assert page._stop_btn.get_label() == "Stop All"
+        tile._on_key_pressed(None, Gdk.KEY_Return, 0, 0)
+        assert page.inspector_split_view.get_show_sidebar() and not opened
+        page._inspector_toggle.set_active(False)
+        tile._open_btn.emit("clicked")
+        assert opened == [device]
+    finally:
+        host.set_content(None)
+        host.destroy()
+        prefs.set_property("gtk-font-name", old)
+        _settle()
+
+
+def test_sensor_refresh_preserves_other_rows_and_updates_detail_target(
+    isolated_native_ui, monkeypatch
+):
+    from dataclasses import replace
+
+    from halo_gtk.alarm.models import AlarmDeviceSnapshot, TriState
+    from halo_gtk.alarm_page import AlarmPage
+
+    page = AlarmPage()
+    devices = tuple(
+        AlarmDeviceSnapshot("home", "bridge", str(i), f"Sensor {i}") for i in range(350)
+    )
+    page._rebuild_device_groups(devices)
+    rows = page._sensor_rows.copy()
+    changed = replace(devices[-1], tamper=TriState.ACTIVE, name="Updated")
+    updates = []
+    original = page._update_device_row
+
+    def update(row, device):
+        original(row, device)
+        updates.append(device)
+
+    monkeypatch.setattr(page, "_update_device_row", update)
+    page._rebuild_device_groups((*devices[:-1], changed))
+    assert updates == [changed]
+    assert page._sensor_rows == rows
+    opened = []
+    monkeypatch.setattr(page, "_present_device_details", opened.append)
+    next(row for row in rows.values() if row._device == changed).emit("activated")
+    assert opened == [changed]

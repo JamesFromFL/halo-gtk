@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+from halo_gtk.display_time import clock_label
 from halo_gtk.history_page import (
     HistoryPage,
     _devices_with_history_events,
@@ -26,8 +27,8 @@ def test_event_list_time_parts_uses_today_and_yesterday_labels():
     now = datetime.now().astimezone().replace(hour=22, minute=5, second=0, microsecond=0)
     yesterday = now - timedelta(days=1)
 
-    assert _event_list_time_parts(now) == ("Today", "10:05 PM")
-    assert _event_list_time_parts(yesterday) == ("Yesterday", "10:05 PM")
+    assert _event_list_time_parts(now) == ("Today", clock_label(now))
+    assert _event_list_time_parts(yesterday) == ("Yesterday", clock_label(yesterday))
 
 
 def test_event_list_time_parts_uses_weekday_month_day_for_older_events():
@@ -42,7 +43,7 @@ def test_event_list_time_parts_uses_weekday_month_day_for_older_events():
 
     assert date_label not in {"Today", "Yesterday"}
     assert "," in date_label
-    assert time_label == "9:23 AM"
+    assert time_label == clock_label(old_event)
 
 
 def test_event_sort_key_handles_aware_naive_missing_and_malformed_timestamps():
@@ -92,7 +93,7 @@ def test_timeline_headers_group_local_dates_without_creating_event_rows(monkeypa
         (yesterday, same_day),
         (unknown, yesterday),
     ):
-        HistoryPage._event_date_header(current, previous)
+        current.header = HistoryPage._event_date_header(current, previous)
 
     assert first.header["label"] == "Today"
     assert same_day.header is None
@@ -102,9 +103,7 @@ def test_timeline_headers_group_local_dates_without_creating_event_rows(monkeypa
 
 
 def test_timeline_load_more_row_has_no_date_header():
-    headers = []
-    HistoryPage._event_date_header(SimpleNamespace(set_header=headers.append), None)
-    assert headers == [None]
+    assert HistoryPage._event_date_header(SimpleNamespace(), None) is None
 
 
 def test_devices_with_history_events_filters_devices_without_events():
@@ -299,33 +298,10 @@ def test_favorites_rebuild_keeps_navigation_without_restarting_current_clip(monk
     following = {"id": 9, "device_id": 42}
     activated = []
 
-    class EventList:
-        def __init__(self):
-            self.rows = []
-            self.selected = None
+    from halo_gtk.timeline import TimelineModel
 
-        def append(self, row):
-            self.rows.append(row)
-
-        def clear(self):
-            self.rows.clear()
-            self.selected = None
-
-        def select_row(self, row):
-            self.selected = row
-
-        def get_selected_row(self):
-            return self.selected
-
-        def get_row_at_index(self, index):
-            return self.rows[index] if 0 <= index < len(self.rows) else None
-
-    event_list = EventList()
-
-    def make_row(event):
-        row = SimpleNamespace(_event_data=event)
-        row.get_index = lambda: event_list.rows.index(row)
-        return row
+    timeline = TimelineModel()
+    event_list = object()
 
     page = SimpleNamespace(
         _events=[playing, following],
@@ -333,24 +309,26 @@ def test_favorites_rebuild_keeps_navigation_without_restarting_current_clip(monk
         _pending_event_id=None,
         _history_exhausted=True,
         _event_list=event_list,
-        _clear_event_list=event_list.clear,
-        _make_event_row=make_row,
+        _timeline=timeline,
+        _list_stack=SimpleNamespace(set_visible_child_name=lambda _: None),
+        _paging_actions=SimpleNamespace(remove_all=lambda: None),
         _on_event_selected=lambda _list, row: activated.append(row._event_data),
         _reset_current_event=lambda: activated.append("unexpected playback reset"),
     )
     page._visible_events = lambda: page._events
+    page._activate_index = lambda view, index: HistoryPage._activate_index(page, view, index)
     page._fill_event_rows = lambda: HistoryPage._fill_event_rows(page)
     page._select_adjacent_event = lambda offset: HistoryPage._select_adjacent_event(page, offset)
     monkeypatch.setattr(history_page._cfg, "load", lambda: {"event_history_next_auto_play": True})
 
     page._fill_event_rows()
 
-    assert event_list.get_selected_row()._event_data is playing
+    assert timeline.selection.get_selected_item()._event_data is playing
     assert activated == []
     HistoryPage._on_playback_finished(page)
-    assert event_list.get_selected_row()._event_data is following
+    assert timeline.selection.get_selected_item()._event_data is following
     HistoryPage._select_adjacent_event(page, -1)
-    assert event_list.get_selected_row()._event_data is playing
+    assert timeline.selection.get_selected_item()._event_data is playing
     assert activated == [following, playing]
 
 

@@ -34,6 +34,7 @@ from halo_gtk.ring_client import (  # noqa: E402
     logout_client,
     retry_credential_cleanup,
 )
+from halo_gtk.ui_feedback import save_preferences  # noqa: E402
 
 _log = logging.getLogger(__name__)
 
@@ -47,6 +48,10 @@ class SettingsPage(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.HORIZONTAL, hexpand=True, vexpand=True)
         self._rows: dict[str, Gtk.ListBoxRow] = {}
         self._refreshing = False
+        self._pending_messages = {}
+        self._writing_messages = {}
+        self._message_timeout = 0
+        self._close_after_save = None
         self._account_email_cache: str | None = None
         self._account_email_loading = False
         self._account_email_client = None
@@ -675,10 +680,11 @@ class SettingsPage(Gtk.Box):
         return row
 
     def _add_entry_row(self, group, title: str, config_key: str) -> Adw.EntryRow:
-        row = Adw.EntryRow(title=title)
+        row = Adw.EntryRow(title=title, show_apply_button=True)
         row.set_margin_start(24)
         group.add(row)
         row.connect("notify::text", self._on_custom_message_changed, config_key)
+        row.connect("apply", self._flush_custom_messages)
         return row
 
     def _add_button_row(
@@ -728,7 +734,7 @@ class SettingsPage(Gtk.Box):
             self._refresh_live_monitoring(cfg)
             self._refresh_playback(cfg)
             self._refresh_directories(cfg)
-            self._refresh_notifications(cfg)
+            self._refresh_notifications({**cfg, **self._writing_messages, **self._pending_messages})
             self._set_switch_active(self._timing_switch, diagnostics.timings.enabled)
         finally:
             self._refreshing = False
@@ -1035,9 +1041,58 @@ class SettingsPage(Gtk.Box):
     def _on_custom_message_changed(self, row: Adw.EntryRow, _pspec, config_key: str) -> None:
         if self._refreshing:
             return
-        cfg = _config.load()
-        cfg[config_key] = row.get_text()
-        self._save_config(cfg)
+        self._pending_messages[config_key] = row.get_text()
+        self._cancel_message_timeout()
+        self._message_timeout = GLib.timeout_add(500, self._message_timeout_elapsed)
+
+    def _cancel_message_timeout(self):
+        if self._message_timeout:
+            GLib.source_remove(self._message_timeout)
+            self._message_timeout = 0
+
+    def _message_timeout_elapsed(self):
+        self._message_timeout = 0
+        self._flush_custom_messages()
+        return GLib.SOURCE_REMOVE
+
+    def defer_close_for_messages(self, close):
+        if not self._pending_messages and not self._writing_messages:
+            return False
+        self._close_after_save = close
+        self._flush_custom_messages()
+        return True
+
+    def _flush_custom_messages(self, *_args):
+        self._cancel_message_timeout()
+        if self._writing_messages or not self._pending_messages:
+            return
+        changes, self._pending_messages = self._pending_messages, {}
+        self._writing_messages = changes
+
+        def write():
+            errors = []
+            save_preferences(
+                lambda: _config.update(changes), errors.append, subject="notification text"
+            )
+            GLib.idle_add(self._finish_custom_messages, errors)
+
+        try:
+            threading.Thread(target=write, name="halo-notification-settings").start()
+        except RuntimeError:
+            self._finish_custom_messages(["Could not start saving notification text."])
+
+    def _finish_custom_messages(self, errors):
+        self._writing_messages = {}
+        if errors:
+            self._close_after_save = None
+            self.refresh()
+            self._show_save_error(errors[0])
+        if self._pending_messages and not self._message_timeout:
+            self._flush_custom_messages()
+        elif self._close_after_save is not None and not self._pending_messages:
+            close, self._close_after_save = self._close_after_save, None
+            close()
+        return GLib.SOURCE_REMOVE
 
     def _save_switch_setting(self, switch: Gtk.Switch, _pspec, *, config_key: str) -> None:
         self._save_bool_setting(config_key, switch)
@@ -1060,16 +1115,9 @@ class SettingsPage(Gtk.Box):
 
     def _save_config(self, cfg: dict) -> bool:
         """Persist before applying side effects; restore controls on failure."""
-        try:
-            _config.save(cfg)
-        except Exception as exc:
-            _log.warning("Failed to save application settings: %s", exc)
-            self.refresh()
-            self._show_save_error(
-                "Could not save settings. Check free space and folder permissions, then try again."
-            )
-            return False
-        return True
+        return save_preferences(
+            lambda: _config.save(cfg), self._show_save_error, restore=self.refresh
+        )
 
     def _show_save_error(self, message: str) -> None:
         self._toast_overlay.add_toast(Adw.Toast.new(message))
@@ -1180,13 +1228,18 @@ class SettingsPage(Gtk.Box):
         dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
         dialog.set_default_response("cancel")
         dialog.set_close_response("cancel")
-        dialog.connect("response", self._on_delete_live_monitoring_layouts_confirmed)
+        dialog.connect("response", self._on_delete_live_monitoring_layouts_confirmed, get_client())
         dialog.present(self)
 
-    def _on_delete_live_monitoring_layouts_confirmed(self, _dialog, response: str) -> None:
-        if response != "delete":
+    def _on_delete_live_monitoring_layouts_confirmed(self, _dialog, response: str, owner) -> None:
+        if response != "delete" or owner is not get_client():
             return
-        live_layouts.save_layouts([])
+        if not save_preferences(
+            lambda: live_layouts.save_layouts([]),
+            self._set_live_monitoring_message,
+            subject="camera layouts",
+        ):
+            return
         self._set_live_monitoring_message("Deleted all saved custom layouts.")
         self._refresh_main_window()
 
@@ -1340,6 +1393,13 @@ class SettingsPage(Gtk.Box):
     def _on_reset_settings_confirmed(self, _dialog, response: str) -> None:
         if response != "reset":
             return
+        if self._writing_messages:
+            self._show_save_error(
+                "Wait for notification text to finish saving, then reset settings."
+            )
+            return
+        self._cancel_message_timeout()
+        self._pending_messages.clear()
 
         try:
             _config.reset()
