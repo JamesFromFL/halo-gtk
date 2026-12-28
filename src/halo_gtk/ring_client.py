@@ -42,6 +42,7 @@ import contextlib
 import logging
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -83,6 +84,7 @@ from halo_gtk.light_groups_client import LightGroupsClientState
 from halo_gtk.lighting_actions import LightingActions
 from halo_gtk.local_alarm_history import LocalAlarmHistory, LocalHistoryError
 from halo_gtk.preview import PreviewManager
+from halo_gtk.ring_events import camera_event, event_field
 from halo_gtk.secret_store import (
     clear_ring_account_email,
     clear_ring_event_credentials,
@@ -220,6 +222,33 @@ class CameraHistoryPage:
 
 class SessionSupersededError(RuntimeError):
     """Raised when a newer login or logout invalidates session work."""
+
+
+class SignInAttempt:
+    """Dismissal is allowed up to admission of the final keyring write."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._committing = False
+
+    def cancel(self) -> bool:
+        with self._lock:
+            if self._committing:
+                return False
+            self._cancelled = True
+            return True
+
+    def cancelled(self) -> bool:
+        with self._lock:
+            return self._cancelled
+
+    def admit(self) -> bool:
+        with self._lock:
+            if self._cancelled:
+                return False
+            self._committing = True
+            return True
 
 
 def _install_serialized_auth_refresh(auth) -> None:
@@ -392,17 +421,19 @@ def _report_detached_save(future) -> None:
 
 
 def _publish_session_candidate(
-    client: RingClient, generation: int
+    client: RingClient, generation: int, attempt: SignInAttempt | None = None
 ) -> tuple[bool, RingClient | None]:
-    return _credential_worker.submit(_persist_and_publish_candidate, client, generation).result()
+    return _credential_worker.submit(
+        _persist_and_publish_candidate, client, generation, attempt
+    ).result()
 
 
 def _persist_and_publish_candidate(
-    client: RingClient, generation: int
+    client: RingClient, generation: int, attempt: SignInAttempt | None = None
 ) -> tuple[bool, RingClient | None]:
     global _active_client_generation, _client
     with _session_lock:
-        if generation != _session_generation:
+        if generation != _session_generation or (attempt is not None and attempt.cancelled()):
             return False, None
         previous_generation = _active_client_generation
 
@@ -411,6 +442,9 @@ def _persist_and_publish_candidate(
     bind_history = getattr(client, "_bind_history_account", None)
     if callable(bind_history):
         bind_history()
+    with _session_lock:
+        if generation != _session_generation or (attempt is not None and not attempt.admit()):
+            return False, None
     activate_persistence = getattr(client, "_activate_auth_token_persistence", None)
     if callable(activate_persistence):
         activate_persistence(lambda token: _save_token_for_client(client, generation, token))
@@ -663,6 +697,8 @@ def init_client(
     username: str,
     password: str,
     otp_code: str | None = None,
+    *,
+    attempt: SignInAttempt | None = None,
 ) -> RingClient:
     """Authenticate and return a RingClient singleton.
 
@@ -670,6 +706,8 @@ def init_client(
     and *otp_code* was not supplied.  Call again with the code to complete.
     Raises ``ring_doorbell.AuthenticationError`` on bad credentials.
     """
+    if attempt is not None and attempt.cancelled():
+        raise SessionSupersededError("Sign-in was dismissed")
     generation = _begin_session_operation()
     client = _new_session_candidate()
     try:
@@ -677,7 +715,7 @@ def init_client(
         prepare_history = getattr(client, "_prepare_history_identity", None)
         if callable(prepare_history):
             prepare_history(username=username)
-        published, previous = _publish_session_candidate(client, generation)
+        published, previous = _publish_session_candidate(client, generation, attempt)
     except BaseException:
         _stop_client_quietly(client)
         raise
@@ -811,6 +849,7 @@ class RingClient:
         self._preview_tasks_lock = threading.Lock()
         self._preview_tasks = {}
         self._event_callbacks: list = []
+        self._recent_camera_events: OrderedDict[tuple, float] = OrderedDict()
         self._alarm_callbacks: list = []
         self._alarm_snapshot_lock = threading.Lock()
         self._alarm_snapshot = empty_alarm_snapshot()
@@ -955,6 +994,10 @@ class RingClient:
         if self._ring is None:
             raise RuntimeError("Not signed in to Ring")
         self._run(self._async_refresh_session_token())
+        # The account refresh can succeed while an independent event task has
+        # exited. Repair only missing tasks and only for the current account.
+        if self._published_generation is not None and not start_client(self):
+            raise SessionSupersededError("The Ring session changed during refresh")
 
     async def _async_authenticate(self, username: str, password: str, otp_code: str | None) -> None:
         from ring_doorbell import Auth, Ring
@@ -2375,11 +2418,14 @@ class RingClient:
         """Enrich only through the camera and grant captured on event receipt."""
         if self._ring is None or not self.camera_privacy.valid(lease):
             return {}
-        return self._run(
-            self._async_event_notification_context(
-                event, lease, include_image=include_image, include_summary=include_summary
-            )
-        )
+
+        async def bounded_context():
+            async with asyncio.timeout(1):
+                return await self._async_event_notification_context(
+                    event, lease, include_image=include_image, include_summary=include_summary
+                )
+
+        return self._run(bounded_context())
 
     async def _async_event_notification_context(
         self, event, lease, *, include_image: bool, include_summary: bool
@@ -3105,18 +3151,28 @@ class RingClient:
         generation = self._published_generation
         if not _is_active_client_generation(self, generation):
             return
-        kind = (
-            event.get("device_kind")
-            if isinstance(event, dict)
-            else getattr(event, "device_kind", None)
-        )
+        kind = event_field(event, "device_kind")
         if isinstance(kind, str) and kind.startswith("intercom_"):
             # No worker/media enrichment and no automatic write for access events.
             self._intercoms.queue_event(event)
             return
         from halo_gtk.notifications import camera_notification_target
 
+        event = camera_event(event)
         target = camera_notification_target(event, self, generation)
+        # Some receivers send an update before the original. Keep whichever
+        # arrives first. Missing IDs must not collapse unrelated alerts.
+        if target.device_id is not None and target.event_id is not None:
+            recent = self._recent_camera_events
+            now = privacy_time()
+            while recent and next(iter(recent.values())) <= now:
+                recent.popitem(last=False)
+            key = (generation, target.device_id, target.event_id, target.kind)
+            if key in recent:
+                return
+            recent[key] = now + 300
+            if len(recent) > 512:
+                recent.popitem(last=False)
         GLib.idle_add(self._dispatch_event, event, target)
 
     def _dispatch_intercom_event(self, device, generation):

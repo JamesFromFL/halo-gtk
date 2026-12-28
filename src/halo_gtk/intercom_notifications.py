@@ -41,7 +41,7 @@ def _open_target(_notification, _action, target):
     if app is None:
         return
     app.activate()
-    win = app.get_active_window()
+    win = app.get_main_window()
     if win is not None and hasattr(win, "open_intercom"):
         win.open_intercom(api_id, epoch, generation)
 

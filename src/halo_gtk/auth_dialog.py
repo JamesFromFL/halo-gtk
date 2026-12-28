@@ -19,6 +19,10 @@ class AuthDialog(Adw.Dialog):
     def __init__(self) -> None:
         super().__init__(title="Sign in to Ring", content_width=360)
         self._loading = False
+        self._attempt = None
+        self._dismissed = False
+        self.connect("close-attempt", self._on_close_attempt)
+        self.connect("closed", self._on_closed)
         self._build_ui()
 
     # ------------------------------------------------------------------
@@ -91,6 +95,20 @@ class AuthDialog(Adw.Dialog):
     # Auth flow
     # ------------------------------------------------------------------
 
+    def _on_close_attempt(self, *_):
+        if self._attempt is None or self._attempt.cancel():
+            self._dismissed = True
+            self.force_close()
+        else:
+            self._sign_in_btn.set_label("Finishing sign-in…")
+
+    def _on_closed(self, *_):
+        self._dismissed = True
+        if self._attempt is not None:
+            self._attempt.cancel()
+        self._password_row.set_text("")
+        self._otp_row.set_text("")
+
     def _on_sign_in_clicked(self, *_) -> None:
         if self._loading:
             return
@@ -103,6 +121,10 @@ class AuthDialog(Adw.Dialog):
 
         otp_code = self._otp_row.get_text().strip() or None
 
+        from halo_gtk.ring_client import SignInAttempt
+
+        self._attempt = SignInAttempt()
+        self.set_can_close(False)
         self._set_loading(True)
         self._error_label.set_visible(False)
 
@@ -121,7 +143,7 @@ class AuthDialog(Adw.Dialog):
                 start_client,
             )
 
-            client = init_client(email, password, otp_code)
+            client = init_client(email, password, otp_code, attempt=self._attempt)
             try:
                 save_account_email(email, expected_client=client)
             except SessionSupersededError:
@@ -133,6 +155,8 @@ class AuthDialog(Adw.Dialog):
             GLib.idle_add(self._on_auth_success)
 
         except Exception as exc:
+            if self._dismissed:
+                return
             from aiohttp import ClientConnectorError
             from ring_doorbell import Requires2FAError
 
@@ -143,34 +167,29 @@ class AuthDialog(Adw.Dialog):
             elif is_ring_session_rejected(exc):
                 GLib.idle_add(
                     self._show_error,
-                    "Ring accepted sign-in, but rejected the API session. Disable VPN"
-                    " or exclude Ring traffic, then retry.",
+                    "Ring accepted sign-in but rejected the connection. Please try again.",
                 )
             elif isinstance(exc, ClientConnectorError) or "Cannot connect to host" in str(exc):
                 GLib.idle_add(
                     self._show_error,
-                    "Cannot reach Ring servers. Check that your VPN or firewall is"
-                    " allowing connections to oauth.ring.com, api.ring.com, and"
-                    " mtalk.google.com — or temporarily disable it to sign in.",
+                    "Cannot reach Ring. Check your network connection and try again.",
                 )
             else:
                 GLib.idle_add(self._show_error, str(exc))
 
     def _on_auth_success(self) -> bool:
-        self.close()
-        # Refresh the main window specifically — sign-in can be launched from the
-        # Settings window, and get_active_window() would refresh that instead,
-        # leaving the main window's banner and device list stale.
+        from halo_gtk.app import refresh_account_windows
+
+        self.force_close()
         app = Gtk.Application.get_default()
-        win = None
         if app is not None:
-            get_main = getattr(app, "get_main_window", None)
-            win = get_main() if callable(get_main) else app.get_active_window()
-        if win is not None and hasattr(win, "refresh"):
-            win.refresh()
+            refresh_account_windows(app)
         return GLib.SOURCE_REMOVE
 
     def _show_otp_prompt(self) -> bool:
+        if self._dismissed:
+            return GLib.SOURCE_REMOVE
+        self.set_can_close(True)
         self._otp_group.set_visible(True)
         self._otp_row.grab_focus()
         self._sign_in_btn.set_label("Verify")
@@ -178,6 +197,9 @@ class AuthDialog(Adw.Dialog):
         return GLib.SOURCE_REMOVE
 
     def _show_error(self, message: str) -> bool:
+        if self._dismissed:
+            return GLib.SOURCE_REMOVE
+        self.set_can_close(True)
         self._error_label.set_text(message)
         self._error_label.set_visible(True)
         self._set_loading(False)

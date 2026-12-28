@@ -372,3 +372,48 @@ def test_queued_end_of_stream_does_not_restart_autoplay_after_stop(monkeypatch):
 
     # No scrubber, polling or completion callback should be touched for the old clip.
     assert callback(*args) is False
+
+
+def test_explicit_activity_target_replaces_previous_camera_and_alarm_before_fetch(monkeypatch):
+    from unittest.mock import Mock
+
+    from halo_gtk import history_page
+
+    client = SimpleNamespace(is_authenticated=True)
+    monkeypatch.setattr(history_page, "get_client", lambda: client)
+    monkeypatch.setattr(history_page.favorites, "request_reconcile", Mock())
+    for old_index in (1, 3):
+        page = HistoryPage.__new__(HistoryPage)
+        page._device_options = [SimpleNamespace(id=11), SimpleNamespace(id=22)]
+        page._selected_device_index = old_index
+        page._alarm_history_active = old_index == 3
+        page._alarm_history = Mock()
+        page._mode_stack = Mock()
+        page._active_filter_keys = {"favorite"}
+        page._staged_filter_keys = {"motion"}
+        page._list_placeholder = Mock()
+        page._nav_split = Mock()
+        for method in (
+            "_reset_current_event",
+            "_sync_filter_buttons",
+            "_hide_filter_panel",
+            "_clear_event_list",
+            "_reset_history_pagination",
+        ):
+            setattr(page, method, Mock())
+        queried = []
+        page._start_history_fetch = lambda page=page, queried=queried, **kw: queried.append(
+            page._selected_history_device_ids()
+        )
+        page.refresh(filter_device_id=22, select_event_id=4)
+        assert queried == [{22}]
+        assert not page._active_filter_keys and not page._alarm_history_active
+        assert page._pending_event_id == 4
+
+
+def test_notification_target_requires_event_and_camera():
+    from halo_gtk.history_page import _matches_history_target
+
+    assert not _matches_history_target({"id": None, "device_id": 2}, 2, 5)
+    assert not _matches_history_target({"id": 5, "device_id": 1}, 2, 5)
+    assert _matches_history_target({"id": "5", "_device": SimpleNamespace(id=2)}, 2, 5)

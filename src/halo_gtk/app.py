@@ -29,6 +29,16 @@ _RESTORE_JOIN_TIMEOUT = 1
 _RESTORE_RETRY_DELAYS = (5, 15, 45, 120, 300)
 
 
+def refresh_account_windows(app) -> None:
+    """Refresh both windows even when sign-in was launched from Settings."""
+    main = app.get_main_window()
+    if main is not None:
+        main.refresh()
+    for window in getattr(app, "get_windows", lambda: ())():
+        if isinstance(window, SettingsWindow):
+            window.refresh()
+
+
 class RingApplication(Adw.Application):
     def __init__(self, *, start_background: bool = False) -> None:
         super().__init__(
@@ -190,9 +200,7 @@ class RingApplication(Adw.Application):
             return GLib.SOURCE_REMOVE
         if restored:
             self._restore_retry_attempt = 0
-            win = self.get_main_window()
-            if win is not None:
-                win.refresh()
+            refresh_account_windows(self)
         elif retry_generation == session_generation() and get_client() is None:
             self._restore_retry_generation = retry_generation
             delay = _RESTORE_RETRY_DELAYS[self._restore_retry_attempt]

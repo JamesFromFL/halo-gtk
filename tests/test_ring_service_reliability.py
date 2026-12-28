@@ -89,6 +89,7 @@ def active_history_page(client):
     page._history_older_than_by_device = {}
     page._history_seen_keys = set()
     page._selected_device_id = None
+    page._pending_event_id = None
     page._selected_device_index = 0
     page._device_options = []
     page._active_filter_keys = set()

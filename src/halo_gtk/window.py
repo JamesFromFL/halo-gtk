@@ -120,7 +120,12 @@ class RingWindow(Adw.ApplicationWindow):
         self._banner = Adw.Banner(title="Not signed in to Ring", button_label="Sign In")
         self._banner.connect("button-clicked", self._on_sign_in)
         content_toolbar.add_top_bar(self._banner)
-        self._events_banner = Adw.Banner(title="Reconnecting to Ring events…", revealed=False)
+        self._events_banner = Adw.Banner(
+            title="Connecting to camera alerts…", button_label="Settings", revealed=False
+        )
+        self._events_banner.connect(
+            "button-clicked", lambda _: self.activate_action("app.settings", None)
+        )
         content_toolbar.add_top_bar(self._events_banner)
         self._config_banner = Adw.Banner(
             title="Can’t read preferences. Check alerts and restore or reset Settings.",
@@ -629,11 +634,11 @@ class RingWindow(Adw.ApplicationWindow):
             self._events_banner.set_revealed(False)
             return
         if state == LISTENER_CONNECTING:
-            self._events_banner.set_title("Reconnecting to Ring events…")
+            self._events_banner.set_title("Connecting to camera alerts…")
         elif state == LISTENER_DEGRADED:
-            self._events_banner.set_title("Ring push delivery is unconfirmed")
+            self._events_banner.set_title("Camera alert delivery is unconfirmed")
         else:
-            self._events_banner.set_title("Live Ring events are offline")
+            self._events_banner.set_title("Camera alerts are offline")
         self._events_banner.set_revealed(True)
 
     def do_unroot(self) -> None:

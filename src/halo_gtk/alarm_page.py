@@ -30,6 +30,7 @@ from halo_gtk.alarm import (  # noqa: E402
     TriState,
     empty_alarm_snapshot,
 )
+from halo_gtk.alarm.policy import phase_allows_target  # noqa: E402
 from halo_gtk.ring_client import get_client  # noqa: E402
 
 _WORKING_STATUSES = frozenset(
@@ -989,7 +990,12 @@ class AlarmPage(Gtk.Box):
         ) or service_busy
         self._location_selector.set_sensitive(len(self._location_ids) > 1 and not busy)
         for mode, button in self._mode_buttons.items():
-            available = location.can_set_mode and not busy and mode is not location.mode
+            available = (
+                location.can_set_mode
+                and not busy
+                and mode is not location.mode
+                and phase_allows_target(location.phase, mode)
+            )
             button.set_sensitive(available)
             button.remove_css_class("halo-mode-selected")
             if mode is location.mode:
@@ -1012,6 +1018,13 @@ class AlarmPage(Gtk.Box):
                         if location.phase is AlarmPhase.EXIT_DELAY
                         else "."
                     )
+                )
+            elif location.can_set_mode and location.phase in {
+                AlarmPhase.ENTRY_DELAY,
+                AlarmPhase.EXIT_DELAY,
+            }:
+                self._command_status.set_label(
+                    "Wait for the current delay to finish before arming again."
                 )
             elif location.can_set_mode:
                 self._command_status.set_label(
@@ -1097,6 +1110,7 @@ class AlarmPage(Gtk.Box):
             or not location.can_set_mode
             or self._command_pending
             or target is location.mode
+            or not phase_allows_target(location.phase, target)
         ):
             return
 
@@ -1142,6 +1156,8 @@ class AlarmPage(Gtk.Box):
             or current is None
             or current.revision != location.revision
             or not current.can_set_mode
+            or target is current.mode
+            or not phase_allows_target(current.phase, target)
         ):
             self._add_toast(
                 "Alarm control is unavailable until fresh status and permission are confirmed."
@@ -1221,6 +1237,7 @@ class AlarmPage(Gtk.Box):
             or location is None
             or location.revision != revision
             or not location.can_set_mode
+            or not phase_allows_target(location.phase, target)
         ):
             self._add_toast("Alarm status changed. Review it before trying again.")
             return

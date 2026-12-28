@@ -41,6 +41,7 @@ def test_failed_clear_blocks_restart_until_settings_retry(signed_out, monkeypatc
     load.assert_not_called()
     page = SimpleNamespace(
         _account_email_client=None,
+        _update_connection_health=lambda: None,
         _login_status_row=Mock(),
         _account_email_row=Mock(),
         _refresh_session_button=Mock(),

@@ -30,6 +30,7 @@ from halo_gtk.ring_client import (  # noqa: E402
     get_account_email,
     get_client,
     is_ring_grant_rejected,
+    listener_state,
     logout_client,
     retry_credential_cleanup,
 )
@@ -187,8 +188,15 @@ class SettingsPage(Gtk.Box):
         group = Adw.PreferencesGroup(title="Ring Account")
         page.add(group)
 
-        self._login_status_row = Adw.ActionRow(title="Connection Status")
+        self._login_status_row = Adw.ActionRow(title="Sign-in Status")
         group.add(self._login_status_row)
+        self._push_status_row = Adw.ActionRow(title="Camera Alerts")
+        self._alarm_status_row = Adw.ActionRow(title="Ring Alarm")
+        group.add(self._push_status_row)
+        group.add(self._alarm_status_row)
+        self._health_timer = 0
+        scrolled.connect("map", self._on_account_mapped)
+        scrolled.connect("unmap", self._on_account_unmapped)
 
         self._account_email_row = Adw.ActionRow(title="Account Email")
         group.add(self._account_email_row)
@@ -728,6 +736,33 @@ class SettingsPage(Gtk.Box):
     def _set_switch_active(self, switch: Gtk.Switch, active: bool) -> None:
         switch.set_active(bool(active))
 
+    def _on_account_mapped(self, *_args):
+        self._update_connection_health()
+        if not self._health_timer:
+            self._health_timer = GLib.timeout_add_seconds(2, self._update_connection_health)
+
+    def _on_account_unmapped(self, *_args):
+        if self._health_timer:
+            GLib.source_remove(self._health_timer)
+            self._health_timer = 0
+
+    def _update_connection_health(self) -> bool:
+        client = get_client()
+        if client is None or not client.is_authenticated:
+            push = alarm = "Offline"
+        else:
+            push = {
+                "connected": "Connected",
+                "connecting": "Connecting…",
+                "degraded": "Delivery unconfirmed",
+            }.get(listener_state(), "Offline")
+            alarm = client.get_alarm_snapshot().status.value.replace("-", " ").capitalize()
+        self._push_status_row.set_subtitle(
+            GLib.markup_escape_text(f"{push} · {account_recovery.last_connection_label()}")
+        )
+        self._alarm_status_row.set_subtitle(alarm)
+        return GLib.SOURCE_CONTINUE
+
     def _refresh_account(self) -> None:
         client = get_client()
         if client is not self._account_email_client:
@@ -743,9 +778,8 @@ class SettingsPage(Gtk.Box):
             app = Gtk.Application.get_default()
             if getattr(app, "restore_retry_pending", lambda: False)():
                 status = "Ring alerts are offline. Retrying sign-in automatically."
-        self._login_status_row.set_subtitle(
-            GLib.markup_escape_text(f"{status} · {account_recovery.last_connection_label()}")
-        )
+        self._login_status_row.set_subtitle(status)
+        self._update_connection_health()
         self._refresh_session_button.set_sensitive(logged_in)
         self._logout_button.set_label("Retry cleanup" if cleanup else "Log Out")
         self._logout_button.set_sensitive(logged_in or cleanup)

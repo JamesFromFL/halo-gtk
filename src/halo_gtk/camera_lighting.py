@@ -125,11 +125,45 @@ class CameraLightingView:
 
     @property
     def button_active(self):
-        # An unconfirmed requested value remains visibly labelled as a request,
-        # allowing an explicit Off request even when the observed state is unknown.
-        if self.phase in {"pending", "accepted", "uncertain"} and self.requested is not None:
-            return self.requested
         return self.light is True
+
+    @property
+    def needs_choice(self):
+        return self.light is None or self.phase == "uncertain"
+
+    @property
+    def tooltip(self):
+        if self.needs_choice:
+            return "Choose On or Off · " + self.message
+        return (
+            ("Request camera light Off" if self.light else "Request camera light On")
+            + " · "
+            + self.message
+        )
+
+
+def choose_light_state(parent, device, callback):
+    from gi.repository import Adw
+
+    from halo_gtk import device_names
+
+    dialog = Adw.AlertDialog(
+        heading="Set Camera Light",
+        body=f"Choose the light setting for {device_names.display_name(device)}. "
+        "The current state is unconfirmed.",
+    )
+    dialog.add_response("cancel", "Cancel")
+    dialog.add_response("off", "Turn Off")
+    dialog.add_response("on", "Turn On")
+    dialog.set_close_response("cancel")
+    dialog.set_default_response("cancel")
+
+    def selected(_dialog, response):
+        if response in {"on", "off"}:
+            callback(response == "on")
+
+    dialog.connect("response", selected)
+    dialog.present(parent)
 
 
 def receipt_row(receipt, device, revision, *, now=None):

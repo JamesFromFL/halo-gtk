@@ -90,22 +90,11 @@ def test_camera_setting_specs_hide_chime_settings_when_metadata_is_missing():
     assert _keys(device) == ["nickname", "motion_detection", "doorbell_volume"]
 
 
-def test_set_nested_attr_updates_ring_settings_cache():
-    device = _Device()
-
-    camera_settings._set_nested_attr(
-        device,
-        ("settings", "motion_detection_enabled"),
-        False,
-    )
-
-    assert device._attrs["settings"]["motion_detection_enabled"] is False
-
-
 def bound_window(monkeypatch, device):
     active = [grant(SimpleNamespace(_published_generation=1, _stopped=False), device)]
     owner = active[0]
     owner.get_device_by_id = lambda _id: device
+    owner._async_refresh_devices = AsyncMock()
     monkeypatch.setattr(camera_settings, "get_client", lambda: active[0])
     window = camera_settings.CameraSettingsWindow.__new__(camera_settings.CameraSettingsWindow)
     window.device = device
@@ -115,6 +104,7 @@ def bound_window(monkeypatch, device):
     window._loading = window._closed = False
     window._setting_serial = 0
     window._set_status = Mock()
+    window._show_settings = Mock()
     window._motion_switch = None
     return window, active
 
@@ -180,6 +170,7 @@ def test_volume_resolves_current_device_again_at_dispatch(monkeypatch):
     original, replacement = _Device(), _Device()
     original.async_set_volume = AsyncMock()
     replacement.async_set_volume = AsyncMock()
+    replacement._attrs = {"settings": {"doorbell_volume": 8}}
     window, active = bound_window(monkeypatch, original)
     captured = []
     monkeypatch.setattr(
@@ -190,6 +181,92 @@ def test_volume_resolves_current_device_again_at_dispatch(monkeypatch):
     asyncio.run(captured[0].invoke())
     original.async_set_volume.assert_not_called()
     replacement.async_set_volume.assert_awaited_once_with(8)
+
+
+@pytest.fixture
+def doorbell_edits(monkeypatch):
+    device = _Device()
+    device.existing_doorbell_type = "Digital"
+    window, clients = bound_window(monkeypatch, device)
+    device._attrs["settings"].update(
+        doorbell_volume=3, chime_settings={"type": 1, "enable": True, "duration": 3}
+    )
+    captured = []
+    monkeypatch.setattr(camera_settings.GLib, "idle_add", lambda fn, *args: fn(*args))
+    monkeypatch.setattr(
+        camera_settings._SettingQueue, "enqueue", lambda _key, _client, req: captured.append(req)
+    )
+    return window, clients[0], device, captured
+
+
+@pytest.mark.parametrize(
+    "kind", ["doorbell_volume", "chime_type", "chime_enabled", "chime_duration"]
+)
+@pytest.mark.parametrize("matches", [False, True])
+def test_doorbell_requests_depend_on_new_observation(doorbell_edits, kind, matches):
+    window, owner, device, requests = doorbell_edits
+    control = SimpleNamespace(get_value=lambda: 6, get_selected=lambda: 0, get_active=lambda: False)
+    if kind == "doorbell_volume":
+        window._on_volume_changed(control)
+    elif kind == "chime_type":
+        window._on_chime_type_changed(control, None)
+    elif kind == "chime_enabled":
+        window._on_chime_enabled_changed(control, None)
+    else:
+        window._on_chime_duration_changed(control)
+    request = requests[0]
+    assert request.key == kind
+    initial = camera_settings._doorbell_value(device, kind)
+
+    async def refresh(*_):
+        assert "Request sent" in window._set_status.call_args.args[0]
+        assert camera_settings._doorbell_value(device, kind) == initial
+        if matches:
+            settings = device._attrs["settings"]
+            if kind == "doorbell_volume":
+                settings["doorbell_volume"] = 6
+            elif kind == "chime_type":
+                settings["chime_settings"]["type"] = 0
+            elif kind == "chime_enabled":
+                settings["chime_settings"]["enable"] = 0
+            else:
+                settings["chime_settings"]["duration"] = 6
+
+    owner._async_refresh_devices.side_effect = refresh
+    asyncio.run(request.invoke())
+    owner._async_refresh_devices.assert_awaited_once_with(None, -1)
+    request.finished(None, False)
+    message = window._set_status.call_args.args[0]
+    assert ("Ring confirmed" if matches else "Ring reports") in message
+    assert "saved" not in message.lower()
+    window._show_settings.assert_called_once()
+    if not matches:
+        assert camera_settings._doorbell_value(device, kind) == initial
+
+
+def test_chime_type_changed_while_duration_queued(doorbell_edits):
+    window, owner, device, requests = doorbell_edits
+    device.async_set_existing_doorbell_type_duration = AsyncMock()
+    window._on_chime_duration_changed(SimpleNamespace(get_value=lambda: 6))
+    device.existing_doorbell_type = "Mechanical"
+    device._attrs["settings"]["chime_settings"]["type"] = 0
+    with pytest.raises(camera_settings._SettingUnavailable):
+        asyncio.run(requests[0].invoke())
+    owner._async_refresh_devices.assert_not_called()
+    device.async_set_existing_doorbell_type_duration.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [True, False])
+def test_doorbell_missing_or_failed_readback_never_confirms_default(doorbell_edits, failure):
+    window, owner, device, requests = doorbell_edits
+    window._on_volume_changed(SimpleNamespace(get_value=lambda: 0))
+    if failure:
+        owner._async_refresh_devices.side_effect = RuntimeError("synthetic failure")
+    else:
+        device._attrs["settings"].pop("doorbell_volume")
+    with pytest.raises(camera_settings._DoorbellReadbackError):
+        asyncio.run(requests[0].invoke())
+    assert device._attrs["settings"].get("doorbell_volume") != 0
 
 
 def test_native_motion_control_shows_observed_value_after_contrary_receipt(monkeypatch):

@@ -15,7 +15,7 @@ from halo_gtk import config as _config
 from halo_gtk import device_names, notification_rules
 from halo_gtk.alarm.events import AlarmEvent
 from halo_gtk.camera_privacy import PrivacyLease, PrivacyWatch
-from halo_gtk.ring_events import normalized_event_kind
+from halo_gtk.ring_events import event_field, normalized_event_kind
 
 if TYPE_CHECKING:
     from halo_gtk.ring_client import RingClient
@@ -29,6 +29,7 @@ _active_notifications: list = []
 # rapid motion) can't spawn unbounded daemon threads doing heavy network I/O.
 _NOTIFY_WORKERS = 2
 _NOTIFY_QUEUE_MAX = 32
+_ENRICHMENT_BUDGET_MS = 250
 _notify_queue: queue.Queue | None = None
 _notify_lock = threading.Lock()
 _alarm_notifications: list = []
@@ -375,11 +376,11 @@ def _notifications_enabled(cfg: dict | None = None) -> bool:
 
 def _event_device_name(event) -> str:
     fallback = (
-        getattr(event, "device_name", None)
-        or getattr(event, "doorbot_description", None)
+        event_field(event, "device_name", None)
+        or event_field(event, "doorbot_description", None)
         or "Ring device"
     )
-    return device_names.display_name_for_id(getattr(event, "doorbot_id", None), fallback)
+    return device_names.display_name_for_id(event_field(event, "doorbot_id", None), fallback)
 
 
 def send_ring_notification(event, target: CameraNotificationTarget) -> None:
@@ -397,7 +398,7 @@ def send_ring_notification(event, target: CameraNotificationTarget) -> None:
 
 
 def _ring_event_enabled(event, cfg: dict) -> bool:
-    key = notification_rules.device_key("camera", getattr(event, "doorbot_id", None))
+    key = notification_rules.device_key("camera", event_field(event, "doorbot_id", None))
     return _camera_event_enabled(_event_kind(event), key, cfg)
 
 
@@ -412,31 +413,60 @@ def _camera_event_enabled(kind: str | None, key: str | None, cfg: dict) -> bool:
 def _enqueue_notification(event, target: CameraNotificationTarget) -> None:
     """Hand the event to the bounded notification worker pool (lazy-started)."""
     global _notify_queue
+    from gi.repository import GLib
+
+    cfg = _config.load()
+    if target.preview_lease is None or not (
+        cfg.get("notification_preview_images", True) or cfg.get("notification_summaries", True)
+    ):
+        _prepare_ring_notification(event, target, allow_enrichment=False)
+        return
+
     with _notify_lock:
         if _notify_queue is None:
             _notify_queue = queue.Queue(maxsize=_NOTIFY_QUEUE_MAX)
             for index in range(_NOTIFY_WORKERS):
-                threading.Thread(
-                    target=_notification_worker,
-                    args=(_notify_queue,),
-                    daemon=True,
-                    name=f"halo-notify-{index}",
-                ).start()
+                try:
+                    threading.Thread(
+                        target=_notification_worker,
+                        args=(_notify_queue,),
+                        daemon=True,
+                        name=f"halo-notify-{index}",
+                    ).start()
+                except RuntimeError:
+                    if index == 0:
+                        _notify_queue = None
+                    break
         work_queue = _notify_queue
+    if work_queue is None:
+        _prepare_ring_notification(event, target, allow_enrichment=False)
+        return
     try:
-        work_queue.put_nowait((event, target))
+        delivered = threading.Event()
+        work_queue.put_nowait((event, target, delivered))
     except queue.Full:
         # Never run Ring enrichment on the FCM/asyncio caller thread. A
         # saturated worker queue still gets a basic notification immediately.
         _log.warning("Notification queue full; showing one event without enrichment")
         _prepare_ring_notification(event, target, allow_enrichment=False)
+        return
+
+    # The GTK loop arbitrates the first result. A slow request cannot delay
+    # the text alert or post a second notification after the deadline.
+    def fallback():
+        if not delivered.is_set():
+            _prepare_ring_notification(event, target, allow_enrichment=False, delivered=delivered)
+        return GLib.SOURCE_REMOVE
+
+    GLib.timeout_add(_ENRICHMENT_BUDGET_MS, fallback)
 
 
 def _notification_worker(work_queue: queue.Queue) -> None:
     while True:
-        event, target = work_queue.get()
+        event, target, delivered = work_queue.get()
         try:
-            _prepare_ring_notification(event, target)
+            if not delivered.is_set():
+                _prepare_ring_notification(event, target, delivered=delivered)
         except Exception as exc:
             _log.debug("Notification worker error: %s", exc)
         finally:
@@ -448,6 +478,7 @@ def _prepare_ring_notification(
     target: CameraNotificationTarget,
     *,
     allow_enrichment: bool = True,
+    delivered: threading.Event | None = None,
 ) -> None:
     # Re-read queued work: a newly enabled snooze must stop enrichment as well.
     cfg = _config.load()
@@ -483,6 +514,10 @@ def _prepare_ring_notification(
         from gi.repository import GLib
 
         def deliver():
+            if delivered is not None:
+                if delivered.is_set():
+                    return False
+                delivered.set()
             current_cfg = _config.load()
             if not _ring_event_enabled(event, current_cfg):
                 return False
@@ -507,7 +542,10 @@ def _prepare_ring_notification(
             )
             return False
 
-        GLib.idle_add(deliver)
+        if delivered is not None and not allow_enrichment:
+            deliver()  # Deadline callback is already on the GTK main thread.
+        else:
+            GLib.idle_add(deliver)
     except Exception as exc:
         _log.debug("Failed to schedule Ring notification: %s", exc)
 
@@ -590,14 +628,14 @@ def camera_notification_target(
     event, client: RingClient, generation: int
 ) -> CameraNotificationTarget:
     """Capture ownership before the event leaves its Ring listener thread."""
-    device_id = getattr(event, "doorbot_id", None)
+    device_id = event_field(event, "doorbot_id", None)
     rule_key = notification_rules.device_key("camera", device_id)
-    event_id = getattr(event, "id", None)
+    event_id = event_field(event, "id", None)
     try:
         device_id = int(device_id)
         event_id = int(event_id) if event_id is not None else None
-        started_at = float(getattr(event, "now", 0) or 0)
-        expires_at = started_at + float(getattr(event, "expires_in", 0) or 0)
+        started_at = float(event_field(event, "now", 0) or 0)
+        expires_at = started_at + float(event_field(event, "expires_in", 0) or 0)
         if not isfinite(expires_at):
             raise ValueError("Non-finite event expiry")
     except (ValueError, TypeError, OverflowError):

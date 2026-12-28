@@ -24,14 +24,18 @@ from halo_gtk.alarm.models import (
     AlarmMode,
     AlarmOperationSnapshot,
     AlarmOperationStatus,
-    AlarmPhase,
     AlarmServiceStatus,
     AlarmWriteAuthorization,
     TriState,
     alarm_monotonic_time,
     empty_alarm_snapshot,
 )
-from halo_gtk.alarm.policy import asset_reason, authorization_reason, panel_reason
+from halo_gtk.alarm.policy import (
+    asset_reason,
+    authorization_reason,
+    panel_reason,
+    phase_allows_target,
+)
 from halo_gtk.alarm.protocol import (
     AssetSessionInfo,
     ClapMessage,
@@ -817,7 +821,10 @@ class RingAlarmService:
                 max(self._reconnect_min, runtime.backoff * 2),
                 self._reconnect_max,
             )
-            await self._wait_for_retry(delay, observed_reconcile)
+            # Only local backoff can be interrupted by fresh discovery.
+            await self._wait_for_retry(
+                delay, observed_reconcile if error.retry_after is None else None
+            )
 
     async def _location_opened(
         self,
@@ -1000,16 +1007,15 @@ class RingAlarmService:
             for asset in location.assets
         )
 
-    async def _wait_for_retry(self, delay: float, reconcile_revision: int) -> None:
-        remaining = min(max(delay, 0.0), 300.0)
-        while (
-            remaining > 0
-            and not self._should_stop()
-            and reconcile_revision == self._reconcile_revision
-        ):
-            interval = min(self._poll_interval, remaining)
-            await asyncio.sleep(interval)
-            remaining -= interval
+    async def _wait_for_retry(self, delay: float, reconcile_revision: int | None) -> None:
+        deadline = alarm_monotonic_time() + min(max(delay, 0.0), 300.0)
+        while not self._should_stop():
+            if reconcile_revision is not None and reconcile_revision != self._reconcile_revision:
+                return
+            remaining = deadline - alarm_monotonic_time()
+            if remaining <= 0:
+                return
+            await asyncio.sleep(min(self._poll_interval, remaining))
 
     async def _request_mode_locked(
         self,
@@ -1054,10 +1060,7 @@ class RingAlarmService:
             return self._command_result(
                 AlarmCommandStatus.UNAVAILABLE, location_id, target, code=approval_error
             )
-        if target is not AlarmMode.DISARMED and location.phase in {
-            AlarmPhase.ENTRY_DELAY,
-            AlarmPhase.EXIT_DELAY,
-        }:
+        if not phase_allows_target(location.phase, target):
             return self._command_result(
                 AlarmCommandStatus.UNAVAILABLE,
                 location_id,
@@ -1135,6 +1138,7 @@ class RingAlarmService:
                     or current is None
                     or current.revision != expected_revision
                     or not self._decorate_location(current).can_set_mode
+                    or not phase_allows_target(current.phase, target)
                 ):
                     raise _CommandRevisionChanged
                 pending.armed = True

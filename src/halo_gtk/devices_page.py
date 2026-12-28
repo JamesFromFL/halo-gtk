@@ -851,11 +851,14 @@ class DevicesPage(Gtk.ScrolledWindow):
             )
             self._intercom_group.add(row)
             self._intercom_rows.append(row)
-        self._intercom_message.set_label(
+        message = (
             "Reported evidence is stale or unavailable. Reload to check."
             if snapshot and not snapshot.complete
             else "No physical lock or door-position state is inferred."
         )
+        if snapshot and snapshot.omitted_events:
+            message += f" Intercom alerts skipped this session: {snapshot.omitted_events}."
+        self._intercom_message.set_label(message)
         if hasattr(self, "_device_sections"):
             self._apply_inventory_filter()
 

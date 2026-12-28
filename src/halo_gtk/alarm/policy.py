@@ -13,6 +13,13 @@ from halo_gtk.alarm.models import (
 )
 
 
+def phase_allows_target(phase: AlarmPhase, target: AlarmMode) -> bool:
+    """Only Disarm can interrupt an entry or exit delay."""
+    return phase is AlarmPhase.IDLE or (
+        target is AlarmMode.DISARMED and phase in {AlarmPhase.ENTRY_DELAY, AlarmPhase.EXIT_DELAY}
+    )
+
+
 def authorization_reason(authorization: AlarmWriteAuthorization) -> str | None:
     if authorization is AlarmWriteAuthorization.DENIED:
         return "authorization-denied"

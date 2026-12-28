@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import time
 from dataclasses import replace
+from types import MappingProxyType
 
 import pytest
 
@@ -70,45 +72,137 @@ async def test_actual_client_gateway_queued_unlock_is_fenced_before_send_on_reti
     await core.close()
 
 
+def push(device=42, event_id=12):
+    return {
+        "doorbot_id": device,
+        "id": event_id,
+        "kind": "ding",
+        "device_kind": "intercom_handset_audio",
+        "now": time.time(),
+    }
+
+
+@pytest.fixture
+def jobs(monkeypatch):
+    from gi.repository import GLib
+
+    callbacks = []
+    monkeypatch.setattr(GLib, "idle_add", lambda *args: callbacks.append(args))
+    return callbacks
+
+
 @pytest.mark.asyncio
-async def test_intercom_event_work_is_bounded_and_joined_on_close(monkeypatch):
+async def test_intercom_event_work_is_bounded_and_joined_on_close(monkeypatch, jobs):
     gate = asyncio.Event()
     auth, calls, _ = fake_auth(Response(json.dumps(inventory()).encode(), gate=gate))
     client = active(monkeypatch, auth)
-    for _ in range(100):
-        client._intercoms.queue_event({"kind": "ding"})
-    assert len(client._intercoms._event_tasks) == 4
+    for number in range(1, 136):
+        client._intercoms.queue_event(push(event_id=number))
+    assert len(client._intercoms._pending_events) == 128
+    assert client.get_intercom_snapshot().omitted_events == 7
     await asyncio.sleep(0)
     await asyncio.gather(client._intercoms.close(), client._intercoms.close())
-    assert not client._intercoms._event_tasks
+    assert client._intercoms._event_task is None
+    assert not client._intercoms._pending_events
     assert client._intercoms._service is None
     assert len(calls) <= 1
     await client._get_ring_json_transport().close()
 
 
 @pytest.mark.asyncio
-async def test_incoming_call_can_discover_lazily_without_devices_page_and_never_writes(monkeypatch):
-    import time
+async def test_burst_across_handsets_shares_lazy_discovery_and_never_writes(monkeypatch, jobs):
+    gate = asyncio.Event()
+    ids = list(range(42, 52))
+    rows = [inventory(id=i, device_id=f"handset{i}")["other"][0] for i in ids]
+    auth, calls, _ = fake_auth(Response(json.dumps({"other": rows}).encode(), gate=gate))
+    client = active(monkeypatch, auth)
+    seen = []
+    monkeypatch.setattr(client, "_dispatch_intercom_event", lambda d, g: seen.append((d.api_id, g)))
+    for api_id in ids:
+        event = push(api_id)
+        client._on_ring_event(MappingProxyType(event))
+        client._on_ring_event(event)
+        client._on_ring_event(dict(event, is_update=True))
+        event["doorbot_id"] = 1
+        await asyncio.sleep(0)
+    assert not seen and len(client._intercoms._pending_events) == 10
+    gate.set()
+    await client._intercoms._event_task
+    snapshot = client.get_intercom_snapshot()
+    assert snapshot.omitted_events == 0
+    assert all(len(snapshot.find_device(i).observations) == 1 for i in ids)
+    assert len(jobs) == 2  # One snapshot and one batched GTK delivery.
+    for callback, *args in jobs:
+        if callback(*args):
+            assert len(seen) == 8
+            assert not callback(*args)
+    assert seen == [(i, 7) for i in ids]
+    assert [method for method, *_ in calls] == ["GET"]
+    await client._intercoms.close()
+    await client._get_ring_json_transport().close()
 
-    from gi.repository import GLib
 
-    jobs = []
-    monkeypatch.setattr(GLib, "idle_add", lambda *args: jobs.append(args))
+@pytest.mark.asyncio
+async def test_fresh_event_bypasses_slow_discovery_and_missing_device_is_counted(monkeypatch, jobs):
+    gate = asyncio.Event()
+    data = json.dumps(inventory()).encode()
+    auth, calls, _ = fake_auth(Response(data), Response(data, gate=gate))
+    client = active(monkeypatch, auth)
+    snapshot = await client._intercoms.refresh()
+    monkeypatch.setattr(
+        client._intercoms._service, "_elapsed_clock", lambda: snapshot.read_retry_after + 1
+    )
+    client._on_ring_event(push(device=99))
+    while len(calls) < 2:
+        await asyncio.sleep(0)
+    client._on_ring_event(push())
+    client._on_ring_event(push())
+    assert len(client.get_intercom_snapshot().find_device(42).observations) == 1
+    assert not gate.is_set()
+    gate.set()
+    await client._intercoms._event_task
+    assert client.get_intercom_snapshot().omitted_events == 1
+    assert [method for method, *_ in calls] == ["GET", "GET"]
+    await client._intercoms.close()
+    await client._get_ring_json_transport().close()
+
+
+@pytest.mark.asyncio
+async def test_stale_event_is_not_reassigned_to_replacement_hardware(monkeypatch, jobs):
+    auth, calls, _ = fake_auth(
+        Response(json.dumps(inventory()).encode()),
+        Response(json.dumps(inventory(device_id="replacement")).encode()),
+    )
+    client = active(monkeypatch, auth)
+    old = (await client._intercoms.refresh()).find_device(42)
+    monkeypatch.setattr(
+        client._intercoms._service, "_elapsed_clock", lambda: old.inventory_monotonic + 31
+    )
+    client._on_ring_event(push())
+    await client._intercoms._event_task
+    snapshot = client.get_intercom_snapshot()
+    assert len(calls) == 2 and snapshot.omitted_events == 1
+    assert snapshot.find_device(42).identity_epoch != old.identity_epoch
+    assert not snapshot.find_device(42).observations and not client._intercoms._notifications
+    await client._intercoms.close()
+    await client._get_ring_json_transport().close()
+
+
+@pytest.mark.asyncio
+async def test_backlogged_desktop_delivery_is_bounded_and_fenced_on_retirement(monkeypatch, jobs):
     auth, calls, _ = fake_auth(Response(json.dumps(inventory()).encode()))
     client = active(monkeypatch, auth)
-    event = {
-        "doorbot_id": 42,
-        "id": 12,
-        "kind": "ding",
-        "device_kind": "intercom_handset_audio",
-        "now": time.time(),
-    }
-    client._on_ring_event(event)
-    while client._intercoms._event_tasks:
-        await asyncio.sleep(0)
-    device = client.get_intercom_snapshot().find_device(42)
-    assert device.observations[0].kind == "ding"
-    assert [method for method, *_ in calls] == ["GET"]
-    assert any(callback == client._dispatch_intercom_event for callback, *_ in jobs)
+    await client._intercoms.refresh()
+    for number in range(1, 131):
+        client._on_ring_event(push(event_id=number))
+    assert client._intercoms._event_task is None
+    assert len(client._intercoms._notifications) == 128
+    assert client.get_intercom_snapshot().omitted_events == 2
+    assert len(calls) == 1 and len(jobs) == 2
+    client._intercoms.invalidate(8)
+    assert not client._intercoms._notifications
+    assert client.get_intercom_snapshot().omitted_events == 0
+    for callback, *args in jobs:
+        assert not callback(*args)
     await client._intercoms.close()
     await client._get_ring_json_transport().close()

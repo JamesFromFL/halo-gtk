@@ -1,9 +1,12 @@
 """Offline adversarial tests for Chime service admission and lifecycle."""
 
 import asyncio
+import json
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
+from aiohttp.client_middlewares import build_client_middlewares
 
 from halo_gtk.chime import (
     ChimeIntent,
@@ -13,8 +16,9 @@ from halo_gtk.chime import (
 from halo_gtk.chime import (
     ChimeOperationStatus as Status,
 )
-from halo_gtk.chime_rest import ChimeRestError
+from halo_gtk.chime_rest import ChimeRestError, RingChimeRestGateway
 from halo_gtk.ring_json import RingWriteReceipt
+from tests.test_alarm_rest import Response, fake_auth
 
 
 def row(api_id=10, **changes):
@@ -70,6 +74,7 @@ class Gateway:
             await self.before_admission()
         admission()
         on_admitted()
+        admission()
         self.writes.append((api_id, value, kind))
         if self.after_admission:
             await self.after_admission()
@@ -116,6 +121,44 @@ async def sound(service, api_id=10, intent=None):
     return await service.request_test_sound(
         api_id, "ding", expected_revision=intent.revision, intent=intent
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["ding", "motion"])
+async def test_sound_reaches_http_once_through_final_middleware_gate(kind):
+    auth, _, _ = fake_auth()
+    posts = []
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def endpoint(req):
+        if req.method == "GET":
+            return Response(json.dumps({"chimes": [row()]}).encode())
+        posts.append((req.method, req.url.query["kind"]))
+        entered.set()
+        await release.wait()
+        return Response(b'{"result":{"code":0}}')
+
+    async def request(method, url, **options):
+        handler = build_client_middlewares(endpoint, options.get("middlewares", ()))
+        return await handler(SimpleNamespace(method=method, url=url))
+
+    auth._session.request = request
+    service, _, _ = await ready(RingChimeRestGateway(auth))
+    intent = intent_for(service)
+    first = asyncio.create_task(
+        service.request_test_sound(10, kind, expected_revision=intent.revision, intent=intent)
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        assert (await sound(service)).status == Status.REJECTED
+        release.set()
+        assert (await first).status == Status.ACCEPTED
+        assert (await sound(service)).code == "sound-awaiting-confirmation"
+        assert posts == [("POST", kind)]
+    finally:
+        release.set()
+        await service.close()
+        await asyncio.gather(first, return_exceptions=True)
 
 
 @pytest.mark.asyncio

@@ -166,6 +166,13 @@ def _history_filter_devices(devices: list) -> list:
     return devices
 
 
+def _matches_history_target(event, camera_id, event_id):
+    if event_id is None or camera_id is None or event.get("id") is None:
+        return False
+    device_id = getattr(event.get("_device"), "id", event.get("device_id"))
+    return str(device_id) == str(camera_id) and str(event["id"]) == str(event_id)
+
+
 def _event_matches_device(event: dict, device) -> bool:
     event_device = event.get("_device")
     if event_device is not None:
@@ -1164,6 +1171,7 @@ class HistoryPage(Gtk.Box):
         self._history_request_generation += 1
         self._history_loading = False
         self._alarm_history_active = True
+        self._pending_event_id = self._selected_device_id = None
         self._selected_device_index = len(self._device_options) + 1
         self._reset_current_event()
         if callback := getattr(self, "_on_title_change", None):
@@ -1271,7 +1279,7 @@ class HistoryPage(Gtk.Box):
         self._history_request_generation += 1
         self._playback_request_generation += 1
         self._history_loading = False
-        self._pending_event_id = None
+        self._pending_event_id = self._selected_device_id = None
         if view := getattr(self, "_alarm_history", None):
             view.deactivate(clear=True)
         self._player.deactivate()
@@ -1302,11 +1310,19 @@ class HistoryPage(Gtk.Box):
             return
 
         self._reset_current_event()
-        favorites.request_reconcile(self._after_favorite_change, force=True)
+        self._selected_device_id = filter_device_id
+        self._pending_event_id = select_event_id
+        self._events = []
         if filter_device_id is not None:
-            self._selected_device_id = filter_device_id
-        if select_event_id is not None:
-            self._pending_event_id = select_event_id
+            # Retire the previous index (including the Alarm sentinel) before
+            # constructing the very first request for this camera.
+            self._selected_device_index = 0
+            if select_event_id is not None:
+                self._active_filter_keys.clear()
+                self._staged_filter_keys.clear()
+                self._sync_filter_buttons()
+                self._hide_filter_panel()
+        favorites.request_reconcile(self._after_favorite_change, force=True)
 
         self._nav_split.set_show_content(False)
         self._list_placeholder.set_title("Loading…")
@@ -1467,29 +1483,35 @@ class HistoryPage(Gtk.Box):
         self._events.extend(new_events)
         self._events.sort(key=_event_sort_key, reverse=True)
         self._devices = _devices_with_history_events(devices, self._events)
-        if (
-            not append
-            and (
-                self._selected_device_index == 0
-                or self._selected_device_id is not None
-                or not self._device_options
-            )
-            or not self._device_options
-        ):
+        if not append:
+            requested = self._selected_history_device_ids()
             self._device_options = _history_filter_devices(devices)
-        self._clear_event_list()
-        self._rebuild_device_filter()
-
-        # If we have a pre-selected device, find its index.
-        if self._selected_device_id is not None:
-            for i, dev in enumerate(self._device_options):
-                if dev.id == self._selected_device_id:
-                    self._selected_device_index = i + 1
-                    self._update_device_filter_label()
-                    break
+            self._selected_device_index = next(
+                (
+                    i
+                    for i, device in enumerate(self._device_options, 1)
+                    if requested and device.id in requested
+                ),
+                0,
+            )
             self._selected_device_id = None
+            self._rebuild_device_filter()
+            if requested and not self._selected_device_index:
+                self._pending_event_id = None
+                self._events.clear()
+                self._list_placeholder.set_title("Camera unavailable")
+                self._list_placeholder.set_description("Choose another camera or refresh Devices.")
+                return GLib.SOURCE_REMOVE
 
         self._fill_event_rows()
+        if self._pending_event_id is not None:
+            self._pending_event_id = None
+            if self._history_failed_device_ids:
+                self._show_save_toast("Camera history unavailable. Retry to check this event.")
+            elif self._history_exhausted:
+                self._show_save_toast("This event is no longer available in camera history.")
+            else:
+                self._show_save_toast("Event not on this page. Load older events to look further.")
         return GLib.SOURCE_REMOVE
 
     def _fill_event_rows(self) -> None:
@@ -1532,8 +1554,10 @@ class HistoryPage(Gtk.Box):
                 current_id is not None and favorites.favorite_id_for_event(ev) == current_id
             ):
                 current_row = row
-            if self._pending_event_id is not None and int(ev.get("id", -1)) == int(
-                self._pending_event_id
+            if self._pending_event_id is not None and _matches_history_target(
+                ev,
+                next(iter(self._selected_history_device_ids() or ()), None),
+                self._pending_event_id,
             ):
                 pending_row = row
 
@@ -1661,6 +1685,7 @@ class HistoryPage(Gtk.Box):
         ):
             return GLib.SOURCE_REMOVE
         self._history_loading = False
+        self._pending_event_id = None
         self._list_placeholder.set_title("Failed to load events")
         self._list_placeholder.set_description(message)
         return GLib.SOURCE_REMOVE
@@ -1966,7 +1991,7 @@ class HistoryPage(Gtk.Box):
         favorites.request_reconcile(self._after_favorite_change, force=True)
 
     def _after_favorite_change(self) -> bool:
-        if self._history_client is not get_client():
+        if self._history_client is not get_client() or getattr(self, "_history_loading", False):
             return GLib.SOURCE_REMOVE
         if favorites.archive_read_failed():
             self._show_save_toast("Could not read Favorites. Check the archive in Settings.")
@@ -2213,6 +2238,7 @@ class HistoryPage(Gtk.Box):
         if index == self._selected_device_index:
             self._device_filter_popover.popdown()
             return
+        self._pending_event_id = self._selected_device_id = None
         self._selected_device_index = index
         self._device_filter_popover.popdown()
         self._update_device_filter_label()
@@ -2318,6 +2344,8 @@ class HistoryPage(Gtk.Box):
         return None
 
     def _selected_history_device_ids(self) -> set[int] | None:
+        if self._selected_device_id is not None:
+            return {int(self._selected_device_id)}
         if self._selected_device_index > 0 and self._selected_device_index - 1 < len(
             self._device_options
         ):

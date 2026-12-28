@@ -702,6 +702,23 @@ class FocusedLivePage(Gtk.Box):
         device = self._device
         requested_active = btn.get_active()
         client = _ring_client()
+        if client is not None and camera_lighting.view_for(client, device).needs_choice:
+            generation = self._view_generation
+            self._refresh_lighting()
+
+            def selected(on):
+                if (
+                    generation == self._view_generation
+                    and self._device is device
+                    and _ring_client() is client
+                ):
+                    self._send_light_command(client, device, on)
+
+            camera_lighting.choose_light_state(self, device, selected)
+            return
+        self._send_light_command(client, device, requested_active)
+
+    def _send_light_command(self, client, device, requested_active):
         command_builder = getattr(client, "camera_light_command", None)
         if client is None or not callable(command_builder):
             self._finish_light_command(
@@ -710,7 +727,7 @@ class FocusedLivePage(Gtk.Box):
                 RuntimeError("Light control is unavailable"),
             )
             return
-        btn.set_sensitive(False)
+        self._light_btn.set_sensitive(False)
         try:
             command = command_builder(device, requested_active)
         except Exception as exc:
@@ -913,13 +930,7 @@ class FocusedLivePage(Gtk.Box):
             return
         self._light_icon.set_from_icon_name("display-brightness-symbolic")
         self._light_btn.set_tooltip_text(
-            (
-                "Request camera light Off"
-                if self._light_btn.get_active()
-                else "Request camera light On"
-            )
-            + " · "
-            + camera_lighting.view_for(_ring_client(), self._device).message
+            camera_lighting.view_for(_ring_client(), self._device).tooltip
         )
 
 

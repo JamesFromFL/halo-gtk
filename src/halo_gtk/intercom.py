@@ -20,7 +20,7 @@ from halo_gtk.chime import _integer, _text
 from halo_gtk.intercom_rest import IntercomRestError
 from halo_gtk.light_group_models import LightGroupSchemaError, validate_identifier
 from halo_gtk.light_groups import light_group_monotonic_time
-from halo_gtk.ring_events import normalized_event_kind
+from halo_gtk.ring_events import event_field, normalized_event_kind
 
 KINDS = frozenset({"intercom_handset_audio", "intercom_handset_video"})
 MAX_INTERCOMS = 128
@@ -78,6 +78,17 @@ class IntercomObservation:
 
 
 @dataclass(frozen=True, slots=True)
+class IntercomPush:
+    """Only these fields are retained while discovery is in flight."""
+
+    doorbot_id: int
+    device_kind: str
+    kind: str
+    id: int
+    now: float
+
+
+@dataclass(frozen=True, slots=True)
 class IntercomSnapshot:
     api_id: int
     name: str
@@ -116,6 +127,7 @@ class IntercomAccountSnapshot:
     code: str | None = None
     read_retry_after: float | None = None
     poll_allowed: bool = True
+    omitted_events: int = 0
 
     def find_device(self, api_id):
         return next((device for device in self.devices if device.api_id == api_id), None)
@@ -585,38 +597,58 @@ class IntercomService:
         self._publish()
         return True
 
-    def observe_event(self, event):
+    def prepare_event(self, event):
         if not self._current():
             return None
-
-        def value(name):
-            return event.get(name) if isinstance(event, dict) else getattr(event, name, None)
-
-        api_id = value("doorbot_id")
-        device = self._snapshot.find_device(api_id) if type(api_id) is int else None
+        api_id = event_field(event, "doorbot_id")
+        device_kind = event_field(event, "device_kind")
         kind = normalized_event_kind(event)
-        event_id, timestamp = value("id"), value("now")
+        event_id, timestamp = event_field(event, "id"), event_field(event, "now")
+        now = self._clock()
         if (
-            device is None
-            or device.stale
-            or not self._fresh(device)
-            or value("device_kind") != device.kind
+            type(api_id) is not int
+            or api_id <= 0
+            or not isinstance(device_kind, str)
+            or device_kind not in KINDS
             or kind not in {"ding", "intercom_unlock"}
             or type(event_id) is not int
             or event_id <= 0
             or type(timestamp) not in (int, float)
-            or not math.isfinite(timestamp)
-            or not -5 <= self._clock() - timestamp <= 300
-            or value("is_update") is True
+            or not now - 300 <= timestamp <= now + 5
+            or event_field(event, "is_update") is True
         ):
             return None
-        key = (device.api_id, device.identity_epoch, kind, event_id)
-        if key in self._events:
+        device = self._snapshot.find_device(api_id)
+        if device and (api_id, device.identity_epoch, kind, event_id) in self._events:
             return None
+        return IntercomPush(api_id, device_kind, kind, event_id, timestamp)
+
+    def note_omissions(self, count=1):
+        if count and self._current():
+            self._snapshot = replace(
+                self._snapshot, omitted_events=self._snapshot.omitted_events + count
+            )
+            self._publish()
+
+    def event_device(self, api_id):
+        """Check just the push target without evaluating account-wide controls."""
+        device = self._snapshot.find_device(api_id)
+        if device and not device.stale and not self._fresh(device):
+            return replace(device, stale=True)
+        return device
+
+    def observe_event(self, event):
+        event = self.prepare_event(event)
+        if event is None:
+            return None
+        device = self.event_device(event.doorbot_id)
+        if device is None or device.stale or device.kind != event.device_kind:
+            return None
+        key = (device.api_id, device.identity_epoch, event.kind, event.id)
         self._events[key] = self._elapsed_clock()
         while len(self._events) > 128:
             self._events.popitem(last=False)
-        observation = IntercomObservation(kind, self._clock())
+        observation = IntercomObservation(event.kind, self._clock())
         self._replace(replace(device, observations=(observation, *device.observations)[:16]))
         return replace(device, observations=(observation,))
 

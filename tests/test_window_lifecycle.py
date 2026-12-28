@@ -484,3 +484,22 @@ def test_close_before_restore_does_not_reopen_camera_work(monkeypatch):
     visible(True)
     RingWindow._on_map(page)
     assert calls == ["stop", "camera work"]
+
+
+def test_connection_banner_only_describes_camera_alerts(monkeypatch):
+    shown, titles = [], []
+    banner = SimpleNamespace(set_revealed=shown.append, set_title=titles.append)
+    window = SimpleNamespace(_events_banner=banner)
+    client = SimpleNamespace(is_authenticated=True)
+    monkeypatch.setattr(window_module, "get_client", lambda: client)
+    for state in [
+        window_module.LISTENER_CONNECTING,
+        window_module.LISTENER_DEGRADED,
+        "offline",
+        window_module.LISTENER_CONNECTED,
+    ]:
+        RingWindow._update_events_banner(window, state)
+    client.is_authenticated = False
+    RingWindow._update_events_banner(window, "offline")
+    assert shown == [True, True, True, False, False]
+    assert all("camera alert" in title.casefold() for title in titles)

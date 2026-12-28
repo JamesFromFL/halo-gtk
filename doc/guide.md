@@ -295,6 +295,11 @@ waits for the previous connection to close.
 
 ### Recordings and local media
 
+Opening a camera alert selects its camera and clears filters for that event.
+An unavailable event is identified separately from a failed history request.
+A camera alert warning at the top of Halo concerns push delivery. Check
+**Settings → Account** for the separate connection and Alarm status.
+
 When one camera's history is unavailable, Activity keeps the other cameras'
 events. Select **Retry Unavailable Camera History** to fetch the missing camera
 from its last successful position. A recording playback error also offers

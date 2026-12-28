@@ -95,7 +95,8 @@ def test_notification_navigation_is_fenced_and_never_requests_release(context, m
     monkeypatch.setattr(ring_client, "get_client", lambda: client)
     app = SimpleNamespace(
         activate=lambda: calls.append("activate"),
-        get_active_window=lambda: SimpleNamespace(open_intercom=lambda *args: calls.append(args)),
+        get_active_window=lambda: SimpleNamespace(title="Settings"),
+        get_main_window=lambda: SimpleNamespace(open_intercom=lambda *args: calls.append(args)),
     )
     monkeypatch.setattr(Gtk.Application, "get_default", lambda: app)
     target = (

@@ -20,8 +20,12 @@ These preferences affect Halo's desktop notifications only. They do not change
 Ring subscriptions, device motion detection, recording, lights or Alarm modes.
 They use cached device inventory and make no remote requests. Preferences are
 stored locally; routine alert suppression also applies to already queued events
-before enrichment and again before delivery. An alert already displayed is not
-withdrawn by snoozing. Desktop notification service policies may further suppress
+before enrichment and again before delivery. Saving a snooze also withdraws
+camera banners it suppresses. Each camera event gets up to 250 ms for optional
+details before Halo requests a basic alert. Later details do not trigger a
+second banner. Updates sharing the same camera, event ID and kind are coalesced
+for five minutes, up to 512 recent events per sign-in. Desktop notification
+service policies may further suppress
 alerts, so Halo is not a substitute for Ring's emergency notifications.
 
 Validation uses synthetic events, clock boundaries, simulated save failures and

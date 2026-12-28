@@ -107,6 +107,12 @@ This section tracks the work toward Halo GTK's first tagged release.
   compatibility contracts.
 
 ### Fixed
+- Ring Chime tests can reach the sound endpoint once. Light controls follow
+  subsequent Ring readings. Wired doorbell settings wait for confirmation.
+- Reconnecting repairs stopped services. Camera alerts handle duplicate updates,
+  and opening Activity from an alert selects the correct camera on the first request.
+- Alarm discovery respects Ring retry deadlines. Mode controls reflect entry
+  and exit delays. Intercom bursts share a refresh and report missed events.
 - Isolated saved recordings and device preferences by account. Removing a
   Favorite asks for confirmation and offers to save a copy.
 - Recording downloads check the MP4 structure before publication. Diagnostic

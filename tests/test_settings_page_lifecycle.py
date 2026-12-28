@@ -166,6 +166,7 @@ def test_account_switch_discards_previous_account_email_cache(monkeypatch):
         _account_email_client=object(),
         _account_email_cache="old@example.com",
         _account_email_loading=True,
+        _update_connection_health=lambda: None,
         _login_status_row=SimpleNamespace(set_subtitle=lambda _value: None),
         _refresh_session_button=SimpleNamespace(set_sensitive=lambda _value: None),
         _logout_button=SimpleNamespace(

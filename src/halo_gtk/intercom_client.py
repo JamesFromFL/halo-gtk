@@ -10,10 +10,12 @@ import asyncio
 import contextlib
 import logging
 import threading
+from collections import deque
 
 from halo_gtk.intercom import IntercomAccountSnapshot, IntercomIntent
 
 _log = logging.getLogger(__name__)
+_EVENT_LIMIT = 128
 
 
 class IntercomClientState:
@@ -29,13 +31,16 @@ class IntercomClientState:
         self._service = None
         self._gateway = None
         self._close_task = None
-        self._event_tasks = set()
+        self._pending_events = {}
+        self._event_task = None
+        self._notifications = deque()
 
     def initialize(self, generation):
         with self._lock:
             self._generation = generation
             self._snapshot = IntercomAccountSnapshot(generation=generation)
             self._dispatch_pending = False
+            self._notifications.clear()
             self._retired.clear()
 
     def invalidate(self, generation):
@@ -52,6 +57,7 @@ class IntercomClientState:
             self._generation = generation
             self._snapshot = IntercomAccountSnapshot(generation=generation)
             self._dispatch_pending = False
+            self._notifications.clear()
         self._callbacks.clear()
 
     def current(self, generation):
@@ -152,28 +158,84 @@ class IntercomClientState:
 
     def queue_event(self, event):
         generation = self._client._published_generation
-        if not self.current(generation) or len(self._event_tasks) >= 4:
-            return
-        task = asyncio.create_task(self._handle_event(event, generation))
-        self._event_tasks.add(task)
-
-        def finished(done):
-            self._event_tasks.discard(done)
-            if not done.cancelled():
-                done.exception()
-
-        task.add_done_callback(finished)
-
-    async def _handle_event(self, event, generation):
-        service = self._get_service()
-        await service.refresh()
         if not self.current(generation):
             return
+        service = self._get_service()
+        push = service.prepare_event(event)
+        if push is None:
+            return
+        key = (push.doorbot_id, push.kind, push.id)
+        if key in self._pending_events:
+            return
+        device = service.event_device(push.doorbot_id)
+        if device and not device.stale:
+            self._observe(service, push, generation)
+            return
+        if len(self._pending_events) >= _EVENT_LIMIT:
+            service.note_omissions()
+            return
+        self._pending_events[key] = (push, device.identity_epoch if device else None)
+        if self._event_task is None:
+            self._event_task = asyncio.create_task(self._discover_events(service, generation))
+
+    async def _discover_events(self, service, generation):
+        # The client's asyncio loop owns the queue, including arrivals during
+        # this single discovery read. Drain without yielding to another reader.
+        try:
+            snapshot = await service.refresh()
+            if not self.current(generation):
+                return
+            omitted = 0
+            for event, epoch in self._pending_events.values():
+                device = snapshot.find_device(event.doorbot_id)
+                if (
+                    device is None
+                    or device.stale
+                    or (epoch is not None and device.identity_epoch != epoch)
+                ):
+                    omitted += 1
+                    continue
+                self._observe(service, event, generation)
+            service.note_omissions(omitted)
+        except Exception as exc:
+            _log.debug("Intercom discovery failed (%s)", type(exc).__name__)
+            service.note_omissions(len(self._pending_events))
+        finally:
+            self._pending_events.clear()
+            self._event_task = None
+
+    def _observe(self, service, event, generation):
         device = service.observe_event(event)
-        if device is not None:
+        if device is None:
+            return
+        with self._lock:
+            if self._retired.is_set() or self._generation != generation:
+                return
+            full = len(self._notifications) >= _EVENT_LIMIT
+            schedule = not self._notifications
+            if not full:
+                self._notifications.append(device)
+        if full:
+            service.note_omissions()
+        elif schedule:
             from gi.repository import GLib
 
-            GLib.idle_add(self._client._dispatch_intercom_event, device, generation)
+            GLib.idle_add(self._dispatch_notifications, generation)
+
+    def _dispatch_notifications(self, generation):
+        with self._lock:
+            if self._retired.is_set() or self._generation != generation:
+                return False
+            batch = [self._notifications.popleft() for _ in range(min(8, len(self._notifications)))]
+            more = bool(self._notifications)
+        for device in batch:
+            if not self.current(generation):
+                return False
+            try:
+                self._client._dispatch_intercom_event(device, generation)
+            except Exception as exc:
+                _log.debug("Intercom notification failed (%s)", type(exc).__name__)
+        return more
 
     async def acknowledge(self, api_id, operation_id):
         return await self._get_service().acknowledge(api_id, operation_id)
@@ -190,12 +252,14 @@ class IntercomClientState:
         await asyncio.shield(self._close_task)
 
     async def _close_resources(self):
-        tasks = tuple(self._event_tasks)
-        for task in tasks:
+        task = self._event_task
+        if task is not None:
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        self._event_tasks.clear()
+            await asyncio.gather(task, return_exceptions=True)
+            self._event_task = None
+        self._pending_events.clear()
+        with self._lock:
+            self._notifications.clear()
         service, gateway = self._service, self._gateway
         try:
             if service is not None:

@@ -41,8 +41,11 @@ including auth/slot waits and joined cleanup. Only the current view's read
 consumer is canceled; admitted release work remains owned by the service.
 
 Existing FCM call and unlock events create bounded, deduplicated observations
-(16 per device, 128 recent identities) in memory. Four event consumers at most
-share one bounded discovery read, including when Devices has not been opened.
+(16 per device, 128 recent identities) in memory. Known handsets with fresh
+inventory can report immediately. Up to 128 distinct pending events share a
+single discovery read, including when Devices has not been opened. Devices
+shows the number of skipped alerts when discovery cannot confirm a handset
+or either the discovery or desktop notification queue fills.
 Delayed, malformed, wrong-kind and update events are discarded. No event,
 notification click, startup or refresh releases an entrance. Notifications
 respect the global and doorbell preferences; their sole action opens current

@@ -536,3 +536,72 @@ def test_rule_dialog_applies_visible_camera_rule_after_save(
     withdrawn = {name for name, handle in displayed_banners.items() if handle.close.called}
     assert withdrawn == ({"image", "custom"} if save_succeeds else set())
     assert dialog.close.called is save_succeeds
+
+
+def test_mapping_matches_object_for_target_label_and_per_camera_rules(camera_event):
+    from types import MappingProxyType
+
+    client, _, event, _ = camera_event
+    mapping = MappingProxyType(vars(event))
+    target = notifications.camera_notification_target(event, client, 7)
+    assert notifications.camera_notification_target(mapping, client, 7) == target
+    cfg = {"notification_rules": {"devices": {"camera:12": {"motion": False}}}}
+    assert not notifications._ring_event_enabled(event, cfg)
+    assert not notifications._ring_event_enabled(mapping, cfg)
+    assert notifications._event_device_name(mapping) == "Garage"
+
+
+def test_push_and_update_cross_gtk_boundary_once_per_camera_and_expiry(monkeypatch, camera_event):
+    from gi.repository import GLib
+    from ring_doorbell import RingEvent
+
+    client, _, event, _ = camera_event
+    original = RingEvent(**vars(event), device_kind="doorbell", state="active")
+    queued, callbacks = [], []
+    client.add_event_callback(callbacks.append)
+    now = [1.0]
+    monkeypatch.setattr(ring_client, "privacy_time", lambda: now[0])
+    monkeypatch.setattr(notifications._config, "load", lambda: DEFAULT_CFG)
+    monkeypatch.setattr(GLib, "idle_add", lambda fn, *args: fn(*args))
+    monkeypatch.setattr(
+        notifications, "_enqueue_notification", lambda event, target: queued.append(target)
+    )
+    client._on_ring_event({**vars(original), "is_update": True})
+    client._on_ring_event(original)
+    client._on_ring_event({**vars(original), "doorbot_id": 13})
+    assert [entry.device_id for entry in queued] == [12, 13]
+    assert [entry.doorbot_id for entry in callbacks] == [12, 13]
+    now[0] += 301
+    client._on_ring_event(original)
+    assert len(queued) == len(callbacks) == 3
+
+
+@pytest.mark.parametrize("fast", [True, False])
+def test_notification_deadline_fires_one_banner_with_only_timely_details(
+    monkeypatch, camera_event, fast
+):
+    from gi.repository import GLib
+
+    client, _, event, _ = camera_event
+    target = notifications.camera_notification_target(event, client, 7)
+    timers, shown = [], []
+    work = queue.Queue()
+    monkeypatch.setattr(notifications._config, "load", lambda: DEFAULT_CFG)
+    monkeypatch.setattr(notifications, "_notify_queue", work)
+    monkeypatch.setattr(GLib, "timeout_add", lambda ms, fn: timers.append((ms, fn)))
+    monkeypatch.setattr(GLib, "idle_add", lambda fn: fn())
+    monkeypatch.setattr(notifications, "send_notification", lambda *a, **kw: shown.append(a))
+    notifications.send_ring_notification(event, target)
+    assert timers[0][0] == 250
+    event, target, delivered = work.get_nowait()
+
+    def enrich(*args, **kwargs):
+        if not fast:
+            assert timers[0][1]() is False
+        return {"description": "A visitor"}
+
+    monkeypatch.setattr(client, "get_event_notification_context", enrich)
+    notifications._prepare_ring_notification(event, target, delivered=delivered)
+    timers[0][1]()
+    assert len(shown) == 1
+    assert shown[0][1] == ("A visitor" if fast else "")

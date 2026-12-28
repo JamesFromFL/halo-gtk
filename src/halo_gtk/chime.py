@@ -727,8 +727,17 @@ class ChimeService:
             reason = self._intent_reason(api_id, expected_revision, intent)
             device = self._snapshot.find_device(api_id)
             if reason is None:
-                # This operation's own pending state is not a Busy conflict.
-                candidate = replace(device, operation=None)
+                # The final HTTP check runs after on_admitted installs the sound
+                # gate. Ignore only our own gate, only for this in-flight send.
+                if self._operations.get(api_id) is not current_task:
+                    raise ChimeRestError("busy")
+                candidate = device
+                if (
+                    admitted
+                    and operation.kind == "test-sound"
+                    and device.sound_operation_id == operation.operation_id
+                ):
+                    candidate = replace(device, sound_operation_id=None)
                 reason = self._reason(candidate, allow_pending=True)
                 if (
                     reason is None

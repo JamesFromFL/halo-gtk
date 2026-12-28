@@ -32,3 +32,73 @@ def test_loading_disables_and_reenables_the_verification_code_entry():
 
     assert page._loading is False
     assert changes == [False, True]
+
+
+def test_dismissing_during_auth_cannot_publish_or_save_credentials(monkeypatch):
+    import pytest
+
+    from halo_gtk import ring_client as rc
+
+    previous = object()
+    saved = []
+    monkeypatch.setattr(rc, "_client", previous)
+    attempt = rc.SignInAttempt()
+    dialog = SimpleNamespace(
+        _attempt=attempt, _dismissed=False, force_close=lambda: saved.append("closed")
+    )
+    candidate = SimpleNamespace(
+        authenticate=lambda *_: AuthDialog._on_close_attempt(dialog),
+        _activate_auth_token_persistence=lambda _: saved.append("written"),
+        stop=lambda: saved.append("stopped"),
+    )
+    monkeypatch.setattr(rc, "_new_session_candidate", lambda: candidate)
+    with pytest.raises(rc.SessionSupersededError):
+        rc.init_client("name", "test", attempt=attempt)
+    assert saved == ["closed", "stopped"]
+    assert dialog._dismissed and rc.get_client() is previous
+
+
+def test_refresh_restarts_exited_services_without_duplicate_owners(monkeypatch):
+    from concurrent.futures import Future
+
+    from halo_gtk import ring_client as rc
+
+    client = rc.RingClient()
+    client._ring = object()
+    client._published_generation = 12
+    monkeypatch.setattr(rc, "_client", client)
+    monkeypatch.setattr(rc, "_active_client_generation", 12)
+    monkeypatch.setattr(client, "_run", lambda coro: coro.close())
+    client._listener_future = Future()
+    client._listener_future.set_result(None)
+    client._alarm_future = Future()
+    client._alarm_future.cancel()
+    client._privacy_future = Future()
+    submitted = []
+
+    def submit(coro):
+        submitted.append(coro.cr_code.co_name)
+        coro.close()
+        return Future()
+
+    monkeypatch.setattr(client, "submit", submit)
+    client.refresh_session_token()
+    client.refresh_session_token()
+    assert submitted == ["_async_listen", "_async_run_alarm"]
+
+
+def test_sign_in_refreshes_main_and_settings(monkeypatch):
+    from halo_gtk import app, auth_dialog
+
+    calls = []
+
+    class Settings:
+        def refresh(self):
+            calls.append("settings")
+
+    monkeypatch.setattr(app, "SettingsWindow", Settings)
+    main = SimpleNamespace(refresh=lambda: calls.append("main"))
+    instance = SimpleNamespace(get_main_window=lambda: main, get_windows=lambda: [main, Settings()])
+    monkeypatch.setattr(auth_dialog.Gtk.Application, "get_default", lambda: instance)
+    assert AuthDialog._on_auth_success(SimpleNamespace(force_close=lambda: None)) is False
+    assert calls == ["main", "settings"]

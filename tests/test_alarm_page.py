@@ -652,3 +652,18 @@ def test_sensor_alarms_precede_mode_in_both_views_and_notifications(mode, signal
     clear = report("inactive")
     assert reducer.update(clear)[0].kind == "alarm-cleared"
     assert security_summary(clear, signed_in=True).severity != "error"
+
+
+@pytest.mark.parametrize("phase", [AlarmPhase.ENTRY_DELAY, AlarmPhase.EXIT_DELAY])
+def test_transition_offers_only_permitted_disarm_and_rejects_stale_arming_clicks(phase):
+    page = _mode_controls()
+    location = _location(mode=AlarmMode.AWAY, phase=phase)
+    page._alarm_client = SimpleNamespace()
+    page._selected_location = lambda: location
+    AlarmPage._refresh_mode_controls(page, location)
+    assert page._mode_buttons[AlarmMode.DISARMED].sensitive
+    assert not page._mode_buttons[AlarmMode.HOME].sensitive
+    assert not page._mode_buttons[AlarmMode.AWAY].sensitive
+    assert "delay" in page._command_status.label
+    AlarmPage._on_mode_clicked(page, None, AlarmMode.HOME)
+    assert not page._command_pending

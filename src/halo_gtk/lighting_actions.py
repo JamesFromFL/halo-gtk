@@ -36,6 +36,7 @@ class LightingReservation:
     generation: int
     sent: bool = False
     acknowledged_revision: int | None = None
+    camera_ids: tuple[str, ...] = ()
 
 
 class LightingActions:
@@ -55,6 +56,7 @@ class LightingActions:
         self._tasks = set()
         self._close_task = None
         self._revision = 0
+        self._camera_revisions = {}
         self._receipt = None
         self._operations = {}
 
@@ -62,6 +64,7 @@ class LightingActions:
         with self._lock:
             if self._generation is not None and self._generation != generation:
                 self._receipt = None
+                self._camera_revisions.clear()
                 self._operations.clear()
             self._generation = generation
             self._retired.clear()
@@ -71,6 +74,7 @@ class LightingActions:
         with self._lock:
             self._generation = generation
             self._receipt = None
+            self._camera_revisions.clear()
             self._operations.clear()
 
     def current(self, generation):
@@ -113,7 +117,7 @@ class LightingActions:
         with self._lock:
             return self._revision
 
-    def mark_sent(self, token):
+    def mark_sent(self, token, *, camera=None):
         try:
             self.admission(token)
         except LightingActionError:
@@ -124,6 +128,10 @@ class LightingActions:
             if not token.sent:
                 token.sent = True
                 self._revision += 1
+                if camera is not None:
+                    key = camera_id(camera)
+                    token.camera_ids = (key,)
+                    self._camera_revisions[key] = self._revision
             return True
 
     def acknowledge(self, token):
@@ -134,11 +142,20 @@ class LightingActions:
             if token.acknowledged_revision is None:
                 self._revision += 1
                 token.acknowledged_revision = self._revision
+                for key in token.camera_ids:
+                    self._camera_revisions[key] = self._revision
             return token.acknowledged_revision
 
     def observe(self, receipt):
         with self._lock:
+            if self._receipt is not None and receipt.revision < self._receipt.revision:
+                return
             self._receipt = receipt
+            # Once inventory started after a write, its own revision suffices
+            # to reject older reads. Retain barriers only for later writes.
+            self._camera_revisions = {
+                key: rev for key, rev in self._camera_revisions.items() if rev > receipt.revision
+            }
             keys = {row.camera_id for row in receipt.rows}
             self._operations = {
                 key: value for key, value in self._operations.items() if key in keys
@@ -149,10 +166,17 @@ class LightingActions:
                     continue
                 operation = entry[1]
                 if (
-                    operation.accepted
-                    and operation.revision == self._revision
-                    and receipt_row(receipt, row.device, self._revision) is not None
+                    row.camera_id in self._camera_revisions
+                    or receipt_row(receipt, row.device, receipt.revision) is None
                 ):
+                    continue
+                if operation.phase == "observed" or (
+                    operation.phase in {"uncertain", "rejected"} and row.light is not None
+                ):
+                    # A later Ring observation stands on its own. Native motion
+                    # timeouts and changes from other apps are normal.
+                    del self._operations[row.camera_id]
+                elif operation.phase == "accepted":
                     self._operations[row.camera_id] = (
                         row.device,
                         replace(
@@ -180,11 +204,12 @@ class LightingActions:
         except Exception:
             return CameraLightingView()
         with self._lock:
-            row = receipt_row(self._receipt, device, self._revision)
-            entry = self._operations.get(camera_id(device))
+            key = camera_id(device)
+            row = None
+            if self._receipt is not None and key not in self._camera_revisions:
+                row = receipt_row(self._receipt, device, self._receipt.revision)
+            entry = self._operations.get(key)
             operation = entry[1] if entry is not None and entry[0] is device else None
-            if operation is not None and operation.revision != self._revision:
-                operation = None
             return CameraLightingView(
                 light=row.light if row is not None else None,
                 motion_duration_seconds=row.motion_duration_seconds if row is not None else None,
@@ -221,6 +246,7 @@ class LightingActions:
             for member in members
             if member.location_id == location_id and _api_id(member.api_id) is not None
         }
+        affected = []
         for device in self._client.all_devices:
             if (
                 getattr(device, "family", None) in _CAMERA_FAMILIES
@@ -228,7 +254,17 @@ class LightingActions:
                 and (_api_id(getattr(device, "id", None)), getattr(device, "kind", None))
                 in identities
             ):
-                command_state.invalidate_light(self._client, device)
+                affected.append(device)
+        with self._lock:
+            token = self._active
+            if token is None or not token.sent or self._retired.is_set():
+                return
+            token.camera_ids = tuple(camera_id(device) for device in affected)
+            for key in token.camera_ids:
+                self._camera_revisions[key] = self._revision
+                self._operations.pop(key, None)
+        for device in affected:
+            command_state.invalidate_light(self._client, device)
 
     async def camera_light(self, device, on):
         if not isinstance(on, bool):
@@ -279,7 +315,7 @@ class LightingActions:
 
         def on_admitted():
             admission()
-            if not self.mark_sent(token):
+            if not self.mark_sent(token, camera=device):
                 raise LightingActionError("session-changed")
             state["entered"] = True
             self._set_operation(

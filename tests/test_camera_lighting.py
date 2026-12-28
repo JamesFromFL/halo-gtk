@@ -96,7 +96,7 @@ def test_send_and_ack_are_idempotent_and_old_token_cannot_mutate_revision():
     assert actions.view(device).light is False
     token = actions.try_acquire()
     assert actions.revision == 0
-    assert actions.mark_sent(token) and actions.mark_sent(token)
+    assert actions.mark_sent(token, camera=device) and actions.mark_sent(token, camera=device)
     assert actions.revision == 1 and actions.view(device).light is None
     during = camera_lighting_receipt([device], received_at=privacy_time(), revision=1)
     assert actions.acknowledge(token) == actions.acknowledge(token) == 2
@@ -154,11 +154,84 @@ async def test_accepted_write_with_missing_or_different_readback_stays_uncertain
     assert result.phase == "uncertain" and result.accepted
     assert result.light is (None if failure else False)
     assert "accepted On" in result.message and "unconfirmed" in result.message
-    assert calls == [True] and result.button_active  # Explicit follow-up Off remains possible.
+    assert calls == [True] and not result.button_active and result.needs_choice
     device._attrs["led_status"] = "on"
     observe(actions, [device])
     assert actions.view(device).phase == "observed"
     await actions.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requested", [True, False])
+async def test_manual_or_motion_changes_after_confirmation_replace_completed_request(requested):
+    _, device, actions, calls = fixture()
+    assert (await actions.camera_light(device, requested)).phase == "observed"
+    device._attrs["led_status"] = "off" if requested else "on"
+    for _ in range(3):
+        observe(actions, [device])
+        view = actions.view(device)
+        assert view.phase == "observed" and view.requested is None
+        assert view.button_active is not requested and not view.needs_choice
+    assert calls == [requested]
+    await actions.close()
+
+
+@pytest.mark.asyncio
+async def test_unrelated_lighting_mutations_preserve_camera_and_timer():
+    _, device, actions, _ = fixture()
+    await actions.camera_light(device, True)
+    member = SimpleNamespace(api_id="12", kind="stickup_cam", location_id="elsewhere")
+    for members in (None, [member]):
+        token = actions.try_acquire()
+        assert actions.mark_sent(token)
+        if members:
+            actions.invalidate_group_members("elsewhere", members)
+        assert actions.acknowledge(token) is not None
+        actions.release(token)
+        view = actions.view(device)
+        assert view.light is True and view.motion_duration_seconds == 60
+    await actions.close()
+
+
+@pytest.mark.parametrize("surface", ["grid", "focused"])
+@pytest.mark.parametrize("selection", ["cancel", "off", "on", "retired"])
+def test_unknown_state_requires_explicit_current_choice(monkeypatch, surface, selection):
+    from halo_gtk import cameras_page, focused_live_page
+
+    client, device, actions, _ = fixture()
+    device.name = "Garden"
+    device._attrs.pop("led_status")
+    observe(actions, [device])
+    current = [client]
+    monkeypatch.setattr(cameras_page, "get_client", lambda: current[0])
+    monkeypatch.setattr(focused_live_page, "_ring_client", lambda: current[0])
+    callbacks, commands = [], []
+    dialog = SimpleNamespace(
+        add_response=lambda *_: None,
+        set_default_response=lambda *_: None,
+        set_close_response=lambda *_: None,
+        connect=lambda _, callback: callbacks.append(callback),
+        present=lambda *_: None,
+    )
+    monkeypatch.setattr(cameras_page.Adw, "AlertDialog", lambda **_: dialog)
+    if surface == "grid":
+        page = cameras_page.CamerasPage.__new__(cameras_page.CamerasPage)
+        page._cards = {12: SimpleNamespace(device=device, _refresh_lighting=lambda: None)}
+        page._send_tile_light_command = lambda *args: commands.append(args[-1])
+        page._on_tile_light_toggle(device, True)
+    else:
+        page = focused_live_page.FocusedLivePage.__new__(focused_live_page.FocusedLivePage)
+        page._device = device
+        page._view_generation = 1
+        page._refresh_lighting = page._refresh_light_icon = lambda: None
+        page._send_light_command = lambda *args: commands.append(args[-1])
+        page._on_light_toggled(SimpleNamespace(get_active=lambda: True))
+    assert not commands
+    if selection == "retired":
+        current.clear()
+        current.append(object())
+    callbacks[0](dialog, "on" if selection == "retired" else selection)
+    assert commands == ([] if selection in {"cancel", "retired"} else [selection == "on"])
 
 
 @pytest.mark.asyncio

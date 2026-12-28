@@ -315,12 +315,15 @@ for name in (
 
 def test_devices_cache_only_then_visible_reads_and_hide_cleans_up(context):
     page = Page(context)
+    context.client.intercom_snapshot = snapshot(omitted_events=3)
     page.refresh()
+    assert "alerts skipped this session: 3" in page._intercom_message.label
     assert not context.client.calls and not context.client.intercom_callbacks
     assert page._intercom_rows[0].title == "Entrance <b>literal</b>"
     page.on_page_shown()
     assert [c for c in context.client.calls if c[0] == "intercom-inventory"]
     page.on_page_hidden()
+    assert "alerts skipped" not in page._intercom_message.label
     assert not context.client.intercom_callbacks
     assert page._intercom_rows[0].title == "Intercom inventory not loaded"
 

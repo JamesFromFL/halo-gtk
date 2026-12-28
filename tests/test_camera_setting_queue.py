@@ -313,7 +313,7 @@ def test_old_completion_does_not_replace_new_pending_status():
         False,
         None,
     )
-    assert updates == ["cache"]
+    assert updates == []
     module.CameraSettingsWindow._finish_queued_setting(
         page,
         2,
@@ -325,4 +325,16 @@ def test_old_completion_does_not_replace_new_pending_status():
         False,
         None,
     )
-    assert updates == ["cache"]
+    assert updates == []
+
+
+def test_doorbell_readback_error_cannot_claim_a_saved_setting(queue_fixture):
+    client, key = queue_fixture
+    outcomes = []
+    module._SettingQueue.enqueue(
+        key, client, request(client, False, finished=lambda *args: outcomes.append(args))
+    )
+    wait_for(lambda: len(client.futures) == 1)
+    client.futures[0].set_exception(module._DoorbellReadbackError("private transport detail"))
+    wait_for(lambda: key not in module._setting_queues)
+    assert outcomes == [("Request sent. Ring has not confirmed the new setting.", True)]

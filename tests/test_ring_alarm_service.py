@@ -657,3 +657,27 @@ async def test_retry_after_is_honored_without_using_exponential_backoff():
     assert len(transport.calls) == 2
     assert transport.calls[1] - transport.calls[0] >= 0.025
     assert jitter_calls == []
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_never_shortens_server_retry_after():
+    stop = asyncio.Event()
+    transport = _RetryAfterTransport(stop)
+    seeds = (AlarmLocationSeed("location-1"),)
+    service = RingAlarmService(
+        _Gateway(),
+        seeds,
+        lambda _: None,
+        transport_factory=lambda *_: transport,
+        poll_interval=0.001,
+    )
+    task = asyncio.create_task(service.run(stop))
+    try:
+        await _wait_until(lambda: bool(transport.calls))
+        await service.reconcile(seeds)
+        await service.request_refresh()
+        await asyncio.wait_for(task, timeout=1)
+        assert transport.calls[1] - transport.calls[0] >= 0.03
+    finally:
+        stop.set()
+        await task

@@ -851,13 +851,7 @@ class CameraTile(Gtk.Frame):
             return
         self._light_icon.set_from_icon_name("display-brightness-symbolic")
         self._light_btn.set_tooltip_text(
-            (
-                "Request camera light Off"
-                if self._light_btn.get_active()
-                else "Request camera light On"
-            )
-            + " · "
-            + camera_lighting.view_for(get_client(), self.device).message
+            camera_lighting.view_for(get_client(), self.device).tooltip
         )
 
     def _set_stream_state(self, label: str, icon_name: str, style: str) -> None:
@@ -2537,9 +2531,27 @@ class CamerasPage(Gtk.Box):
 
     def _on_tile_light_toggle(self, device, active: bool) -> None:
         client = get_client()
-        command_builder = getattr(client, "camera_light_command", None)
         device_id = int(device.id)
         tile = self._cards.get(device_id)
+        if tile is None or tile.device is not device:
+            return
+        if client is not None and camera_lighting.view_for(client, device).needs_choice:
+            tile._refresh_lighting()
+
+            def selected(on):
+                if (
+                    get_client() is client
+                    and self._cards.get(device_id) is tile
+                    and tile.device is device
+                ):
+                    self._send_tile_light_command(client, device, tile, on)
+
+            camera_lighting.choose_light_state(self, device, selected)
+            return
+        self._send_tile_light_command(client, device, tile, active)
+
+    def _send_tile_light_command(self, client, device, tile, active):
+        command_builder = getattr(client, "camera_light_command", None)
         if client is None or not callable(command_builder):
             self._finish_tile_light_command(
                 device,

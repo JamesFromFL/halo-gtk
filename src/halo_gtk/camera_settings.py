@@ -30,6 +30,14 @@ _setting_queues_lock = threading.Lock()
 _setting_queues: dict[tuple, _SettingQueue] = {}
 
 
+class _SettingUnavailable(RuntimeError):
+    """The current camera no longer supports a queued change."""
+
+
+class _DoorbellReadbackError(RuntimeError):
+    """The setter returned, but no usable inventory observation followed."""
+
+
 @dataclass
 class _SettingRequest:
     key: str | None
@@ -135,9 +143,15 @@ class _SettingQueue:
                 _log.debug("Camera setting write failed: %s", exc)
                 if request.current():
                     accepted = getattr(exc, "accepted", False) is True
-                    uncertain = accepted or isinstance(exc, TimeoutError | RingTimeout)
+                    uncertain = accepted or isinstance(
+                        exc, TimeoutError | RingTimeout | _DoorbellReadbackError
+                    )
                     request.finished(
-                        "Ring accepted this change, but its motion setting is unknown. "
+                        "Not sent. This setting is no longer available on this camera."
+                        if isinstance(exc, _SettingUnavailable)
+                        else "Request sent. Ring has not confirmed the new setting."
+                        if isinstance(exc, _DoorbellReadbackError)
+                        else "Ring accepted this change, but its motion setting is unknown. "
                         "Previews stay hidden until Ring verifies motion detection."
                         if accepted
                         else "Ring timed out; the change may have been applied. "
@@ -568,55 +582,68 @@ class CameraSettingsWindow(Adw.ApplicationWindow):
 
     def _on_volume_changed(self, spin: Gtk.SpinButton) -> None:
         if not self._loading:
-            value = int(spin.get_value())
-            self._apply_setting(
-                "Doorbell Volume",
-                lambda device: device.async_set_volume(value),
-                lambda device: _set_nested_attr(device, ("settings", "doorbell_volume"), value),
-                setting_key="doorbell_volume",
+            self._apply_doorbell_setting(
+                "doorbell_volume", "Doorbell Volume", int(spin.get_value()), "async_set_volume"
             )
 
     def _on_chime_type_changed(self, dropdown: Gtk.DropDown, _param) -> None:
-        if not self._loading:
-            selected = dropdown.get_selected()
-            value = int(selected)
-            label = _CHIME_TYPES[value]
-            self._apply_setting(
+        if not self._loading and dropdown.get_selected() < len(_CHIME_TYPES):
+            self._apply_doorbell_setting(
+                "chime_type",
                 "In-Home Chime Type",
-                lambda device: device.async_set_existing_doorbell_type(value),
-                lambda device: _set_nested_attr(
-                    device, ("settings", "chime_settings", "type"), value
-                ),
-                refresh_settings=True,
-                success_detail=f"Saved: {label}",
-                setting_key="chime_type",
+                int(dropdown.get_selected()),
+                "async_set_existing_doorbell_type",
             )
 
     def _on_chime_enabled_changed(self, row: Adw.SwitchRow, _param) -> None:
         if not self._loading:
-            value = row.get_active()
-            self._apply_setting(
+            self._apply_doorbell_setting(
+                "chime_enabled",
                 "In-Home Chime",
-                lambda device: device.async_set_existing_doorbell_type_enabled(value),
-                lambda device: _set_nested_attr(
-                    device,
-                    ("settings", "chime_settings", "enable"),
-                    value,
-                ),
-                setting_key="chime_enabled",
+                row.get_active(),
+                "async_set_existing_doorbell_type_enabled",
             )
 
     def _on_chime_duration_changed(self, spin: Gtk.SpinButton) -> None:
         if not self._loading:
-            value = int(spin.get_value())
-            self._apply_setting(
+            self._apply_doorbell_setting(
+                "chime_duration",
                 "Digital Chime Duration",
-                lambda device: device.async_set_existing_doorbell_type_duration(value),
-                lambda device: _set_nested_attr(
-                    device, ("settings", "chime_settings", "duration"), value
-                ),
-                setting_key="chime_duration",
+                int(spin.get_value()),
+                "async_set_existing_doorbell_type_duration",
             )
+
+    def _apply_doorbell_setting(self, key, title, value, setter):
+        async def write(device):
+            # A change to wiring type may have preceded this queued edit.
+            if not any(spec.key == key for spec in camera_setting_specs(device)):
+                raise _SettingUnavailable
+            await getattr(device, setter)(value)
+
+        def display_result(device):
+            observed = _doorbell_value(device, key)
+            if observed is None:
+                return f"{title}: Request sent. Ring has not confirmed the new setting."
+            if key == "chime_type":
+                label = _CHIME_TYPES[observed]
+            elif key == "chime_enabled":
+                label = "On" if observed else "Off"
+            elif key == "chime_duration":
+                label = f"{observed} s"
+            else:
+                label = str(observed)
+            if observed == value:
+                return f"{title}: Ring confirmed {label}."
+            return f"{title}: Request sent, but Ring reports {label}."
+
+        self._apply_setting(
+            title,
+            write,
+            display_result,
+            refresh_settings=True,
+            setting_key=key,
+            verify_doorbell=True,
+        )
 
     def _apply_setting(
         self,
@@ -627,6 +654,7 @@ class CameraSettingsWindow(Adw.ApplicationWindow):
         refresh_settings: bool = False,
         success_detail: str | None = None,
         setting_key: str | None = None,
+        verify_doorbell: bool = False,
     ) -> None:
         if self._closed or self._current_device() is None:
             self._retire()
@@ -636,15 +664,34 @@ class CameraSettingsWindow(Adw.ApplicationWindow):
         serial = self._setting_serial
         self._set_status(f"Waiting to save {title}...")
 
+        def checking():
+            if not self._closed and self._session_current() and serial == self._setting_serial:
+                self._set_status(f"{title}: Request sent. Checking with Ring…")
+            return GLib.SOURCE_REMOVE
+
         async def invoke():
             device = self._current_device()
             if self._closed or device is None:
                 raise RuntimeError("The camera or Ring session changed")
-            return await coroutine_factory(device)
+            await coroutine_factory(device)
+            if verify_doorbell and self._session_current():
+                GLib.idle_add(checking)
+                # A forced inventory read starts after the setter. Never write
+                # the requested value into the SDK's cached device attributes.
+                try:
+                    await self._owner._async_refresh_devices(None, -1)
+                except Exception as exc:
+                    raise _DoorbellReadbackError from exc
+                if _doorbell_value(self._current_device(), setting_key) is None:
+                    raise _DoorbellReadbackError
 
         def update_display():
             device = self._current_device()
-            return local_update(device) if device is not None else None
+            if device is None:
+                self._retire()
+                return None
+            self.device = device
+            return local_update(device)
 
         def finished(error: str | None, uncertain: bool) -> None:
             GLib.idle_add(
@@ -683,23 +730,16 @@ class CameraSettingsWindow(Adw.ApplicationWindow):
         refresh_settings,
         success_detail,
     ) -> bool:
-        if self._closed or not current():
+        if self._closed or not current() or serial != self._setting_serial:
             return GLib.SOURCE_REMOVE
         if error is None:
             try:
                 success_detail = local_update() or success_detail
             except Exception as exc:
-                _log.debug("Ring saved a setting but the local display could not refresh: %s", exc)
-                error = (
-                    "Ring saved the change, but the local display could not refresh. "
-                    "Reopen settings."
-                )
-        # An old request must not replace a newer pending/error status or
-        # rebuild controls while a later edit is still queued.
+                _log.debug("Could not refresh the setting display: %s", exc)
+                error = "The display could not refresh. Reopen settings."
         if uncertain:
             self._set_status(f"{title}: {error} No automatic retry.")
-            return GLib.SOURCE_REMOVE
-        if serial != self._setting_serial:
             return GLib.SOURCE_REMOVE
         return self._finish_apply(title, error, refresh_settings, success_detail)
 
@@ -719,14 +759,14 @@ class CameraSettingsWindow(Adw.ApplicationWindow):
     ) -> bool:
         if self._closed:
             return GLib.SOURCE_REMOVE
+        if refresh_settings:
+            self._show_settings()
         if error:
             if error.startswith("Not sent"):
                 self._set_status(f"{title}: {error}")
             else:
                 self._set_status(f"{title} could not be confirmed: {error}")
         else:
-            if refresh_settings:
-                self._show_settings()
             self._set_status(success_detail or f"{title} saved")
         return GLib.SOURCE_REMOVE
 
@@ -767,18 +807,30 @@ def _safe_getattr(device: Any, name: str) -> Any:
         return None
 
 
-def _set_nested_attr(device: Any, path: tuple[str, ...], value: Any) -> None:
-    attrs = getattr(device, "_attrs", None)
-    if not isinstance(attrs, dict):
-        return
-    cursor = attrs
-    for key in path[:-1]:
-        next_value = cursor.setdefault(key, {})
-        if not isinstance(next_value, dict):
-            next_value = {}
-            cursor[key] = next_value
-        cursor = next_value
-    cursor[path[-1]] = value
+def _doorbell_value(device, key):
+    """Read an actual Ring value without SDK fallback defaults or coercion."""
+    attrs = _safe_getattr(device, "_attrs")
+    settings = attrs.get("settings") if isinstance(attrs, dict) else None
+    if not isinstance(settings, dict):
+        return None
+    if key == "doorbell_volume":
+        volume = settings.get("doorbell_volume")
+        return volume if type(volume) is int and 0 <= volume <= 11 else None
+    chime = settings.get("chime_settings")
+    if not isinstance(chime, dict):
+        return None
+    wiring = chime.get("type")
+    if type(wiring) is not int or wiring not in range(len(_CHIME_TYPES)):
+        return None
+    if key == "chime_type":
+        return wiring
+    if key == "chime_enabled" and wiring in (0, 1):
+        value = chime.get("enable")
+        return bool(value) if type(value) in (bool, int) and value in (0, 1) else None
+    if key == "chime_duration" and wiring == 1:
+        duration = chime.get("duration")
+        return duration if type(duration) is int and 0 <= duration <= 10 else None
+    return None
 
 
 def _info_row(title: str, value: Any) -> Adw.ActionRow:
