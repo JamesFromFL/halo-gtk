@@ -63,7 +63,7 @@ class LiveStreamViewProtocol(Protocol):
 
     def get_paintable(self) -> Any: ...
 
-    def set_on_stream_state_changed(self, callback: Callable[[str], None]) -> None: ...
+    def set_on_stream_state_changed(self, callback: Callable[[str], None] | None) -> None: ...
 
 
 @dataclass
@@ -101,13 +101,11 @@ class LiveStreamSession:
             raise
 
     def stop(self) -> Future | None:
-        if self.state in {StreamState.STOPPED, StreamState.WAITING}:
-            self.state = StreamState.STOPPED
-            self.owners.clear()
-            self.detach()
-            return
+        # Even an unstarted view can own a bus watch and callbacks. Its stop
+        # must be safe before negotiation and after natural termination.
         self.state = StreamState.STOPPING
         try:
+            self.view.set_on_stream_state_changed(None)
             try:
                 self.set_volume(0.0)
             except Exception:
@@ -225,7 +223,7 @@ class LiveSessionManager:
         if session is None:
             session = LiveStreamSession(device=device, view=self._make_view())
             self._sessions[device_id] = session
-            self._wire_stream_ended(session)
+        self._wire_stream_ended(session)
         session.limit = limit
         session.owners.add(owner)
         if self._must_wait(session):
@@ -298,6 +296,7 @@ class LiveSessionManager:
         try:
             session.state = StreamState(state)
             if not session.active:
+                session.view.set_on_stream_state_changed(None)
                 self._admit_waiters()
         except ValueError:
             _log.warning("Ignoring unknown live stream state for %s: %s", device_id, state)

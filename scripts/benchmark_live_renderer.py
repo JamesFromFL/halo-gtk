@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import gc
 import hashlib
 import json
 import math
@@ -17,6 +18,7 @@ import resource
 import statistics
 import threading
 import time
+import weakref
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
@@ -121,9 +123,21 @@ class MeasuredTrack:
         self.source = source
         self.frames = 0
         self.age = []
+        self.marks = {}
+        self.high = False
 
     async def recv(self):
         frame = await self.track.recv()
+        now = time.monotonic()
+        # Only the synthetic test input has matching flash and tone markers.
+        if self.track.kind == "video":
+            high = memoryview(frame.planes[0])[0] > 190
+        else:
+            high = bool(np.max(np.frombuffer(frame.planes[0], dtype="<i2", count=128)) > 1500)
+        pts = round(float(frame.pts * frame.time_base))
+        if high and not self.high and pts > 0:
+            self.marks[pts] = now
+        self.high = high
         self.frames += 1
         self.age.append(
             1000 * (time.monotonic() - self.source.start - float(frame.pts * frame.time_base))
@@ -302,11 +316,8 @@ class Camera:
         for pad, probe in self.probes:
             pad.remove_probe(probe)
         self.view._paintable.disconnect(self.handler)
-        self.view._last_frame_rgb = None
         self.view._benchmark_frame = None
-        self.view._stop_audio_output()
-        self.view._pipeline.set_state(Gst.State.NULL)
-        self.view._detach_bus_watch()
+        self.view.stop()
 
 
 async def measure(cameras, packets, args):
@@ -326,11 +337,14 @@ async def measure(cameras, packets, args):
                 for cam in cameras
             ]
             ages = [age for cam in cameras for age in cam.age]
+            decoded_skew = []
             skew = []
             for cam in cameras:
+                v, a = cam.tracks["video"].marks, cam.tracks["audio"].marks
+                decoded_skew.extend(1000 * (v[i] - a[i]) for i in v.keys() & a.keys())
                 video, audio = cam.marks["video"], cam.marks["audio"]
                 skew.extend(1000 * (video[i] - audio[i]) for i in video.keys() & audio.keys())
-            if not skew or any(not cam.paint for cam in cameras):
+            if not decoded_skew or not skew or any(not cam.paint for cam in cameras):
                 raise RuntimeError("Missing flashed/tone markers or native paintable updates")
             stages = {}
             if args.steady_after:
@@ -387,6 +401,8 @@ async def measure(cameras, packets, args):
                 },
                 "age_p50_p95_ms": np.percentile(ages, [50, 95]).round(1).tolist(),
                 "paired_pulses": len(skew),
+                "decoded_pulses": len(decoded_skew),
+                "decoded_video_minus_audio_median_ms": round(statistics.median(decoded_skew), 1),
                 "video_minus_audio_median_ms": round(statistics.median(skew), 1),
                 "absolute_skew_p95_ms": round(float(np.percentile(np.abs(skew), 95)), 1),
             }
@@ -397,7 +413,7 @@ async def measure(cameras, packets, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bridge", choices=("rgb", "i420"), required=True)
-    parser.add_argument("--cameras", choices=(1, 4), type=int, required=True)
+    parser.add_argument("--cameras", choices=(1, 4, 6), type=int, required=True)
     parser.add_argument("--seconds", type=int, default=12)
     parser.add_argument(
         "--steady-after",
@@ -410,6 +426,7 @@ def main():
     parser.add_argument("--height", type=int, default=1080)
     parser.add_argument("--burst-ms", type=int, choices=(0, 120), default=0)
     parser.add_argument("--sink-delay-ms", type=int, choices=(0, 40), default=0)
+    parser.add_argument("--timings", action="store_true", help="Include production timing counters")
     args = parser.parse_args()
     if (
         not 3 <= args.seconds <= 100
@@ -429,7 +446,21 @@ def main():
         parser.error("The isolated GTK display is unavailable")
     packets = generate_packets(args.width, args.height)
     for cycle in range(1, args.cycles + 1):
-        result = run_cycle(args, packets)
+        live_stream.timings.set_enabled(args.timings)
+        result, views = run_cycle(args, packets)
+        for _ in range(100):
+            if not GLib.MainContext.default().iteration(False):
+                break
+        gc.collect()
+        result["views_retained_after_cleanup"] = sum(ref() is not None for ref in views)
+        if Path("/proc/self/statm").is_file():
+            pages = int(Path("/proc/self/statm").read_text().split()[1])
+            result["resident_after_cleanup_mib"] = round(
+                pages * os.sysconf("SC_PAGE_SIZE") / 2**20, 1
+            )
+        if args.timings:
+            result["timings"] = live_stream.timings.summary()
+            live_stream.timings.set_enabled(False)
         print(json.dumps({**result, "cycle": cycle}), flush=True)
 
 
@@ -467,7 +498,7 @@ def run_cycle(args, packets):
     if errors:
         raise errors[0]
     result[0]["rtp_packets_lost"] = sum(cam.packets_lost for cam in cameras)
-    return result[0]
+    return result[0], [weakref.ref(cam.view) for cam in cameras]
 
 
 if __name__ == "__main__":

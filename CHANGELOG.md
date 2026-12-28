@@ -107,6 +107,10 @@ This section tracks the work toward Halo GTK's first tagged release.
   compatibility contracts.
 
 ### Fixed
+- Renew owned camera sessions, release waiting views and discard stale decoded
+  frames under load. Optional diagnostics now measure each stream separately.
+- Talk waits for microphone input and reports stalls. Live screenshots require
+  an available frame. Camera previews retain their original age across rebuilds.
 - Ring Chime tests can reach the sound endpoint once. Light controls follow
   subsequent Ring readings. Wired doorbell settings wait for confirmation.
 - Reconnecting repairs stopped services. Camera alerts handle duplicate updates,

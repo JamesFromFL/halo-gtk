@@ -12,7 +12,7 @@ import math
 import threading
 import time
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 PRIVACY_TTL = 120.0
 MAX_CAMERAS = 256
@@ -118,6 +118,8 @@ class PrivacyLease:
 class CameraPreview:
     data: bytes
     lease: PrivacyLease
+    received_at: float = field(default_factory=lambda: privacy_time())
+    origin: str = "snapshot"
 
 
 class CameraPrivacy:

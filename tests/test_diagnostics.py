@@ -210,3 +210,40 @@ def test_settings_timing_switch_and_log_clear_take_effect_immediately(monkeypatc
     switch.get_active = lambda: False
     SettingsPage._on_timing_toggled(page, switch, None)
     assert not timing.enabled and timing.summary() == []
+
+
+def test_stream_metrics_pair_tracks_by_session_and_clear_pending_samples():
+    from halo_gtk.stream_timing import SESSION_LIMIT, StreamTiming
+
+    clock = [2.0]
+    timing = StreamTiming(clock=lambda: clock[0])
+    timing.set_enabled(True)
+    first, second = object(), object()
+    timing.submitted(first, "video", 0, 2, 2)
+    timing.submitted(second, "audio", 0, 2, 3)
+    timing.submitted(first, "audio", 0, 2, 1)
+    timing.backlog(first, 5, 0.003, decoded_age_seconds=0.005)
+    clock[0] += 0.004
+    timing.at_sink(second, "audio", 0)
+    timing.at_sink(first, "audio", 0)
+    clock[0] += 0.20
+    timing.at_sink(first, "video", 0)
+    timing.at_sink(first, "video", 0)
+    report = "\n".join(timing.summary())
+    assert "Stream 1 · Video receiver to sink: 1 sample, median 204 ms" in report
+    assert "Stream 2 · Audio receiver to sink: 1 sample, median 4 ms" in report
+    assert "Stream 1 · discarded decoded video frames: 5" in report
+    assert "Stream 1 · Event loop delay: 1 sample, median 3 ms" in report
+    assert "Stream 1 · Decoded video queue age: 1 sample, median 5 ms" in report
+    assert "Stream 1 · video peak queued buffers: 2, over 100 ms to sink: 1" in report
+    assert "Stream 2 · audio peak queued buffers: 3, over 100 ms to sink: 0" in report
+    timing.submitted(second, "audio", 7, clock[0], 5)
+    timing.clear()
+    timing.at_sink(second, "audio", 7)
+    assert "receiver to sink" not in str(timing.summary())
+    for _ in range(SESSION_LIMIT + 1):
+        timing.backlog(object(), 1)
+    assert "Stream 1 ·" not in str(timing.summary())
+    assert len(timing._sessions) == SESSION_LIMIT
+    timing.set_enabled(False)
+    assert not timing._sessions

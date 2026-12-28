@@ -19,6 +19,7 @@ gi.require_version("Gst", "1.0")
 from gi.repository import Adw, GdkPixbuf, GLib, Gst, Gtk  # noqa: E402
 
 from halo_gtk import config, ring_client  # noqa: E402
+from halo_gtk.camera_privacy import CameraPreview  # noqa: E402
 from halo_gtk.cameras_page import CamerasPage, CameraTile  # noqa: E402
 from halo_gtk.ring_client import get_client  # noqa: E402
 from halo_gtk.window import RingWindow  # noqa: E402
@@ -274,7 +275,7 @@ def test_camera_native_inventory_keeps_previews_independent_of_live_selection(
         assert restart_timer
         previews.append(device.id)
         lease = client.camera_privacy.acquire(device, "preview")
-        page._set_card_snapshot(device.id, png.getvalue(), lease=lease)
+        page._set_card_snapshot(device.id, CameraPreview(png.getvalue(), lease))
 
     def start_tile(tile, volume, *, max_streams):
         assert max_streams == 4
@@ -368,8 +369,7 @@ def test_camera_native_motion_disabled_displays_only_a_qualified_blurred_preview
         assert lease is not None
         page._set_card_snapshot(
             warm_camera.id,
-            png((230, 30, 10)),
-            lease=lease,
+            CameraPreview(png((230, 30, 10)), lease),
             obscured=png((58, 28, 22)),
         )
         assert displayed_pixel(warm_tile) == (230, 30, 10)
@@ -414,6 +414,77 @@ def test_camera_native_motion_disabled_displays_only_a_qualified_blurred_preview
             replacement_tile = page._cards[warm_camera.id]
             assert replacement_tile._motion_off_label.get_visible()
             assert displayed_pixel(replacement_tile) is None
+    finally:
+        page._privacy_watch.close()
+        page._clear_grid()
+
+
+def test_camera_preview_age_and_description_survive_redisplay(isolated_native_ui, monkeypatch):
+    from halo_gtk import camera_privacy
+
+    device = SimpleNamespace(id=1, name="Front camera")
+    client = grant(SimpleNamespace(), device)
+    monkeypatch.setattr(ring_client, "get_client", lambda: client)
+    now = camera_privacy.privacy_time()
+    monkeypatch.setattr(camera_privacy, "privacy_time", lambda: now)
+    page = CamerasPage(lambda *_: None, embedded=True)
+    monkeypatch.setattr(page, "_queue_snapshot_load", lambda *_args, **_kwargs: None)
+    try:
+        page._populate_devices([device])
+        png = io.BytesIO()
+        Image.new("RGB", (20, 12), "red").save(png, "PNG")
+        lease = client.camera_privacy.acquire(device, "preview")
+        page._set_card_snapshot(1, CameraPreview(png.getvalue(), lease, origin="history"))
+        assert page._cards[1]._timer_label.get_label() == "0s"
+        now += 71
+        page._populate_devices([device])
+        tile = page._cards[1]
+        assert tile._timer_label.get_label() == "71s"
+        assert "Earlier Ring event" in tile.aspect_box._picture.get_alternative_text()
+        assert "Earlier Ring event" in tile._timer_label.get_tooltip_text()
+        now += 23
+        tile._update_timer()
+        assert tile._timer_label.get_label() == "94s"
+    finally:
+        page._privacy_watch.close()
+        page._clear_grid()
+
+
+def test_inventory_changes_replace_only_affected_tiles(isolated_native_ui, monkeypatch):
+    from halo_gtk import cameras_page
+
+    front = SimpleNamespace(id=1, family="doorbots", name="Front camera")
+    rear = SimpleNamespace(id=2, family="stickup_cams", name="Rear camera")
+    client = grant(SimpleNamespace(all_devices=[front, rear]), front, rear)
+    monkeypatch.setattr(ring_client, "get_client", lambda: client)
+    monkeypatch.setattr(cameras_page, "get_client", lambda: client)
+    page = CamerasPage(lambda *_: None, show_monitoring_controls=True)
+    page._event_client = client
+    starts = []
+    monkeypatch.setattr(page, "_queue_snapshot_load", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(page, "_start_selected_monitoring_streams", lambda: starts.append(True))
+    try:
+        page._populate_devices(client.all_devices)
+        old_front, old_rear = page._cards[1], page._cards[2]
+        page._active_monitoring_stream_ids = {1, 2}
+        page._monitoring_active = True
+        lease = client.camera_privacy.acquire(front, "preview")
+        page._snapshot_cache[1] = CameraPreview(b"old", lease)
+        page._obscured_previews[1] = CameraPreview(b"blurred", lease)
+        replacement = SimpleNamespace(id=1, family="doorbots", name="New camera")
+        client.all_devices = [replacement, rear]
+        grant(client, replacement, rear)
+        page._on_camera_receipt()
+        assert page._cards[2] is old_rear
+        assert page._cards[1] is not old_front
+        assert page._cards[1].device is replacement
+        assert not page._snapshot_cache and not page._obscured_previews
+        assert page._active_monitoring_stream_ids == {2}
+        client.all_devices = [rear]
+        grant(client, rear)
+        page._on_camera_receipt()
+        assert page._cards == {2: old_rear}
+        assert not starts
     finally:
         page._privacy_watch.close()
         page._clear_grid()

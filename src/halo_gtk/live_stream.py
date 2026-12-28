@@ -38,7 +38,7 @@ from halo_gtk.ring_media import (  # noqa: E402
     gst_push_succeeded,
     retain_aiortc_connect_tasks,
 )
-from halo_gtk.stream_timing import timings  # noqa: E402
+from halo_gtk.stream_timing import SinkProbe, timings  # noqa: E402
 
 _log = logging.getLogger(__name__)
 
@@ -46,6 +46,8 @@ _FIRST_FRAME_TIMEOUT = 25.0
 _VIDEO_STALL_TIMEOUT = 8.0
 _VIDEO_RECOVERY_TIMEOUT = 8.0
 _RING_CLOSE_TIMEOUT = 3.0
+_RING_KEEPALIVE_TIMEOUT = 300
+_RING_RENEW_INTERVAL = 60.0
 
 # A nonblocking producer must bound/drop backlog explicitly. The byte threshold
 # alone only emits enough-data; it does not stop this asyncio producer.
@@ -72,6 +74,8 @@ class _StreamResources:
     pc: Any = None
     mic_track: MicrophoneTrack | None = None
     ring_session_started: bool = False
+    sdk_stream: Any = None
+    renew_at: float | None = None
     tasks: set[asyncio.Task] = field(default_factory=set)
     start_future: concurrent.futures.Future | None = None
     cleanup_started: bool = False
@@ -86,11 +90,13 @@ class _StreamResources:
     talkback_generation: int = 0
     talkback_requested: bool = False
     talkback_callback: Any = None
+    timing_key: object = field(default_factory=object)
 
     async def cleanup(self) -> None:
         if self.cleanup_started:
             return
         self.cleanup_started = True
+        self.renew_at = None
         if self.privacy_callback is not None and self.privacy_lease is not None:
             self.privacy_lease.policy.unsubscribe(self.privacy_callback)
             self.privacy_callback = None
@@ -131,6 +137,7 @@ class _StreamResources:
             await run_step(self.pc.close(), "RTCPeerConnection")
         if self.ring_session_started:
             await run_step(self._close_ring_session(), "Ring WebRTC session")
+        self.sdk_stream = None
 
         if self.privacy_lease is not None:
             release_policy = getattr(self.privacy_lease.policy, "release", None)
@@ -149,6 +156,8 @@ class _StreamResources:
         # The pinned SDK removes the session from its registry before awaiting
         # websocket closure. Retain the local transport for a bounded fallback.
         stream = getattr(self.device, "_webrtc_streams", {}).get(self.session_id)
+        if self.sdk_stream is not None and stream is not self.sdk_stream:
+            return
         transport = getattr(getattr(stream, "websocket", None), "transport", None)
         try:
             async with asyncio.timeout(_RING_CLOSE_TIMEOUT):
@@ -225,7 +234,6 @@ class LiveStreamView(Gtk.Box):
         self._video_appsrc = self._pipeline.get_by_name("vsrc")
         self._paintable = self._pipeline.get_by_name("vsink").get_property("paintable")
         self._bus = self._pipeline.get_bus()
-        self._attach_bus_watch()
 
     def _attach_bus_watch(self) -> None:
         if self._bus is None or self._bus_handlers:
@@ -368,7 +376,7 @@ class LiveStreamView(Gtk.Box):
     def stop(self) -> concurrent.futures.Future | None:
         """Detach immediately and report when this generation finishes transport cleanup."""
         self._closing = True
-        self._last_frame_rgb = None
+        self._on_stream_state_changed_cb = None
         self._stream_token += 1
         resources = self._resources
         self._resources = None
@@ -376,14 +384,21 @@ class LiveStreamView(Gtk.Box):
             resources.talkback_generation += 1
             resources.talkback_requested = False
             self._schedule_cleanup(resources)
-        if self._pipeline is not None:
-            self._pipeline.set_state(Gst.State.NULL)
-        self._stop_audio_output()
-        self._detach_bus_watch()
+        self._release_output()
         # Natural termination clears _resources before its async cleanup finishes.
         if resources is not None:
             return resources.closed
         return getattr(self, "_transport_closed", None)
+
+    def _release_output(self):
+        self._device = None
+        self._last_frame_rgb = None
+        self._detach_bus_watch()
+        if getattr(self, "_video_picture", None) is not None:
+            self._video_picture.set_paintable(None)
+        if self._pipeline is not None:
+            self._pipeline.set_state(Gst.State.NULL)
+        self._stop_audio_output()
 
     def set_volume(self, value: float) -> None:
         self._requested_volume = max(0.0, min(1.0, value))
@@ -496,12 +511,16 @@ class LiveStreamView(Gtk.Box):
                     set_error = getattr(resources.mic_track, "set_on_capture_error", None)
                     if set_error is not None:
                         set_error(lambda: self._talkback_failed(resources, generation))
+                    set_ready = getattr(resources.mic_track, "set_on_capture_ready", None)
+                    if set_ready is not None:
+                        set_ready(lambda: self._talkback_outcome(resources, generation, "active"))
                     await resources.mic_track.start_capture()
-                    if self._talkback_request_is_current(resources, generation):
-                        self._talkback_outcome(resources, generation, "active")
-                    else:
+                    if not self._talkback_request_is_current(resources, generation):
                         await resources.mic_track.stop_capture()
         except asyncio.CancelledError:
+            if resources.talkback_generation == generation and resources.mic_track is not None:
+                await resources.mic_track.stop_capture()
+                self._talkback_failed(resources, generation)
             raise
         except Exception as exc:
             _log.debug("Microphone activation failed: %s", exc)
@@ -521,7 +540,9 @@ class LiveStreamView(Gtk.Box):
                 self._is_current_resources(resources)
                 and resources.talkback_generation == generation
             ):
-                if state in {"starting", "active"} and not resources.talkback_requested:
+                if state in {"starting", "active"} and not self._talkback_request_is_current(
+                    resources, generation
+                ):
                     return GLib.SOURCE_REMOVE
                 callback = resources.talkback_callback
                 if callback is not None:
@@ -775,10 +796,16 @@ class LiveStreamView(Gtk.Box):
                 pc.localDescription.sdp,
                 resources.session_id,
                 on_rtc_message,
-                keep_alive_timeout=300,
+                keep_alive_timeout=_RING_KEEPALIVE_TIMEOUT,
             )
             if not is_current_stream():
                 return
+            # The SDK's pinger stops at its finite deadline unless the owner
+            # renews it. Intercom uses its own bounded call lifetime instead.
+            if callable(getattr(resources.device, "keep_alive_webrtc_stream", None)):
+                resources.sdk_stream = resources.device._webrtc_streams.get(resources.session_id)
+                if resources.sdk_stream is not None:
+                    resources.renew_at = time.monotonic() + _RING_RENEW_INTERVAL
             started = True
             _log.debug(
                 "WebRTC stream initiated for %s (session %s)",
@@ -868,12 +895,34 @@ class LiveStreamView(Gtk.Box):
             while self._is_current_resources(resources):
                 self._privacy_changed(resources)
                 if self._privacy_current(resources):
-                    await self._check_video_deadline(resources, time.monotonic())
+                    now = time.monotonic()
+                    await self._check_video_deadline(resources, now)
+                    if resources.renew_at is not None and now >= resources.renew_at:
+                        await self._renew_heartbeat(resources, now)
                 await asyncio.sleep(0.1)
         finally:
             if not self._privacy_current(resources):
                 with contextlib.suppress(asyncio.CancelledError):
                     await resources.cleanup()
+
+    async def _renew_heartbeat(self, resources, now):
+        # This is the retained privacy watchdog, so cleanup cancels both jobs.
+        # Recheck identity after the video watchdog's possible await.
+        stream = resources.sdk_stream
+        if (
+            not self._is_current_resources(resources)
+            or not self._privacy_current(resources)
+            or stream is None
+            or resources.device._webrtc_streams.get(resources.session_id) is not stream
+            or not getattr(stream, "is_alive", False)
+        ):
+            resources.renew_at = None
+            return
+        resources.renew_at = now + _RING_RENEW_INTERVAL
+        try:
+            await resources.device.keep_alive_webrtc_stream(resources.session_id)
+        except Exception as exc:
+            _log.warning("Could not renew camera heartbeat (%s)", type(exc).__name__)
 
     async def _check_video_deadline(self, resources, now: float):
         if resources.recovery_at is not None:
@@ -920,18 +969,61 @@ class LiveStreamView(Gtk.Box):
         _log.debug("Video frame receiver started")
         # Per-stream state lives in locals (not on self) so a freshly-started
         # receiver can't race a still-running old one over caps/PTS.
+        probe = SinkProbe(timings, resources.timing_key, "video")
         video_dimensions = None
         clock = FrameClock()
         terminal_state = "stopped"
         terminal_message = "Stream ended"
+        # A decoded frame can be superseded without losing H.264 reference
+        # pictures. Never discard input from the encoded packet/decoder queues.
+        pending = asyncio.Queue(maxsize=2)
+        dropped = 0
+
+        async def receive_decoded():
+            nonlocal dropped
+            burst = 0
+            try:
+                while self._is_current_resources(resources) and self._privacy_current(resources):
+                    frame = await track.recv()
+                    if pending.full():
+                        pending.get_nowait()
+                        dropped += 1
+                    pending.put_nowait((frame, time.monotonic() if timings.enabled else None))
+                    burst += 1
+                    if burst == 32:
+                        # recv() need not yield when aiortc is already backed up.
+                        await asyncio.sleep(0)
+                        burst = 0
+                raise MediaStreamError
+            except Exception as error:
+                # Preserve the last pictures before the track's end marker.
+                await pending.put(error)
+
+        receiver = self._spawn_resource_task(resources, receive_decoded(), "Decoded video")
+        delay = None
         try:
             while self._is_current_resources(resources) and self._privacy_current(resources):
-                frame = await track.recv()
+                item = await pending.get()
+                if isinstance(item, Exception):
+                    raise item
+                frame, received_at = item
                 if not self._is_current_resources(resources) or not self._privacy_current(
                     resources
                 ):
                     break
+                if timings.enabled and received_at is not None:
+                    timings.backlog(
+                        resources.timing_key,
+                        dropped,
+                        delay,
+                        decoded_age_seconds=time.monotonic() - received_at,
+                    )
+                dropped = 0
                 rgb = frame.to_ndarray(format="rgb24", threads=1)
+                # Conversion can release the GIL while Stop or a replacement
+                # view retires this generation on GTK's thread.
+                if not self._is_current_resources(resources):
+                    break
                 h, w = rgb.shape[:2]
 
                 # Store the un-padded frame for screenshots.
@@ -968,9 +1060,14 @@ class LiveStreamView(Gtk.Box):
                     buffer.set_flags(Gst.BufferFlags.DISCONT)
                 result = None
 
+                probe.submit(
+                    getattr(self, "_pipeline", None), self._video_appsrc, timestamp, received_at
+                )
+
                 def push(buffer=buffer):
                     nonlocal result
-                    result = self._video_appsrc.emit("push-buffer", buffer)
+                    if self._is_current_resources(resources):
+                        result = self._video_appsrc.emit("push-buffer", buffer)
 
                 if not resources.privacy_lease.policy.apply(resources.privacy_lease, push):
                     break
@@ -982,13 +1079,20 @@ class LiveStreamView(Gtk.Box):
                 accepted_at = time.monotonic()
                 if timings.enabled:
                     timings.video_buffer(
-                        resources.admitted_at, resources.last_frame_at, accepted_at
+                        resources.admitted_at,
+                        resources.last_frame_at,
+                        accepted_at,
+                        key=resources.timing_key,
                     )
                 resources.last_frame_at = accepted_at
                 if not resources.connected or resources.recovery_at is not None:
                     resources.recovery_at = None
                     resources.connected = True
                     GLib.idle_add(self._on_connected, resources.token)
+                # One conversion per turn, even for an always-ready track.
+                before_yield = time.monotonic() if timings.enabled else None
+                await asyncio.sleep(0)
+                delay = time.monotonic() - before_yield if before_yield is not None else None
 
         except MediaStreamError:
             _log.debug("Video track ended")
@@ -999,6 +1103,9 @@ class LiveStreamView(Gtk.Box):
             terminal_state = "failed"
             terminal_message = f"Video stream failed: {exc}"
         finally:
+            probe.close()
+            receiver.cancel()
+            await asyncio.gather(receiver, return_exceptions=True)
             if self._is_current_resources(resources):
                 if not self._privacy_current(resources):
                     self._privacy_changed(resources)
@@ -1014,6 +1121,7 @@ class LiveStreamView(Gtk.Box):
 
     async def _receive_audio_frames(self, track, resources: _StreamResources) -> None:
         _log.debug("Audio frame receiver started")
+        probe = SinkProbe(timings, resources.timing_key, "audio")
         audio_format = None
         clock = FrameClock()
         audio_push_logged = False
@@ -1028,6 +1136,7 @@ class LiveStreamView(Gtk.Box):
                 output = self._audio_appsrc
                 if output is None or output is failed_output:
                     continue
+                received_at = time.monotonic() if timings.enabled else None
                 raw, channels, rate, samples = audio_frame_to_s16le_interleaved(frame)
 
                 if audio_format != (output, channels, rate):
@@ -1048,6 +1157,8 @@ class LiveStreamView(Gtk.Box):
                 if discontinuity:
                     buffer.set_flags(Gst.BufferFlags.DISCONT)
                 result = None
+
+                probe.submit(getattr(self, "_audio_pipeline", None), output, timestamp, received_at)
 
                 def push(buffer=buffer, output=output):
                     nonlocal result
@@ -1070,6 +1181,8 @@ class LiveStreamView(Gtk.Box):
             raise
         except Exception as exc:
             _log.debug("Audio frame error: %s", exc)
+        finally:
+            probe.close()
 
     # ------------------------------------------------------------------
     # Async task ownership
@@ -1191,12 +1304,11 @@ class LiveStreamView(Gtk.Box):
     def _on_stream_terminal(self, stream_token: int, state: str, message: str) -> bool:
         if not self._is_current_stream_token(stream_token):
             return GLib.SOURCE_REMOVE
-        if self._pipeline is not None:
-            self._pipeline.set_state(Gst.State.NULL)
-        self._stop_audio_output()
+        self._release_output()
         self._set_status(message)
-        if self._on_stream_state_changed_cb is not None:
-            self._on_stream_state_changed_cb(state)
+        callback, self._on_stream_state_changed_cb = self._on_stream_state_changed_cb, None
+        if callback is not None:
+            callback(state)
         return GLib.SOURCE_REMOVE
 
     def _on_gst_message(self, _bus, message) -> None:

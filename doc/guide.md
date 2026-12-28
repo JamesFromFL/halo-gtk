@@ -529,11 +529,17 @@ available.
 
 To measure a live stream, turn on **Collect Stream Timings** in
 **Settings → Advanced → Diagnostics**, then open the stream. The export reports
-the median and 95th percentile for admission to the first video buffer and the
-interval between buffers accepted by the local video pipeline. Each metric uses
-at most 128 recent durations across all streams. Collection stays in memory for
-the current run. Turning it off, clearing debug logs, or resetting settings clears the samples. Timing
-summaries contain no device names, account details, URLs or media.
+startup time, video cadence, decoded queue age, discarded frames, time waiting
+for the event loop and audio and video travel time from receipt to the local
+GStreamer sinks. Queue peaks count buffers waiting when new data is submitted.
+The slow-buffer counter covers delays above 100 ms. These measurements end
+before the speakers or screen. They cannot measure physical synchronization.
+
+Halo keeps up to 128 recent durations per metric for each of the 12 most
+recent streams. The stream numbers carry no device identifiers. Collection
+stays in memory for this run. Disabling collection, clearing debug logs or
+resetting settings discards the samples. Timing summaries exclude device
+names, account details, URLs and media.
 
 For a useful bug report, include Halo's revision/version, distribution and
 installation profile, steps to reproduce, the exact visible error, and whether

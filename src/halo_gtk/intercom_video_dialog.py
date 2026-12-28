@@ -189,7 +189,7 @@ class IntercomVideoDialog(Adw.Dialog):
             self._status.set_label("Microphone on while held. Release to stop transmitting.")
         elif state == "failed":
             self._talking = False
-            self._status.set_label("Microphone could not start; it remains off.")
+            self._status.set_label("Microphone off. Check your input device, then hold to retry.")
 
     def _release_talk(self):
         self._talking = False

@@ -37,6 +37,22 @@ from halo_gtk.zoom_view import (  # noqa: E402
 _log = logging.getLogger(__name__)
 
 
+def _live_frame_size(session, device):
+    """A reservation or a cached still is not a screenshot source."""
+    if (
+        session is None
+        or session.device is not device
+        or session.state != "active"
+        or not session.has_current_frame()
+    ):
+        return None
+    paintable = session.get_paintable()
+    if paintable is None:
+        return None
+    width, height = paintable.get_intrinsic_width(), paintable.get_intrinsic_height()
+    return (width, height) if width > 0 and height > 0 else None
+
+
 class FocusedLivePage(Gtk.Box):
     """Large focused live monitor shared by Dashboard and Live Monitoring."""
 
@@ -48,6 +64,7 @@ class FocusedLivePage(Gtk.Box):
         self._view_generation = 0
         self._max_streams = 4
         self._session = None
+        self._stream_start_error = None
         self._intercom_supported = False
         self._volume = 0.0
         self._screenshot_pending = False
@@ -292,6 +309,7 @@ class FocusedLivePage(Gtk.Box):
         max_streams: int = 4,
         initial_snapshot: camera_privacy.CameraPreview | None = None,
     ) -> None:
+        self._stream_start_error = None
         previous = getattr(self, "_still_cancel_event", None)
         if previous is not None:
             previous.set()
@@ -345,9 +363,11 @@ class FocusedLivePage(Gtk.Box):
     def _start_session(self) -> None:
         if self._device is None:
             return
+        self._stream_start_error = None
         if camera_privacy.current_view(self._device).live_allowed is not True:
             self._refresh_privacy()
             return
+        self._cancel_live_ready_poll()
         try:
             self._session = get_live_session_manager().acquire(
                 self._device,
@@ -356,20 +376,23 @@ class FocusedLivePage(Gtk.Box):
                 max_streams=self._max_streams,
             )
         except StreamLimitExceeded:
-            _log.warning("Focused live view denied by stream cap")
-            self._set_controls_sensitive(False)
-            return
+            self._session = None
+            self._stream_start_error = (
+                "Live camera limit reached. Stop another camera, then select Play to retry."
+            )
         except Exception as exc:
             _log.warning("Focused live view could not start: %s", exc)
             self._session = None
+            self._stream_start_error = "Could not start live video. Select Play to retry."
+        if self._session is None:
             self._stop_talking()
-            self._set_controls_sensitive(False)
+            self._update_stream_controls()
             return
-        if self._session.has_current_frame():
+        if _live_frame_size(self._session, self._device):
             self._show_session_paintable()
         else:
             self._wait_for_live_frame()
-        self._set_controls_sensitive(True)
+        self._update_stream_controls()
         self._apply_zoom()
 
     def _stop_session(self, *, all_cameras: bool = False) -> None:
@@ -400,7 +423,8 @@ class FocusedLivePage(Gtk.Box):
             elif session is not None:
                 get_live_session_manager().stop_camera(session)
             self._session = None
-            self._set_controls_sensitive(False)
+            self._stream_start_error = None
+            self._update_stream_controls()
             self._refresh_monitoring_status()
 
     def _refresh_monitoring_status(self) -> None:
@@ -440,6 +464,7 @@ class FocusedLivePage(Gtk.Box):
         ):
             self._clear_video_box()
         if view.live_allowed is not True:
+            self._stream_start_error = None
             self._stop_talking()
             get_live_session_manager().release(self._device.id, owner=FOCUSED_OWNER)
             self._session = None
@@ -448,19 +473,35 @@ class FocusedLivePage(Gtk.Box):
         elif view.audio_allowed is not True:
             self._stop_talking()
         session = self._session
-        if session is not None and session.get_paintable() is None:
+        if (
+            session is not None
+            and session.get_paintable() is None
+            and self._video_view.get_paintable() is not self._still_paintable
+        ):
             self._video_view.set_paintable(None)
-        stream_status = {
-            "waiting": "Waiting for the previous camera to close…",
-            "recovering": "Waiting for the camera to resume video…",
-            "failed": "Camera video unavailable. Select Play to try again.",
-        }.get(session.state if session is not None else None)
+        self._update_stream_controls()
+
+    def _update_stream_controls(self):
+        session = self._session
+        stream_status = self._stream_start_error
+        if session is not None:
+            stream_status = {
+                "waiting": "Waiting for the previous camera to close…",
+                "connecting": "Waiting for live video…",
+                "recovering": "Waiting for the camera to resume video…",
+                "failed": "Camera video unavailable. Select Play to retry.",
+                "stopped": "Live video stopped. Select Play to retry.",
+            }.get(session.state)
+            if session.state == "active" and not _live_frame_size(session, self._device):
+                stream_status = "Waiting for the first live picture…"
         self._stream_status_label.set_label(stream_status or "")
         self._stream_status_label.set_visible(stream_status is not None)
         self._set_controls_sensitive(session is not None and session.active)
 
     def _show_session_paintable(self) -> None:
         paintable = self._session.get_paintable() if self._session is not None else None
+        # A later change to preview permission must not erase live video.
+        self._still_paintable = self._still_privacy_lease = None
         self._video_view.set_paintable(paintable)
         self._video_view.reset_pan()
 
@@ -536,15 +577,15 @@ class FocusedLivePage(Gtk.Box):
         if self._session is None:
             self._live_ready_source_id = None
             return GLib.SOURCE_REMOVE
-        state = getattr(self._session.state, "value", str(self._session.state))
-        if state in {"failed", "stopped"}:
+        if not self._session.active:
             self._live_ready_source_id = None
             self._stop_talking()
-            self._set_controls_sensitive(False)
+            self._update_stream_controls()
             return GLib.SOURCE_REMOVE
-        if not self._session.has_current_frame():
+        if not _live_frame_size(self._session, self._device):
             return GLib.SOURCE_CONTINUE
         self._show_session_paintable()
+        self._update_stream_controls()
         self._live_ready_source_id = None
         return GLib.SOURCE_REMOVE
 
@@ -566,7 +607,12 @@ class FocusedLivePage(Gtk.Box):
         self._volume_scale.set_sensitive(audio)
         screenshot = getattr(self, "_screenshot_btn", None)
         if screenshot is not None:
-            screenshot.set_sensitive(sensitive and view.preview_allowed is True)
+            screenshot.set_sensitive(
+                sensitive
+                and view.preview_allowed is True
+                and not self._screenshot_pending
+                and _live_frame_size(self._session, self._device) is not None
+            )
 
     def _refresh_status_icons(self) -> None:
         if self._device is None:
@@ -631,25 +677,37 @@ class FocusedLivePage(Gtk.Box):
         from halo_gtk.ui_feedback import show_toast
 
         session = self._session
-        if session is None or self._screenshot_pending:
+        if self._screenshot_pending:
             return
         lease = camera_privacy.acquire_current(self._device, "preview")
-        if lease is None:
+        size = _live_frame_size(session, self._device) if lease is not None else None
+        if size is None:
+            self._update_stream_controls()
             return
         viewport = None
         if self._zoom > 1.0:
-            paintable = session.get_paintable()
-            width, height = paintable.get_intrinsic_width(), paintable.get_intrinsic_height()
-            if width > 0 and height > 0:
-                left, top, right, bottom = self._video_view.source_viewport(width, height)
-                viewport = left / width, top / height, right / width, bottom / height
+            width, height = size
+            left, top, right, bottom = self._video_view.source_viewport(width, height)
+            viewport = left / width, top / height, right / width, bottom / height
         camera_name = device_names.display_name(self._device)
         generation = self._view_generation
         self._screenshot_pending = True
+        self._screenshot_btn.set_sensitive(False)
+
+        def current():
+            return (
+                generation == self._view_generation
+                and self._session is session
+                and session.state == "active"
+                and camera_privacy.lease_is_current(lease)
+            )
 
         def finish(message, folder=None):
             self._screenshot_pending = False
-            if generation != self._view_generation or not camera_privacy.lease_is_current(lease):
+            if generation != self._view_generation:
+                return GLib.SOURCE_REMOVE
+            self._update_stream_controls()
+            if not current():
                 return GLib.SOURCE_REMOVE
             if message:
                 show_toast(self, message)
@@ -661,21 +719,18 @@ class FocusedLivePage(Gtk.Box):
             return GLib.SOURCE_REMOVE
 
         def save():
-            message, folder = None, None
+            message, folder = "Live picture unavailable. Try again when video resumes.", None
             try:
-                if camera_privacy.lease_is_current(lease):
+                if current():
                     png = session.get_current_frame_png(viewport)
-                    if png and camera_privacy.lease_is_current(lease):
+                    if png and current():
                         dest = media_paths.snapshot_dir(camera_name)
                         saved = media_paths.write_unique_bytes(
                             dest,
                             datetime.now().strftime("%Y-%m-%d_%H-%M-%S"),
                             ".png",
                             png,
-                            publish=lambda commit: (
-                                camera_privacy.lease_is_current(lease)
-                                and lease.policy.apply(lease, commit)
-                            ),
+                            publish=lambda commit: current() and lease.policy.apply(lease, commit),
                         )
                         if saved is not None:
                             message, folder = "Screenshot saved", dest
@@ -684,7 +739,10 @@ class FocusedLivePage(Gtk.Box):
             finally:
                 GLib.idle_add(finish, message, folder)
 
-        threading.Thread(target=save, daemon=True, name="halo-screenshot").start()
+        try:
+            threading.Thread(target=save, daemon=True, name="halo-screenshot").start()
+        except RuntimeError:
+            finish("Could not start saving the screenshot. Try again.")
 
     def _on_play(self, *_args) -> None:
         self._start_session()

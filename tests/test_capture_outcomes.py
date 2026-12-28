@@ -8,6 +8,100 @@ from halo_gtk.live_stream import LiveStreamView, _StreamResources
 from tests.privacy_helpers import grant
 
 
+@pytest.fixture
+def fake_input(monkeypatch):
+    now = [10.0]
+    states = []
+    pipeline = SimpleNamespace(
+        get_by_name=lambda _: object(),
+        set_state=states.append,
+        get_bus=lambda: SimpleNamespace(timed_pop_filtered=lambda *_: None),
+    )
+    monkeypatch.setattr(ring_media.Gst, "parse_launch", lambda _: pipeline)
+    monkeypatch.setattr(ring_media, "privacy_time", lambda: now[0])
+    track = ring_media.MicrophoneTrack()
+    data = [None]
+    monkeypatch.setattr(track, "_pull_sample_blocking", lambda *_: data[0])
+    return SimpleNamespace(track=track, now=now, data=data, states=states)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_sample", [None, b"", b"x", b"xx"])
+async def test_no_complete_input_never_reports_ready_and_stops_without_more_pulls(
+    fake_input, bad_sample
+):
+    track = fake_input.track
+    outcomes = []
+    track.set_on_capture_ready(lambda: outcomes.append("active"))
+    track.set_on_capture_error(lambda: outcomes.append("failed"))
+    await track.start_capture()
+    monitor = track._capture_monitor
+    fake_input.data[0] = bad_sample
+    if bad_sample == b"xx":
+        # One valid sample cannot fill an outgoing frame by itself.
+        chunks = iter((bad_sample, None))
+        track._pull_sample_blocking = lambda *_: next(chunks, None)
+    assert not any(bytes((await track.recv()).planes[0]))
+    assert outcomes == []
+    fake_input.now[0] += ring_media.MIC_START_TIMEOUT
+    await asyncio.wait_for(monitor, 0.5)
+    assert outcomes == ["failed"]
+    assert not track._active and not track._pending_pcm
+    assert fake_input.states == [ring_media.Gst.State.PLAYING, ring_media.Gst.State.NULL]
+
+
+@pytest.mark.asyncio
+async def test_quiet_input_activates_talk_once_and_stall_releases_capture(monkeypatch, fake_input):
+    outcomes = []
+    monkeypatch.setattr(live_stream.GLib, "idle_add", lambda callback: callback())
+
+    async def activate(*_):
+        pass
+
+    monkeypatch.setattr(live_stream, "activate_ring_camera_speaker", activate)
+    device = SimpleNamespace(id=1)
+    client = grant(object(), device)
+    track = fake_input.track
+    resources = _StreamResources(
+        token=1,
+        device=device,
+        client=client,
+        session_id="fake",
+        mic_track=track,
+        connected=True,
+        talkback_generation=1,
+        talkback_requested=True,
+        talkback_callback=outcomes.append,
+        privacy_lease=client.camera_privacy.acquire(device, "live"),
+    )
+    view = LiveStreamView.__new__(LiveStreamView)
+    view._resources, view._stream_token, view._closing = resources, 1, False
+    view._talkback_outcome(resources, 1, "starting")
+    await view._async_start_talking(resources, 1)
+    assert not any(bytes((await track.recv()).planes[0]))
+    assert outcomes == ["starting"]
+    fake_input.data[0] = bytes(ring_media.MIC_FRAME_BYTES)
+    for _ in range(4):
+        fake_input.now[0] += ring_media.MIC_STALL_TIMEOUT / 2
+        assert not any(bytes((await track.recv()).planes[0]))
+    assert outcomes == ["starting", "active"]
+    fake_input.data[0] = None
+    fake_input.now[0] += ring_media.MIC_STALL_TIMEOUT
+    await track.recv()
+    assert outcomes == ["starting", "active", "failed"]
+    assert not resources.talkback_requested and track._mic_pipeline is None
+    assert fake_input.states[-1] == ring_media.Gst.State.NULL
+
+    # A new hold can capture again. No input is restarted automatically.
+    fake_input.data[0] = b"ab" * ring_media.MIC_SAMPLES
+    resources.talkback_generation = 2
+    resources.talkback_requested = True
+    await view._async_start_talking(resources, 2)
+    assert bytes((await track.recv()).planes[0]) == fake_input.data[0]
+    assert outcomes[-1] == "active"
+    await track.stop_capture()
+
+
 @pytest.mark.asyncio
 async def test_late_capture_error_stops_pipeline_and_reports_once(monkeypatch):
     messages = []
@@ -199,4 +293,4 @@ def test_talk_control_tracks_capture_until_release_and_drops_late_callbacks(monk
         callbacks[-1]("active")
     assert len(callbacks) == 2 and calls == ["stop", "stop"]
     assert states == ["starting", "active", "stopped", "starting", "stopped"]
-    assert messages == ["Microphone unavailable. Check your input device."]
+    assert messages == ["Microphone off. Check your input device, then hold to retry."]

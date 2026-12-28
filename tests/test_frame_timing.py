@@ -1,3 +1,4 @@
+import asyncio
 from fractions import Fraction
 from types import SimpleNamespace
 
@@ -90,6 +91,8 @@ async def test_actual_receivers_preserve_source_intervals(monkeypatch, audio):
 
     class Track:
         async def recv(self):
+            # Deliver one frame per loop turn to model regular playback.
+            await asyncio.sleep(0)
             if not frames:
                 raise MediaStreamError
             return frames.pop(0)

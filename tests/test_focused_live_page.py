@@ -6,7 +6,59 @@ from types import SimpleNamespace
 import pytest
 
 from halo_gtk.focused_live_page import FocusedLivePage
+from halo_gtk.live_sessions import LiveStreamSession, StreamLimitExceeded, StreamState
 from tests.privacy_helpers import grant_current
+
+
+class Control:
+    sensitive = False
+    visible = False
+    label = ""
+
+    def set_sensitive(self, value):
+        self.sensitive = value
+
+    def set_visible(self, value):
+        self.visible = value
+
+    def set_label(self, value):
+        self.label = value
+
+
+def focus(device, encode):
+    page = FocusedLivePage.__new__(FocusedLivePage)
+    paintable = SimpleNamespace(get_intrinsic_width=lambda: 640, get_intrinsic_height=lambda: 360)
+    page._device = device
+    page._session = LiveStreamSession(
+        device=device,
+        view=SimpleNamespace(
+            get_current_frame_png=encode,
+            get_paintable=lambda: paintable,
+            has_current_frame=lambda: True,
+        ),
+        state=StreamState.ACTIVE,
+    )
+    page._video_view = SimpleNamespace(source_viewport=lambda *_: (160, 90, 480, 270))
+    page._view_generation = 1
+    page._screenshot_pending = False
+    page._stream_start_error = None
+    page._zoom = 1.0
+    page._volume = 0.0
+    page._intercom_supported = False
+    page._max_streams = 1
+    page._live_ready_source_id = None
+    page._stop_talking = page._apply_zoom = lambda: None
+    for control in (
+        "play_btn",
+        "stop_btn",
+        "volume_btn",
+        "volume_scale",
+        "mic_btn",
+        "screenshot_btn",
+        "stream_status_label",
+    ):
+        setattr(page, "_" + control, Control())
+    return page
 
 
 def test_focused_still_passes_cancel_token_and_skips_fallback(monkeypatch):
@@ -76,15 +128,8 @@ def test_screenshot_distinguishes_save_and_folder_failures(monkeypatch, tmp_path
         focused_live_page.threading, "Thread", lambda *, target, **_: SimpleNamespace(start=target)
     )
     monkeypatch.setattr(focused_live_page.GLib, "idle_add", lambda callback, *args: callback(*args))
-    page = SimpleNamespace(
-        _zoom=1.0,
-        _view_generation=1,
-        _screenshot_pending=False,
-        _session=SimpleNamespace(get_current_frame_png=lambda viewport: b"png"),
-        _video_view=SimpleNamespace(zoomed_frame_png=lambda _: None),
-        _device=SimpleNamespace(id=1),
-        get_root=lambda: SimpleNamespace(show_toast=messages.append),
-    )
+    page = focus(SimpleNamespace(id=1), lambda _: b"png")
+    page.get_root = lambda: SimpleNamespace(show_toast=messages.append)
     grant_current(monkeypatch, page._device)
     FocusedLivePage._on_screenshot(page)
     if failure == "write":
@@ -104,12 +149,11 @@ def test_stop_talking_releases_the_held_control():
 def test_failed_session_stops_live_frame_poll():
     sensitivity = []
     talkback = []
-    page = SimpleNamespace(
-        _session=SimpleNamespace(state="failed"),
-        _live_ready_source_id=42,
-        _stop_talking=lambda: talkback.append("stop"),
-        _set_controls_sensitive=sensitivity.append,
-    )
+    page = focus(SimpleNamespace(id=1), None)
+    page._session.state = StreamState.FAILED
+    page._live_ready_source_id = 42
+    page._stop_talking = lambda: talkback.append("stop")
+    page._set_controls_sensitive = sensitivity.append
 
     result = FocusedLivePage._promote_live_when_ready(page)
 
@@ -117,6 +161,7 @@ def test_failed_session_stops_live_frame_poll():
     assert page._live_ready_source_id is None
     assert talkback == ["stop"]
     assert sensitivity == [False]
+    assert "retry" in page._stream_status_label.label
 
 
 def test_leaving_rejects_a_delayed_still_for_the_previous_camera(monkeypatch):
@@ -187,15 +232,113 @@ def test_revocation_during_screenshot_write_discards_private_staging(monkeypatch
         focused_live_page.threading, "Thread", lambda *, target, **_: SimpleNamespace(start=target)
     )
     monkeypatch.setattr(focused_live_page.GLib, "idle_add", lambda fn, *args: fn(*args))
-    page = SimpleNamespace(
-        _zoom=1.0,
-        _screenshot_pending=False,
-        _view_generation=1,
-        _device=device,
-        _session=SimpleNamespace(get_current_frame_png=lambda _: b"private"),
-    )
+    page = focus(device, lambda _: b"private")
     FocusedLivePage._on_screenshot(page)
     assert list(tmp_path.iterdir()) == [] and not page._screenshot_pending
+    assert not page._screenshot_btn.sensitive
+
+
+def test_zoomed_screenshot_waits_for_live_frame_and_valid_paintable(monkeypatch):
+    from halo_gtk import focused_live_page
+
+    page = focus(SimpleNamespace(id=1), lambda _: pytest.fail("premature encode"))
+    lease = grant_current(monkeypatch, page._device)
+    page._zoom = 2.0
+    session = page._session
+    shown = []
+    page._show_session_paintable = lambda: shown.append(True)
+    session.state = StreamState.WAITING
+    session.view.get_paintable = lambda: None
+    page._update_stream_controls()
+    assert "Waiting" in page._stream_status_label.label
+    assert not page._screenshot_btn.sensitive and page._stop_btn.sensitive
+    page._on_screenshot()
+    assert page._promote_live_when_ready()
+    session.state = StreamState.ACTIVE
+    page._on_screenshot()
+    assert page._promote_live_when_ready() and not page._screenshot_btn.sensitive
+    session.view.get_paintable = lambda: SimpleNamespace(
+        get_intrinsic_width=lambda: 640, get_intrinsic_height=lambda: 0
+    )
+    page._on_screenshot()
+    assert page._promote_live_when_ready() and not page._screenshot_btn.sensitive
+    session.view.get_paintable = lambda: SimpleNamespace(
+        get_intrinsic_width=lambda: 640, get_intrinsic_height=lambda: 360
+    )
+    session.view.has_current_frame = lambda: False
+    page._on_screenshot()
+    assert page._promote_live_when_ready() and not shown
+    session.view.has_current_frame = lambda: True
+    assert not page._promote_live_when_ready() and shown == [True]
+    assert page._screenshot_btn.sensitive and not page._stream_status_label.visible
+    monkeypatch.setattr(focused_live_page.threading, "Thread", lambda **_: pytest.fail("revoked"))
+    lease.policy.invalidate()
+    page._on_screenshot()
+    assert not page._screenshot_btn.sensitive
+
+
+@pytest.mark.parametrize("when", ["before", "queued", "staged", "visible"])
+def test_zoomed_screenshot_requires_same_running_session_through_publish(
+    monkeypatch, tmp_path, when
+):
+    from halo_gtk import focused_live_page
+
+    captures, jobs, messages = [], [], []
+    page = focus(SimpleNamespace(id=1), lambda viewport: captures.append(viewport) or b"png")
+    grant_current(monkeypatch, page._device)
+    page._zoom = 2.0
+    page.get_root = lambda: SimpleNamespace(show_toast=messages.append)
+    monkeypatch.setattr(focused_live_page.media_paths, "snapshot_dir", lambda _: tmp_path)
+    monkeypatch.setattr(focused_live_page.media_paths, "should_open_after_save", lambda: False)
+    monkeypatch.setattr(
+        focused_live_page.threading,
+        "Thread",
+        lambda *, target, **_: SimpleNamespace(start=lambda: jobs.append(target)),
+    )
+    monkeypatch.setattr(focused_live_page.GLib, "idle_add", lambda callback, *args: callback(*args))
+
+    def write(file, payload):
+        file.write(payload)
+        if when == "staged":
+            page._session.state = StreamState.STOPPED
+
+    monkeypatch.setattr(focused_live_page.media_paths, "_write_all", write)
+    if when == "before":
+        page._session.state = StreamState.STOPPED
+    page._on_screenshot()
+    assert not page._screenshot_btn.sensitive
+    if when == "queued":
+        page._session = None
+    if when != "before":
+        jobs.pop()()
+    assert not jobs and not page._screenshot_pending
+    assert captures == ([(0.25, 0.25, 0.75, 0.75)] if when in {"staged", "visible"} else [])
+    assert len(list(tmp_path.iterdir())) == int(when == "visible")
+    assert messages == (["Screenshot saved"] if when == "visible" else [])
+
+
+@pytest.mark.parametrize("error", [StreamLimitExceeded, RuntimeError])
+def test_focused_refusal_explains_retry_until_play_succeeds(monkeypatch, error):
+    from halo_gtk import focused_live_page
+
+    page = focus(SimpleNamespace(id=1), None)
+    grant_current(monkeypatch, page._device)
+    session, page._session = page._session, None
+
+    def refuse(*_, **__):
+        raise error
+
+    manager = SimpleNamespace(acquire=refuse)
+    monkeypatch.setattr(focused_live_page, "get_live_session_manager", lambda: manager)
+    page._start_session()
+    page._update_stream_controls()
+    assert "retry" in page._stream_status_label.label and page._stream_status_label.visible
+    assert ("limit" in page._stream_status_label.label) == (error is StreamLimitExceeded)
+    assert page._play_btn.sensitive and not page._screenshot_btn.sensitive
+    manager.acquire = lambda *_, **__: session
+    page._show_session_paintable = lambda: None
+    page._on_play()
+    assert not page._stream_status_label.visible and page._screenshot_btn.sensitive
 
 
 @pytest.mark.parametrize("keep_others", [True, False])
@@ -240,6 +383,7 @@ def test_explicit_stop_retires_wall_owner_but_back_reuses_stream(monkeypatch, ke
     page._view_generation = 1
     page._still_privacy_lease = None
     page._set_controls_sensitive = lambda _: None
+    page._stream_status_label = Control()
     page._clear_video_box = page._cancel_live_ready_poll = lambda: None
     page._stop_talking = lambda: stopped.append(True)
     page._monitoring_status = SimpleNamespace(set_label=lambda _: None, set_visible=lambda _: None)

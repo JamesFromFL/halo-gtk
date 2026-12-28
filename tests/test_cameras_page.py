@@ -8,6 +8,7 @@ import pytest
 from PIL import Image
 from ring_doorbell.const import PUSH_ACTION_DING
 
+from halo_gtk.camera_privacy import CameraPreview
 from halo_gtk.cameras_page import (
     CamerasPage,
     CameraTile,
@@ -126,7 +127,7 @@ def test_preview_age_describes_local_load_time(monkeypatch):
         _snapshot_loaded_at=100.0,
         _timer_label=SimpleNamespace(get_visible=lambda: True, set_label=labels.append),
     )
-    monkeypatch.setattr(cameras_page.time, "monotonic", lambda: 170.0)
+    monkeypatch.setattr(cameras_page.camera_privacy, "privacy_time", lambda: 170.0)
 
     CameraTile._update_timer(tile)
 
@@ -472,8 +473,8 @@ def test_event_refresh_keeps_the_preview_sharp(monkeypatch, monitoring):
     page = CamerasPage.__new__(CamerasPage)
     page._show_monitoring_controls = monitoring
     captured = {}
-    page._set_card_snapshot = lambda device_id, data, generation=None, lease=None, obscured=None: (
-        captured.update({"device_id": device_id, "data": data, "obscured": obscured})
+    page._set_card_snapshot = lambda device_id, preview, generation=None, obscured=None: (
+        captured.update({"device_id": device_id, "data": preview.data, "obscured": obscured})
     )
     monkeypatch.setattr(cameras_page, "_apply_preview_blur", lambda _: b"blurred derivative")
     device = SimpleNamespace(id=12, name="Front Door", motion_detection=True)
@@ -498,15 +499,15 @@ def test_stale_snapshot_generation_does_not_update_cache(monkeypatch):
     page = CamerasPage.__new__(CamerasPage)
     page._snapshot_generation = 2
     page._snapshot_cache = {}
-    page._snapshot_cache_leases = {}
     page._cards = {}
     lease = grant_current(monkeypatch, SimpleNamespace(id=12))
 
-    page._set_card_snapshot(12, b"old", generation=1)
+    page._set_card_snapshot(12, CameraPreview(b"old", lease), generation=1)
     assert page._snapshot_cache == {}
 
-    page._set_card_snapshot(12, b"new", generation=2, lease=lease)
-    assert page._snapshot_cache == {12: b"new"}
+    preview = CameraPreview(b"new", lease)
+    page._set_card_snapshot(12, preview, generation=2)
+    assert page._snapshot_cache == {12: preview}
 
 
 def test_stale_snapshot_finish_does_not_clear_current_inflight():
@@ -615,7 +616,7 @@ def test_cancelled_preview_does_not_start_fallback_or_update_a_card(monkeypatch)
     monkeypatch.setattr(cameras_page, "get_client", lambda: client)
     page = CamerasPage.__new__(CamerasPage)
     page._show_monitoring_controls = True
-    page._queue_card_snapshot_update = lambda *_args: calls.append("update")
+    page._set_card_snapshot = lambda *_args: calls.append("update")
     device = SimpleNamespace(id=1, name="fixture")
     grant_current(monkeypatch, device, client)
     page._load_snapshot(device, cancel_event=cancelled)
@@ -680,3 +681,30 @@ def test_camera_layout_arrow_keys_move_focused_camera_one_visible_position():
     assert CameraTile._on_key_pressed(tile, None, Gdk.KEY_Left, 0, 0)
     assert CameraTile._on_key_pressed(tile, None, Gdk.KEY_Right, 0, 0)
     assert moved == [(7, 1), (7, 9)] and focused == [7, 7]
+
+
+def test_obscured_preview_is_downsampled_before_blur_and_suppresses_detail():
+    image = Image.new("RGB", (1280, 720), color="white")
+    for x in range(0, image.width, 8):
+        image.paste("black", (x, 0, x + 4, image.height))
+    data = io.BytesIO()
+    image.save(data, "PNG")
+    with Image.open(io.BytesIO(_apply_preview_blur(data.getvalue()))) as fallback:
+        assert fallback.size == (320, 180)
+        low, high = fallback.crop((16, 0, 304, 180)).convert("L").getextrema()
+        assert high - low < 10
+        assert high <= 110
+
+
+@pytest.mark.parametrize("origin", ["cache", "history"])
+def test_repeated_fallback_retains_receipt_time(monkeypatch, origin):
+    page = CamerasPage.__new__(CamerasPage)
+    page._snapshot_cache = {}
+    page._cards = {}
+    lease = grant_current(monkeypatch, SimpleNamespace(id=12))
+    page._set_card_snapshot(12, CameraPreview(b"same", lease, 70.0))
+    page._set_card_snapshot(12, CameraPreview(b"same", lease, 140.0, origin))
+    assert page._snapshot_cache[12].received_at == 70.0
+    assert page._snapshot_cache[12].origin == origin
+    page._set_card_snapshot(12, CameraPreview(b"different", lease, 155.0, origin))
+    assert page._snapshot_cache[12].received_at == 155.0

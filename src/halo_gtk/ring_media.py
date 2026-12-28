@@ -21,6 +21,8 @@ from importlib import metadata as importlib_metadata
 
 import gi
 
+from halo_gtk.camera_privacy import privacy_time
+
 gi.require_version("Gst", "1.0")
 
 from aiortc.mediastreams import AudioStreamTrack, MediaStreamError  # noqa: E402
@@ -325,6 +327,8 @@ MIC_SAMPLES = 960  # 20 ms at 48 kHz — matches aiortc's AUDIO_PTIME
 MIC_PULL_TIMEOUT_NS = 20 * Gst.MSECOND
 MIC_FRAME_BYTES = MIC_SAMPLES * 2  # mono S16LE
 MIC_BUFFER_BYTES = 4 * MIC_FRAME_BYTES
+MIC_START_TIMEOUT = 3.0
+MIC_STALL_TIMEOUT = 1.5
 
 
 def gst_push_succeeded(result) -> bool:
@@ -418,7 +422,13 @@ class MicrophoneTrack(AudioStreamTrack):
         self._start: float | None = None
         self._timestamp: int = 0
         self._capture_monitor: asyncio.Task | None = None
+        self._capture_deadline: float | None = None
+        self._on_capture_ready = None
         self._on_capture_error = None
+
+    def set_on_capture_ready(self, callback) -> None:
+        """Observe the first complete frame from the input, including quiet PCM."""
+        self._on_capture_ready = callback
 
     def set_on_capture_error(self, callback) -> None:
         """Observe lost local capture on the track's owning asyncio loop."""
@@ -451,20 +461,30 @@ class MicrophoneTrack(AudioStreamTrack):
         self._mic_pipeline = pipeline
         self._mic_appsink = appsink
         self._active = True
+        self._capture_deadline = privacy_time() + MIC_START_TIMEOUT
         self._capture_monitor = asyncio.create_task(self._watch_capture(pipeline))
-        _log.debug("Microphone capture started")
+        _log.debug("Waiting for microphone input")
+
+    def _capture_expired(self) -> bool:
+        return self._capture_deadline is not None and privacy_time() >= self._capture_deadline
+
+    async def _capture_failed(self) -> None:
+        callback = self._on_capture_error
+        await self.stop_capture()
+        if callback is not None:
+            callback()
 
     async def _watch_capture(self, pipeline) -> None:
         """Poll without blocking or attaching a watch to GTK's other thread."""
         try:
             bus = pipeline.get_bus()
             while self._mic_pipeline is pipeline and self._active:
-                message = bus.timed_pop_filtered(0, Gst.MessageType.ERROR | Gst.MessageType.EOS)
-                if message is not None:
-                    callback = self._on_capture_error
+                if not self._capture_allowed():
                     await self.stop_capture()
-                    if callback is not None:
-                        callback()
+                    return
+                message = bus.timed_pop_filtered(0, Gst.MessageType.ERROR | Gst.MessageType.EOS)
+                if message is not None or self._capture_expired():
+                    await self._capture_failed()
                     return
                 await asyncio.sleep(0.1)
         except asyncio.CancelledError:
@@ -472,14 +492,13 @@ class MicrophoneTrack(AudioStreamTrack):
         except Exception:
             # Failure to observe capture is itself a failure, not an on state.
             if self._mic_pipeline is pipeline:
-                callback = self._on_capture_error
-                await self.stop_capture()
-                if callback is not None:
-                    callback()
+                await self._capture_failed()
 
     async def stop_capture(self) -> None:
         """Stop mic capture and revert to silence."""
         self._active = False
+        self._capture_deadline = None
+        self._on_capture_ready = self._on_capture_error = None
         self._pending_pcm.clear()
         pipeline = self._mic_pipeline
         self._mic_pipeline = None
@@ -548,12 +567,15 @@ class MicrophoneTrack(AudioStreamTrack):
                         or not self._capture_allowed()
                     ):
                         break
-                    if not raw:
+                    if not raw or len(raw) % 2:
                         break
-                    self._pending_pcm.extend(raw[: len(raw) // 2 * 2])
+                    self._pending_pcm.extend(raw)
                     if len(self._pending_pcm) > MIC_BUFFER_BYTES:
                         del self._pending_pcm[:-MIC_BUFFER_BYTES]
-                if (
+                if self._mic_appsink is appsink and self._capture_expired():
+                    # A late buffer after suspend must not resurrect expired input.
+                    await self._capture_failed()
+                elif (
                     self._mic_appsink is appsink
                     and self._active
                     and self.readyState == "live"
@@ -562,14 +584,15 @@ class MicrophoneTrack(AudioStreamTrack):
                 ):
                     frame.planes[0].update(bytes(self._pending_pcm[:MIC_FRAME_BYTES]))
                     del self._pending_pcm[:MIC_FRAME_BYTES]
+                    self._capture_deadline = privacy_time() + MIC_STALL_TIMEOUT
+                    callback, self._on_capture_ready = self._on_capture_ready, None
+                    if callback is not None:
+                        callback()
                     return frame
             except Exception as exc:  # noqa: BLE001
                 _log.debug("Mic pull error: %s", exc)
                 if self._mic_appsink is appsink and self._active:
-                    callback = self._on_capture_error
-                    await self.stop_capture()
-                    if callback is not None:
-                        callback()
+                    await self._capture_failed()
 
         if not self._capture_allowed():
             self._pending_pcm.clear()

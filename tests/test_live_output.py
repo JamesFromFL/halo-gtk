@@ -8,9 +8,19 @@ from halo_gtk.live_stream import LiveStreamView
 
 def test_readiness_uses_frame_state_without_encoding():
     calls = []
-    session = SimpleNamespace(state="active", has_current_frame=lambda: True)
+    session = SimpleNamespace(
+        device=object(),
+        state="active",
+        active=True,
+        has_current_frame=lambda: True,
+        get_paintable=lambda: SimpleNamespace(
+            get_intrinsic_width=lambda: 640, get_intrinsic_height=lambda: 360
+        ),
+    )
     page = SimpleNamespace(
         _session=session,
+        _device=session.device,
+        _update_stream_controls=lambda: None,
         _show_session_paintable=lambda: calls.append("shown"),
         _live_ready_source_id=9,
     )

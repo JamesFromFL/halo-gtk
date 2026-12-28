@@ -55,3 +55,52 @@ async def test_malformed_unrelated_device_cannot_withhold_denial():
     )
     assert not privacy.valid(previous)
     assert privacy.view(device).reason == "live_disabled"
+
+
+@pytest.mark.asyncio
+async def test_unrelated_membership_keeps_camera_streams_but_rechecks_permissions():
+    privacy, observe = adapter()
+    row = dict(camera(False), device_id="front-unit")
+    (original,) = await observe({"doorbots": [row]})
+    stream = original._webrtc_streams["live"] = object()
+    chime = {"id": 90, "kind": "chime_v2"}
+    lease = privacy.acquire(original, "live")
+    devices = await observe({"doorbots": [row], "chimes": [chime]})
+    current = next(device for device in devices if device.id == original.id)
+    assert current is original
+    assert current._webrtc_streams["live"] is stream
+    assert privacy.valid(lease)
+
+    denied = dict(camera(True), device_id="front-unit")
+    (current,) = await observe({"doorbots": [denied]})
+    assert current is original
+    assert not privacy.valid(lease)
+    assert privacy.acquire(current, "live") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        {"device_id": "other-unit"},
+        {"kind": "doorbell_v4"},
+        {"hardware_id": "changed"},
+    ],
+)
+async def test_same_api_id_replacement_cannot_inherit_grants_or_sessions(replacement):
+    privacy, observe = adapter()
+    row = dict(camera(False), device_id="front-unit")
+    (original,) = await observe({"doorbots": [row]})
+    original._webrtc_streams["live"] = object()
+    lease = privacy.acquire(original, "live")
+    row.update(replacement)
+    (current,) = await observe({"doorbots": [row]})
+    assert current is not original
+    assert not current._webrtc_streams
+    assert not privacy.valid(lease)
+    assert privacy.acquire(original, "live") is None
+    replacement_lease = privacy.acquire(current, "live")
+    assert replacement_lease
+    assert await observe({"doorbots": []}) == []
+    assert not privacy.valid(replacement_lease)
+    assert privacy.acquire_for_id(22, "live") is None

@@ -271,22 +271,22 @@ def test_cache_and_queued_gtk_result_cannot_survive_privacy_revocation(monkeypat
 
     device = camera()
     lease = grant_current(monkeypatch, device)
-    cache, leases = {}, {}
+    cache = {}
     page = SimpleNamespace(
         _snapshot_generation=1,
         _snapshot_cache=cache,
-        _snapshot_cache_leases=leases,
         _obscured_previews={},
         _devices=[device],
         _cards={},
     )
-    CamerasPage._set_card_snapshot(page, 1, b"private image", generation=1, lease=lease)
-    assert cache == {1: b"private image"}
+    preview = camera_privacy.CameraPreview(b"private image", lease)
+    CamerasPage._set_card_snapshot(page, 1, preview, generation=1)
+    assert cache == {1: preview}
     lease.policy.invalidate()
     CamerasPage._refresh_camera_privacy(page)
-    assert cache == leases == {}
+    assert cache == {}
     observe(lease.policy, device)
-    CamerasPage._set_card_snapshot(page, 1, b"late image", generation=1, lease=lease)
+    CamerasPage._set_card_snapshot(page, 1, preview, generation=1)
     assert cache == {}
 
 

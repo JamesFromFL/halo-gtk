@@ -83,7 +83,7 @@ from halo_gtk.intercom_client import IntercomClientState
 from halo_gtk.light_groups_client import LightGroupsClientState
 from halo_gtk.lighting_actions import LightingActions
 from halo_gtk.local_alarm_history import LocalAlarmHistory, LocalHistoryError
-from halo_gtk.preview import PreviewManager
+from halo_gtk.preview import CachedSnapshot, PreviewManager
 from halo_gtk.ring_events import camera_event, event_field
 from halo_gtk.secret_store import (
     clear_ring_account_email,
@@ -318,44 +318,26 @@ def _install_serialized_auth_refresh(auth) -> None:
 
 
 def _install_device_inventory_refresh(ring) -> None:
-    """Invalidate the pinned SDK's collection when devices are added or removed.
-
-    ring-doorbell refreshes devices_data but retains its old RingDevices cache.
-    Invalidate immediately after inventory refresh so its subsequent group
-    discovery also sees the current devices. Normal state refreshes preserve
-    identity, and active streams retain their own original device references.
-    """
+    """Reconcile the pinned SDK collection before each group discovery."""
     if getattr(ring, "_halo_inventory_refresh_installed", False):
         return
     update_devices = getattr(ring, "async_update_devices", None)
     if not callable(update_devices) or not hasattr(ring, "_devices"):
         return
-    families = {"doorbots", "authorized_doorbots", "stickup_cams", "chimes", "other"}
-
-    def inventory_signature():
-        return frozenset(
-            (family, device_id, attrs.get("kind"))
-            for family, devices in ring.devices_data.items()
-            if family in families
-            for device_id, attrs in devices.items()
-        )
 
     async def refresh_devices():
         from ring_doorbell.const import DEVICES_ENDPOINT as SDK_DEVICES_ENDPOINT
 
         # Keep the original hub rows. SDK indexing by ID loses malformed
         # collections and can silently collapse two rows with the same ID.
-        previous = inventory_signature()
         response = await ring.async_query(SDK_DEVICES_ENDPOINT)
         raw = response.json()
         ring._halo_alarm_hubs = {
             family: raw[family] for family in _ALARM_HUB_FAMILIES if family in raw
         }
-        from halo_gtk.inventory import index_inventory
+        from halo_gtk.inventory import reconcile_inventory
 
-        ring.devices_data = index_inventory(raw)
-        if inventory_signature() != previous:
-            ring._devices = None
+        reconcile_inventory(ring, raw)
 
     ring.async_update_devices = refresh_devices
     ring._halo_inventory_refresh_installed = True
@@ -2587,7 +2569,7 @@ class RingClient:
                 self._ring.auth, SNAPSHOT_ENDPOINT.format(device_id)
             )
             image = await self._preview.normalize_image(data)
-            return image if self._preview_is_current() else None
+            return CachedSnapshot(image) if image and self._preview_is_current() else None
         except Exception as exc:
             label = device_name or str(device_id)
             _log.debug("Cached snapshot fetch failed for %s: %s", label, exc)

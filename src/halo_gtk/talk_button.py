@@ -94,7 +94,7 @@ class HoldToTalkButton(Gtk.Button):
             else:
                 button._show_state(state)
             if state == "failed":
-                show_toast(button, "Microphone unavailable. Check your input device.")
+                show_toast(button, "Microphone off. Check your input device, then hold to retry.")
 
         try:
             session.start_talking(on_state_changed=changed)
@@ -123,9 +123,11 @@ class HoldToTalkButton(Gtk.Button):
             self.remove_css_class("destructive-action")
         if self._compact:
             self.set_icon_name(
-                "audio-input-microphone-symbolic"
-                if state == "active"
-                else "microphone-disabled-symbolic"
+                {
+                    "starting": "content-loading-symbolic",
+                    "active": "audio-input-microphone-symbolic",
+                    "stopped": "microphone-disabled-symbolic",
+                }[state]
             )
         else:
             self.set_label(text)

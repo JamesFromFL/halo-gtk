@@ -104,7 +104,6 @@ def test_clear_wall_previews_drops_blur_and_rejects_queued_result():
     page._snapshot_cancel_event = cancel = threading.Event()
     page._snapshot_generation = 4
     page._snapshot_cache = {1: b"clear"}
-    page._snapshot_cache_leases = {1: object()}
     page._obscured_previews = {1: object()}
     page._snapshot_inflight_generations = {1: 4}
     page._snapshot_pending_events = {1: object()}

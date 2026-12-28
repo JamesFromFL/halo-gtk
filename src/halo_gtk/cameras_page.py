@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import logging
 import threading
-import time
 
 import gi
 
@@ -27,6 +26,7 @@ from halo_gtk.live_sessions import (  # noqa: E402
 from halo_gtk.log_redaction import redact_text  # noqa: E402
 from halo_gtk.network_status import camera_network_status  # noqa: E402
 from halo_gtk.power_status import camera_power_status  # noqa: E402
+from halo_gtk.preview import CachedSnapshot  # noqa: E402
 from halo_gtk.ring_client import get_client  # noqa: E402
 from halo_gtk.ring_events import normalized_event_kind  # noqa: E402
 from halo_gtk.ring_media import supports_ring_camera_intercom  # noqa: E402
@@ -106,7 +106,10 @@ def _apply_preview_blur(png_bytes: bytes) -> bytes | None:
     try:
         from PIL import Image, ImageEnhance, ImageFilter
 
-        img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+        with Image.open(io.BytesIO(png_bytes)) as source:
+            # Blur at thumbnail scale. Only the sharp preview needs full resolution.
+            source.thumbnail((320, 180), Image.Resampling.BILINEAR, reducing_gap=2)
+            img = source.convert("RGB")
         radius = _preview_blur_radius(*img.size)
         for _ in range(_PREVIEW_BLUR_PASSES):
             img = img.filter(ImageFilter.GaussianBlur(radius=radius))
@@ -209,9 +212,11 @@ class AspectBox(Gtk.Widget):
         self._h_ratio = max(h_ratio, 0.01)
         self.queue_resize()
 
-    def set_paintable(self, paintable) -> None:
+    def set_paintable(self, paintable, description: str | None = None) -> None:
         if self._picture is not None:
             self._picture.set_paintable(paintable)
+            self._picture.set_alternative_text(description)
+            self._picture.set_tooltip_text(description)
 
 
 # ---------------------------------------------------------------------------
@@ -295,10 +300,6 @@ class CameraTile(Gtk.Frame):
             margin_top=12,
             ellipsize=Pango.EllipsizeMode.END,
             visible=False,
-        )
-        self._timer_label.set_tooltip_text(
-            "Time since this preview was loaded into Halo. "
-            "The image may have been captured earlier."
         )
         self._timer_label.get_style_context().add_provider(
             _get_timer_css_provider(), Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
@@ -542,7 +543,7 @@ class CameraTile(Gtk.Frame):
             if fallback is None or fallback is not self._displayed_obscured:
                 self.clear_snapshot()
                 if fallback is not None:
-                    self.set_snapshot(fallback)
+                    self.set_snapshot(fallback, origin="obscured")
                     self._displayed_obscured = fallback
         elif self._displayed_obscured is not None:
             self.clear_snapshot()
@@ -553,8 +554,17 @@ class CameraTile(Gtk.Frame):
                 self.stop_talking()
             self._set_stream_controls_sensitive(self._live_active)
 
-    def set_snapshot(self, png_bytes: bytes) -> None:
+    def set_snapshot(
+        self, png_bytes: bytes, *, received_at: float | None = None, origin: str = "snapshot"
+    ) -> None:
         """Update the thumbnail from raw PNG bytes (GTK main thread)."""
+        description = {
+            "obscured": "Motion disabled. Blurred earlier preview.",
+            "history": "Earlier Ring event. Capture time may be much older.",
+            "event": "Ring event preview. The image may have been captured earlier.",
+            "cache": "Cached Ring image. Capture time is unknown.",
+            "snapshot": "Camera snapshot.",
+        }[origin]
         loaded = False
         try:
             loader = GdkPixbuf.PixbufLoader()
@@ -566,16 +576,21 @@ class CameraTile(Gtk.Frame):
                 # on the GTK main thread.
                 self._native_w = pixbuf.get_width()
                 self._native_h = pixbuf.get_height()
-                self.aspect_box.set_paintable(Gdk.Texture.new_for_pixbuf(pixbuf))
+                self.aspect_box.set_paintable(Gdk.Texture.new_for_pixbuf(pixbuf), description)
                 self._displayed_obscured = None
                 loaded = True
         except Exception as exc:
             _log.debug("CameraTile.set_snapshot failed for %s: %s", self.device.name, exc)
 
-        if not self._show_snapshot_timer:
+        if not self._show_snapshot_timer or origin == "obscured":
             self._timer_label.set_visible(False)
         elif loaded:
-            self._snapshot_loaded_at = time.monotonic()
+            self._snapshot_loaded_at = (
+                camera_privacy.privacy_time() if received_at is None else received_at
+            )
+            self._timer_label.set_tooltip_text(
+                f"{description} Seconds since Halo received the image."
+            )
             self._timer_label.set_visible(True)
             self._update_timer()
 
@@ -589,7 +604,7 @@ class CameraTile(Gtk.Frame):
             return GLib.SOURCE_CONTINUE
         if not self._timer_label.get_visible():
             return GLib.SOURCE_CONTINUE
-        elapsed = max(0, int(time.monotonic() - self._snapshot_loaded_at))
+        elapsed = max(0, int(camera_privacy.privacy_time() - self._snapshot_loaded_at))
         self._timer_label.set_label(f"{elapsed}s")
         return GLib.SOURCE_CONTINUE
 
@@ -1014,9 +1029,8 @@ class CamerasPage(Gtk.Box):
         self._devices: list = []
         # device_id → GLib source_id for 30-second fallback refresh.
         self._refresh_timers: dict[int, int] = {}
-        # device_id → last good PNG bytes; survives grid rebuilds for cache-first display.
-        self._snapshot_cache: dict[int, bytes] = {}
-        self._snapshot_cache_leases: dict[int, camera_privacy.PrivacyLease] = {}
+        # Images, receipt times and permission leases must be retained and evicted together.
+        self._snapshot_cache: dict[int, camera_privacy.CameraPreview] = {}
         # Keep only an obscured copy across a motion setting change. The regular
         # preview and its lease still expire and are never reused after revocation.
         self._obscured_previews: dict[int, camera_privacy.CameraPreview] = {}
@@ -1027,6 +1041,7 @@ class CamerasPage(Gtk.Box):
         self._snapshot_restart_timer_ids: set[int] = set()
         self._snapshot_updates_active = False
         self._event_client = None
+        self._inventory_bound = False
         self._devices_request_generation = 0
         self._layout_editing = False
         self._monitoring_active = False
@@ -1050,13 +1065,27 @@ class CamerasPage(Gtk.Box):
         self._current_saved_layout_id: str | None = None
         self._current_layout_label = live_layouts.DEFAULT_LAYOUT_NAME
         self._build_ui()
-        self._privacy_watch = camera_privacy.PrivacyWatch(self._refresh_camera_privacy)
+        self._privacy_watch = camera_privacy.PrivacyWatch(self._on_camera_receipt)
+
+    def _on_camera_receipt(self) -> None:
+        """Reconcile the visible wall after an inventory change without restarting streams."""
+        client = self._event_client
+        if self._inventory_bound and client is not None and client is get_client():
+            cameras = [
+                device for device in client.all_devices if device.family in _SNAPSHOT_FAMILIES
+            ]
+            previous = {device.id: device for device in self._devices}
+            if len(cameras) != len(previous) or any(
+                previous.get(device.id) is not device for device in cameras
+            ):
+                self._populate_devices(cameras, reconcile=True)
+                return
+        self._refresh_camera_privacy()
 
     def _refresh_camera_privacy(self) -> None:
-        for device_id in tuple(self._snapshot_cache):
-            if not camera_privacy.lease_is_current(self._snapshot_cache_leases.get(device_id)):
+        for device_id, snapshot in tuple(self._snapshot_cache.items()):
+            if not camera_privacy.lease_is_current(snapshot.lease):
                 self._snapshot_cache.pop(device_id, None)
-                self._snapshot_cache_leases.pop(device_id, None)
                 tile = self._cards.get(device_id)
                 if tile is not None:
                     tile.clear_snapshot()
@@ -2164,7 +2193,7 @@ class CamerasPage(Gtk.Box):
             return
 
         self._activate_snapshot_updates(client)
-
+        self._inventory_bound = False
         self._devices_request_generation += 1
         generation = self._devices_request_generation
         self._status_page.set_title("Loading…")
@@ -2181,13 +2210,13 @@ class CamerasPage(Gtk.Box):
         ).start()
 
     def _show_signed_out_state(self) -> None:
+        self._inventory_bound = False
         self._devices_request_generation += 1
         self._layout_editing = False
         self._layout_btn.set_active(False)
         self._clear_grid()
         self._devices = []
         self._snapshot_cache.clear()
-        self._snapshot_cache_leases.clear()
         self._obscured_previews.clear()
         self._monitoring_active = False
         self._rebuild_live_camera_selection([])
@@ -2213,14 +2242,18 @@ class CamerasPage(Gtk.Box):
         except Exception as exc:
             GLib.idle_add(self._show_fetch_error, str(exc), generation)
 
-    def _populate_devices(self, devices: list, generation: int | None = None) -> bool:
+    def _populate_devices(
+        self, devices: list, generation: int | None = None, *, reconcile: bool = False
+    ) -> bool:
         if generation is not None and generation != self._devices_request_generation:
             return GLib.SOURCE_REMOVE
 
+        self._inventory_bound = True
         previous_selected_id = self._selected_device_id
-        self._clear_grid()
 
         if not devices:
+            self._clear_grid()
+            self._snapshot_cache.clear()
             self._status_page.set_title("No cameras found")
             self._status_page.set_description("No Ring cameras are linked to your account.")
             self._status_page.set_visible(True)
@@ -2244,7 +2277,17 @@ class CamerasPage(Gtk.Box):
         )
         self._devices = ordered
         visible_devices = self._visible_devices(ordered)
+        retained = {
+            device.id
+            for device in visible_devices
+            if reconcile and device.id in self._cards and self._cards[device.id].device is device
+        }
+        self._clear_grid(retained)
+        if reconcile:
+            self._monitoring_active = bool(self._active_monitoring_stream_ids)
         for device in visible_devices:
+            if device.id in retained:
+                continue
             tile = CameraTile(
                 device,
                 on_reorder=self._on_reorder,
@@ -2267,12 +2310,13 @@ class CamerasPage(Gtk.Box):
 
             cached = self._snapshot_cache.get(device.id)
             if cached is not None:
-                self._set_card_snapshot(
-                    device.id, cached, lease=self._snapshot_cache_leases.get(device.id)
-                )
+                self._set_card_snapshot(device.id, cached)
         self._refresh_camera_privacy()
         for device in visible_devices:
-            self._queue_snapshot_load(device, restart_timer=True)
+            if device.id in retained and device.id in self._snapshot_cache:
+                self._start_refresh_timer(device.id)
+            else:
+                self._queue_snapshot_load(device, restart_timer=True)
 
         self._order = [device.id for device in ordered]
         self._rebuild_grid()
@@ -2284,8 +2328,11 @@ class CamerasPage(Gtk.Box):
                 visible_devices[0],
             )
             self._select_monitoring_camera(selected, reveal=False)
-        if self._show_monitoring_controls and (
-            self._monitoring_active or _cfg.load().get("live_monitoring_autostart", False)
+        # A newly discovered or replaced camera must not inherit an active stream.
+        if (
+            not reconcile
+            and self._show_monitoring_controls
+            and (self._monitoring_active or _cfg.load().get("live_monitoring_autostart", False))
         ):
             if self._can_start_live_monitoring():
                 self._monitoring_active = True
@@ -2368,77 +2415,65 @@ class CamerasPage(Gtk.Box):
             kwargs = {"cancel_event": cancel_event} if cancel_event is not None else {}
             return getattr(client, method)(*args, **kwargs)
 
+        attempts = []
+        if event is not None:
+            attempts.append(("event", "event_preview_for_device", (device, event)))
+        attempts.append(("snapshot", "snapshot_for_device", (device,)))
         if self._show_monitoring_controls:
-            png_bytes: bytes | None = None
-            if event is not None:
-                try:
-                    png_bytes = fetch("event_preview_for_device", device, event)
-                except Exception as exc:
-                    _log.debug("Event preview fetch failed for %s: %s", device.name, exc)
+            attempts.append(("history", "last_event_frame_for_device", (device,)))
+
+        for origin, method, args in attempts:
+            if not camera_privacy.lease_is_current(lease):
+                return
             try:
-                if not png_bytes:
-                    png_bytes = fetch("snapshot_for_device", device)
+                image = fetch(method, *args)
             except Exception as exc:
-                _log.debug("Snapshot fetch failed for %s: %s", device.name, exc)
-            if not png_bytes:
-                png_bytes = fetch("last_event_frame_for_device", device)
+                _log.debug("Preview fetch failed for camera %s: %s", device.id, exc)
+                continue
             if cancel_event is not None and cancel_event.is_set():
                 return
-            if png_bytes:
-                preview = bytes(png_bytes)
-                self._queue_card_snapshot_update(
-                    device.id, preview, generation, lease, _apply_preview_blur(preview)
-                )
+            if not image:
+                continue
+            if isinstance(image, CachedSnapshot):
+                origin = "cache"
+            preview = camera_privacy.CameraPreview(bytes(image), lease, origin=origin)
+            obscured = _apply_preview_blur(preview.data) if self._show_monitoring_controls else None
+            GLib.idle_add(self._set_card_snapshot, device.id, preview, generation, obscured)
             return
-
-        png_bytes: bytes | None = None
-        try:
-            if event is not None:
-                png_bytes = fetch("event_preview_for_device", device, event)
-            if not png_bytes:
-                png_bytes = fetch("snapshot_for_device", device)
-        except Exception as exc:
-            _log.debug("Snapshot fetch failed for %s: %s", device.name, exc)
-
-        if cancel_event is not None and cancel_event.is_set():
-            return
-        if png_bytes:
-            self._queue_card_snapshot_update(device.id, bytes(png_bytes), generation, lease)
-        else:
-            _log.debug("No snapshot available for %s", device.name)
-
-    def _queue_card_snapshot_update(
-        self,
-        device_id: int,
-        png_bytes: bytes,
-        generation: int | None,
-        lease: camera_privacy.PrivacyLease,
-        obscured: bytes | None = None,
-    ) -> None:
-        GLib.idle_add(self._set_card_snapshot, device_id, png_bytes, generation, lease, obscured)
+        _log.debug("No snapshot available for camera %s", device.id)
 
     def _set_card_snapshot(
         self,
         device_id: int,
-        png_bytes: bytes,
+        preview: camera_privacy.CameraPreview,
         generation: int | None = None,
-        lease: camera_privacy.PrivacyLease | None = None,
         obscured: bytes | None = None,
     ) -> bool:
         if generation is not None and generation != self._snapshot_generation:
             return GLib.SOURCE_REMOVE
         tile = self._cards.get(device_id)
+        lease = preview.lease
         if not camera_privacy.lease_is_current(lease) or (
             tile is not None and lease.device is not tile.device
         ):
             return GLib.SOURCE_REMOVE
 
-        self._snapshot_cache[device_id] = png_bytes
-        self._snapshot_cache_leases[device_id] = lease
+        previous = self._snapshot_cache.get(device_id)
+        if (
+            preview.origin in {"cache", "history"}
+            and previous is not None
+            and previous.lease == lease
+            and previous.data == preview.data
+        ):
+            # Repeated fallback reads are not evidence of a new capture.
+            preview = camera_privacy.CameraPreview(
+                previous.data, lease, previous.received_at, preview.origin
+            )
+        self._snapshot_cache[device_id] = preview
         if obscured is not None:
             self._obscured_previews[device_id] = camera_privacy.CameraPreview(obscured, lease)
         if tile is not None:
-            tile.set_snapshot(png_bytes)
+            tile.set_snapshot(preview.data, received_at=preview.received_at, origin=preview.origin)
             # Native dimensions are now known — update the AspectBox ratio.
             tile.update_ratio(self._size_mode)
             if getattr(self, "_embedded", False):
@@ -2521,11 +2556,10 @@ class CamerasPage(Gtk.Box):
         self._on_open_live_focus(
             device,
             "cameras" if self._show_monitoring_controls else "dashboard",
-            camera_privacy.CameraPreview(
-                self._snapshot_cache[device.id], self._snapshot_cache_leases[device.id]
-            )
-            if device.id in self._snapshot_cache
-            and camera_privacy.lease_is_current(self._snapshot_cache_leases.get(device.id))
+            cached
+            if (cached := self._snapshot_cache.get(device.id)) is not None
+            and cached.lease.device is device
+            and camera_privacy.lease_is_current(cached.lease)
             else None,
         )
 
@@ -2871,7 +2905,6 @@ class CamerasPage(Gtk.Box):
         self._snapshot_generation += 1
         self._cancel_snapshot_work()
         self._snapshot_cache.clear()
-        self._snapshot_cache_leases.clear()
         self._obscured_previews.clear()
         self._snapshot_inflight_generations.clear()
         self._snapshot_pending_events.clear()
@@ -2880,7 +2913,7 @@ class CamerasPage(Gtk.Box):
             tile.clear_snapshot()
             self._start_refresh_timer(device_id)
 
-    def _clear_grid(self) -> None:
+    def _clear_grid(self, retain: set[int] | None = None) -> None:
         self._snapshot_generation += 1
         self._cancel_snapshot_work()
         self._cancel_all_refresh_timers()
@@ -2888,11 +2921,14 @@ class CamerasPage(Gtk.Box):
         self._snapshot_pending_events.clear()
         self._snapshot_restart_timer_ids.clear()
         self._clear_inspector_controls()
-        for tile in self._cards.values():
+        for device_id, tile in tuple(self._cards.items()):
+            if retain and device_id in retain:
+                continue
+            tile.clear_snapshot()
             tile.cleanup()
-        self._cards.clear()
+            del self._cards[device_id]
         self._selected_device_id = None
-        self._active_monitoring_stream_ids.clear()
+        self._active_monitoring_stream_ids.intersection_update(self._cards)
         while (child := self._grid.get_first_child()) is not None:
             self._grid.remove(child)
         self._show_empty_monitoring_inspector()

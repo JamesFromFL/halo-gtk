@@ -23,6 +23,10 @@ class PreviewError(RuntimeError):
     """A bounded preview was unavailable; messages never contain source URLs."""
 
 
+class CachedSnapshot(bytes):
+    """Tag a Ring cache response without changing the image/notification byte API."""
+
+
 def _worker_command():
     return [sys.executable, "-m", "halo_gtk.preview_worker"]
 

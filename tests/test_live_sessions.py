@@ -297,6 +297,8 @@ async def test_pending_switch_waits_for_cleanup_and_cancels_superseded_camera(
 
         def stop(self):
             super().stop()
+            if not self.starts:
+                return None
             self.cleanup = asyncio.create_task(self.resources.cleanup())
             return self.resources.closed
 
@@ -316,6 +318,7 @@ async def test_pending_switch_waits_for_cleanup_and_cancels_superseded_camera(
     pending_b = manager.acquire(b, owner="focused")
     assert pending_b.state == live_sessions.StreamState.WAITING and pending_b.view.starts == 0
     manager.release(2, owner="focused")
+    assert pending_b.view.stops == 1 and pending_b.view._on_state_changed is None
     pending_a = manager.acquire(a, owner="focused")
     assert pending_a.state == live_sessions.StreamState.WAITING and pending_a.view.starts == 0
     if remote_outcome != "timeout":

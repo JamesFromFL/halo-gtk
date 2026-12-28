@@ -605,7 +605,7 @@ class SettingsPage(Gtk.Box):
         self._timing_switch = self._add_switch_row(
             diagnostics_group,
             "Collect Stream Timings",
-            "For this run, include anonymous video timing medians and percentiles in exports. "
+            "Include per-stream audio and video delays and queue counts in exports. "
             "Turning this off discards the samples.",
             self._on_timing_toggled,
         )

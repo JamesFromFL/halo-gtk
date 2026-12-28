@@ -2,7 +2,48 @@
 
 The experiment compares two renderers behind the same H.264/Opus receive path. The shipped RGB bridge calls Halo’s actual video receive loop. It converts a decoded PyAV frame to NumPy RGB, retains the image for screenshots, wraps a byte copy in a GStreamer buffer, and pushes it through `videoconvert` into `gtk4paintablesink`. The experimental bridge retains the decoded frame and copies its three I420 planes into separate GStreamer memory blocks. It supplies their offsets and strides as video metadata and leaves color conversion to GStreamer. Both paths enforce the camera privacy lease. Only the benchmark contains the I420 bridge.
 
-## Results on this host
+## Receiver and sink comparison
+
+The RGB receiver now reports the same synthetic flash and tone at two points.
+With `--timings`, the benchmark also collects the production per-stream
+counters. These counters measure durations. Only the generated fixture
+uses image and audio data to match markers.
+
+Each column below lists two consecutive eight-second runs at 1080p and 30 fps.
+Values are milliseconds. Negative values mean the video marker arrived first.
+
+| Streams | Median at decoded track | Median at sink | p95 video age at sink |
+| --- | --- | --- | --- |
+| 1 | −94.8 / −94.2 | −92.2 / −91.3 | 20.6 / 7.7 |
+| 4 | −93.8 / −89.1 | −87.1 / −85.4 | 178.7 / 19.8 |
+| 6 | −86.3 / −87.7 | −81.2 / −80.9 | 25.9 / 26.2 |
+
+All six runs had zero reported RTP loss, zero video appsrc drops and zero
+decoded queue discards. The first four-stream run had a substantial latency
+spike. The marker offset was already present at the decoded track. A fixed
+delay in GTK would be premature without measurements from real hardware.
+The test uses a silent audio sink and a private Broadway display.
+
+```sh
+for count in 1 4 6; do
+    scripts/benchmark_live_renderer.sh --bridge rgb --cameras "$count" --seconds 8 --cycles 2 --timings
+done
+```
+
+### Cleanup check
+
+The benchmark releases each view through the production Stop path and counts
+surviving view references after collecting garbage. Three six-second cycles
+of six cameras retained zero views each. The process still held 453, 718 and
+977 MiB after closing each batch. A separate run using
+`MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072` for the benchmark process
+held 195, 201 and 215 MiB with zero views retained. This suggests allocator
+retention contributes. The benchmark also runs six senders and decoders in
+one process. It does not isolate the desktop client's memory use. Halo leaves
+the user's allocator settings alone. Check sustained use on real hardware
+before adopting a tuning policy.
+
+## Earlier comparison on this host
 
 **Retain the shipped RGB bridge.** All four 1080p streams reached the sink at 30.0 fps per camera during both 45-second runs. RGB used 73.7% process CPU and 472.0 MiB peak RSS. The planar I420 candidate used 142.8% CPU and 363.1 MiB. Its 95th-percentile video age was 10.9 ms, compared with 13.7 ms for RGB. Both bridges reported zero video appsrc drops in steady delivery. The combination of memory savings, higher CPU use, and similar throughput supports keeping the existing renderer for this release. These measurements apply to this virtual display and synthetic source on this shared desktop.
 
