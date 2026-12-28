@@ -16,6 +16,7 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
 
 from halo_gtk import (  # noqa: E402
+    account_recovery,
     autostart,
     diagnostics,
     favorites,
@@ -30,6 +31,7 @@ from halo_gtk.ring_client import (  # noqa: E402
     get_client,
     is_ring_grant_rejected,
     logout_client,
+    retry_credential_cleanup,
 )
 
 _log = logging.getLogger(__name__)
@@ -728,9 +730,20 @@ class SettingsPage(Gtk.Box):
             self._account_email_cache = None
             self._account_email_loading = False
         logged_in = client is not None and client.is_authenticated
-        self._login_status_row.set_subtitle("Logged in" if logged_in else "Not logged in")
+        cleanup = not logged_in and account_recovery.cleanup_pending()
+        status = "Logged in" if logged_in else "Not logged in"
+        if cleanup:
+            status = "Saved sign-in cleanup incomplete. Retry after unlocking your keyring."
+        elif not logged_in:
+            app = Gtk.Application.get_default()
+            if getattr(app, "restore_retry_pending", lambda: False)():
+                status = "Ring alerts are offline. Retrying sign-in automatically."
+        self._login_status_row.set_subtitle(
+            GLib.markup_escape_text(f"{status} · {account_recovery.last_connection_label()}")
+        )
         self._refresh_session_button.set_sensitive(logged_in)
-        self._logout_button.set_sensitive(logged_in)
+        self._logout_button.set_label("Retry cleanup" if cleanup else "Log Out")
+        self._logout_button.set_sensitive(logged_in or cleanup)
 
         if not logged_in:
             self._account_email_cache = None
@@ -1333,7 +1346,7 @@ class SettingsPage(Gtk.Box):
         message = "Ring rejected the saved session. Sign in again to continue."
         if error is not None:
             message = f"Ring rejected the saved session, but local sign-out failed: {error}"
-        return self._finish_refresh_session(False, message, True)
+        return self._finish_refresh_session(False, message, error is None)
 
     def _finish_refresh_session(
         self,
@@ -1361,14 +1374,21 @@ class SettingsPage(Gtk.Box):
         # logout_client() tears down the asyncio loop + FCM listener and can block
         # for several seconds; run it off the GTK main thread so the UI never freezes.
         self._set_account_buttons_sensitive(False)
+        if get_client() is None and account_recovery.cleanup_pending():
+            self._set_account_message("Clearing saved sign-in...")
+            threading.Thread(target=self._logout_worker, args=(True,), daemon=True).start()
+            return
         self._set_account_message("Logging out of Ring...")
         self._stop_main_window_runtime_streams()
         threading.Thread(target=self._logout_worker, daemon=True).start()
 
-    def _logout_worker(self) -> None:
+    def _logout_worker(self, retry_cleanup: bool = False) -> None:
         error: str | None = None
         try:
-            logout_client()
+            if retry_cleanup:
+                retry_credential_cleanup()
+            else:
+                logout_client()
         except Exception as exc:
             _log.warning("Failed to log out of Ring: %s", exc)
             error = "Check that your secret service is available, then try again."

@@ -279,6 +279,10 @@ from 100% to 250%. Available light and siren controls depend on the device's
 reported capabilities. Listening and talkback also require current Ring audio
 permission. The wall and focused view reuse compatible sessions where possible.
 
+**Back** leaves the focused view. A camera selected for monitoring can keep
+running on the wall. **Stop** ends that camera in both views and releases
+talkback. **Stop All** ends the other monitored streams too.
+
 Hold the microphone button to talk and release it to stop. With the button
 focused, hold Space to talk. Moving focus away ends transmission. Mute and
 unmute to retry if the local audio output disconnects. Video continues while
@@ -374,6 +378,11 @@ and other Alarm configuration are outside these controls. Keep the official
 Ring app or keypad available for critical response. See
 [Alarm implementation and acceptance notes](alarm-implementation-2026-10-26.md).
 
+Overview and Security give active sensor signals priority over the panel mode.
+A missed inventory deadline marks affected readings stale. A disconnected
+lighting bridge can leave the location incomplete while healthy sensors
+continue to report changes. After an interruption, check Ring for missed events.
+
 Recognized current Alarm signals can produce desktop alerts while Halo runs.
 Routine mode, sensor, and health notifications are opt-in; details are off by
 default because names can appear on the lock screen. Outages leave observation
@@ -408,6 +417,21 @@ Halo is a Ring cloud client, not an offline or cloud-free security system. It
 uses Ring services and Google Firebase Cloud Messaging for live Ring events.
 Its settings and saved media are local; the authenticated Ring session is
 stored through desktop Secret Service.
+
+### Sign-in and settings recovery
+
+Temporary startup failures retry automatically with increasing delays of up
+to five minutes. An available network can trigger an earlier retry. Account
+settings show the last recorded event connection. A rejected sign-in needs
+new credentials. If clearing a saved sign-in fails, unlock the desktop keyring
+and select **Retry cleanup** in Settings. Automatic sign-in pauses until cleanup
+finishes.
+
+If preferences become unreadable, Halo uses the last readable copy in memory.
+Without a known copy, desktop notifications are disabled. Settings writes pause
+to protect the original file. Restore it and select **Retry**, or use **Reset**
+in Settings. Reset keeps a malformed file with an .unreadable suffix and
+restores defaults, including notification preferences.
 
 ### Current camera privacy
 

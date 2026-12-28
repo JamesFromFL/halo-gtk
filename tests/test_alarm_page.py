@@ -613,3 +613,42 @@ def test_mode_dialog_from_another_selected_location_cannot_submit():
         page, None, "confirm", client, "home", location.revision, AlarmMode.AWAY, "approved"
     )
     assert submitted == []
+
+
+@pytest.mark.parametrize("mode", ["all", "none"])
+@pytest.mark.parametrize("signal,label", [("alarm.smoke", "Fire"), ("alarm.co", "Carbon monoxide")])
+def test_sensor_alarms_precede_mode_in_both_views_and_notifications(mode, signal, label):
+    from halo_gtk.alarm.events import AlarmEventReducer
+    from halo_gtk.overview_state import security_summary
+    from tests.test_alarm_store import DeviceInfoDocList, _device, _registered_store
+
+    store, epoch = _registered_store(("base", "base_station_v1"))
+    store.set_service_status(AlarmServiceStatus.ONLINE)
+    reducer = AlarmEventReducer()
+    panel = _device("panel", "security-panel", mode=mode)
+
+    def report(status):
+        sensor = _device(
+            "dual",
+            "comp.bluejay.sensor_bluejay_wsc",
+            components={
+                key: {"alarmStatus": status if key == signal else "inactive"}
+                for key in ("alarm.smoke", "alarm.co")
+            },
+        )
+        return store.apply_message("location-1", DeviceInfoDocList("base", (panel, sensor)), epoch)
+
+    active = report("active")
+    assert reducer.update(active)[0].detail == label
+    assert _location_state_title(active.locations[0]) == f"{label} alarm active"
+    overview = security_summary(
+        replace(active, locations=(*active.locations, _location())), signed_in=True
+    )
+    assert overview.severity == "error"
+    assert overview.detail == "Home · Open Security for current details."
+    unknown = report("unknown")
+    assert not reducer.update(unknown)
+    assert not unknown.locations[0].active_signals
+    clear = report("inactive")
+    assert reducer.update(clear)[0].kind == "alarm-cleared"
+    assert security_summary(clear, signed_in=True).severity != "error"

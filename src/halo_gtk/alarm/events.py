@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from halo_gtk.alarm.models import (
     AlarmAccountSnapshot,
     AlarmConnectionStatus,
-    AlarmDeviceKind,
     AlarmInventoryStatus,
     AlarmMode,
     AlarmPhase,
@@ -69,7 +68,10 @@ class AlarmEventBuffer:
             if event.critical
             else (event.location_id, event.asset_id, event.zid, event.kind)
         )
+        if event.kind in {"connection-lost", "connection-restored"}:
+            key = (event.location_id, "connection")
         if key in self._pending:
+            self._pending.move_to_end(key)
             self._pending[key] = event
             return
         if len(self._pending) >= self.capacity:
@@ -128,20 +130,22 @@ class AlarmEventReducer:
         for location in snapshot.locations:
             previous = self._previous.get(location.location_id)
             ready = _ready(location)
-            event = self._critical_event(snapshot.generation, location)
+            event = self._critical_event(location)
             if event is not None:
                 critical_events.append(event)
             if not ready:
-                if previous is not None and location.location_id not in self._gaps:
+                if (
+                    previous is not None
+                    and _ready(previous)
+                    and location.location_id not in self._gaps
+                ):
                     routine_events.append(
                         self._event(
                             location, "connection-lost", "health", "Alarm updates unavailable"
                         )
                     )
                     self._gaps.add(location.location_id)
-                self._previous.pop(location.location_id, None)
-                continue
-            if location.location_id in self._gaps:
+            elif location.location_id in self._gaps:
                 routine_events.append(
                     self._event(location, "connection-restored", "health", "Alarm updates restored")
                 )
@@ -169,29 +173,9 @@ class AlarmEventReducer:
             observed_at=self._clock(),
         )
 
-    def _critical_event(self, generation, location):
-        active = set()
-        cleared = set()
-        reported = set()
-        for asset in location.assets:
-            if asset.stale or asset.connection is not AlarmConnectionStatus.ONLINE:
-                continue
-            for device in asset.devices:
-                if device.stale or device.epoch != location.epoch:
-                    continue
-                identity = (asset.asset_id, device.zid)
-                if device.signal in _SIGNAL_LABELS:
-                    active.add((*identity, device.signal))
-                    reported.add(identity)
-                elif (
-                    device.kind is AlarmDeviceKind.SECURITY_PANEL
-                    and device.phase is AlarmPhase.ALARMING
-                ):
-                    active.add((*identity, AlarmSignal.UNKNOWN))
-                    reported.add(identity)
-                elif device.signal is AlarmSignal.NONE:
-                    cleared.add(identity)
-                    reported.add(identity)
+    def _critical_event(self, location):
+        reported = location.reported_signals()
+        active = {(*key, value) for key, value in reported.items() if value is not AlarmSignal.NONE}
         old = self._critical.get(location.location_id, set())
         # An absent device/unknown value/offline report cannot prove an
         # emergency cleared. Preserve its deduplication episode across a gap.
@@ -199,34 +183,69 @@ class AlarmEventReducer:
         combined = active | retained
         self._critical[location.location_id] = combined
         if not active - old:
-            if old and not combined and all(key[:2] in cleared for key in old):
+            if old and not combined:
                 return self._event(
                     location, "alarm-cleared", "alarm", "Ring reports alarm signals cleared"
                 )
             return None
-        labels = sorted({_SIGNAL_LABELS.get(key[2], "Alarm type unknown") for key in combined})
+
+        def labels(signals):
+            return "; ".join(
+                sorted({_SIGNAL_LABELS.get(key[2], "Alarm type unknown") for key in signals})
+            )
+
+        detail = labels(active)
+        if retained:
+            detail += f". Earlier reports unconfirmed: {labels(retained)}"
         return self._event(
             location,
             "active-alarm",
             "alarm",
             "Ring reported an active alarm",
-            "; ".join(labels),
+            detail,
             critical=True,
         )
 
     def _changes(self, previous, location):
-        if location.mode is not previous.mode and location.mode is not AlarmMode.UNKNOWN:
+        # An unrelated bridge may be stale. Compare only hubs with a valid
+        # baseline in both snapshots, never across a gap or a new socket.
+        common = _ready_assets(previous) & _ready_assets(location)
+        current_panel = location.security_panel
+        previous_panel = previous.security_panel
+        same_panel = (
+            current_panel is not None
+            and previous_panel is not None
+            and current_panel.asset_id in common
+            and current_panel.asset_id == previous_panel.asset_id
+            and current_panel.zid == previous_panel.zid
+            and not current_panel.stale
+            and not previous_panel.stale
+        )
+        if (
+            same_panel
+            and location.mode is not previous.mode
+            and location.mode is not AlarmMode.UNKNOWN
+        ):
             yield self._event(
                 location, "mode", "mode", f"Ring reports {location.mode.value.title()} mode"
             )
-        if location.phase is not previous.phase and location.phase in {
-            AlarmPhase.ENTRY_DELAY,
-            AlarmPhase.EXIT_DELAY,
-        }:
+        if (
+            same_panel
+            and location.phase is not previous.phase
+            and location.phase
+            in {
+                AlarmPhase.ENTRY_DELAY,
+                AlarmPhase.EXIT_DELAY,
+            }
+        ):
             yield self._event(
                 location, "phase", "mode", f"Ring reports {location.phase.value.replace('-', ' ')}"
             )
-        old_devices = {(d.asset_id, d.zid): d for d in previous.devices}
+        old_devices = {
+            (d.asset_id, d.zid): d
+            for d in previous.devices
+            if d.asset_id in common and d.epoch == previous.epoch
+        }
         fields = {
             "contact": ("sensor", "Contact"),
             "motion": ("sensor", "Motion"),
@@ -241,7 +260,7 @@ class AlarmEventReducer:
         }
         for device in location.devices:
             old = old_devices.get((device.asset_id, device.zid))
-            if old is None:
+            if old is None or device.epoch != location.epoch:
                 continue
             if (
                 device.connection is not old.connection
@@ -274,3 +293,14 @@ def _ready(location) -> bool:
         location.connection is AlarmConnectionStatus.ONLINE
         and location.inventory is AlarmInventoryStatus.COMPLETE
     )
+
+
+def _ready_assets(location) -> set[str]:
+    return {
+        asset.asset_id
+        for asset in location.assets
+        if asset.connection is AlarmConnectionStatus.ONLINE
+        and not asset.stale
+        and asset.epoch == location.epoch
+        and (asset.inventory is AlarmInventoryStatus.COMPLETE or _ready(location))
+    }

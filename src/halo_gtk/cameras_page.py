@@ -2613,6 +2613,7 @@ class CamerasPage(Gtk.Box):
             body=f"Activate siren for {device_names.display_name(device)}?",
         )
         dialog.add_response("cancel", "Cancel")
+        dialog.add_response("stop", "Stop Siren")
         dialog.add_response("activate", "Activate")
         dialog.set_default_response("cancel")
         dialog.set_close_response("cancel")
@@ -2624,20 +2625,19 @@ class CamerasPage(Gtk.Box):
     def _on_siren_confirmed(self, _dialog, response: str, device, client) -> None:
         tile = self._cards.get(int(device.id))
         if (
-            response == "activate"
+            response in {"activate", "stop"}
             and client is not None
             and get_client() is client
             and tile is not None
             and tile.device is device
         ):
-            self._set_siren(device, 30, client=client)
+            self._set_siren(device, 30 if response == "activate" else 0, client=client)
 
     def _set_siren(self, device, duration: int, *, client=None) -> None:
         if client is None:
             client = get_client()
-        setter = getattr(device, "async_set_siren", None)
         tile = self._cards.get(int(device.id))
-        if client is None or not callable(setter):
+        if client is None:
             self._finish_tile_siren_command(
                 device,
                 duration,
@@ -2645,13 +2645,10 @@ class CamerasPage(Gtk.Box):
                 tile,
             )
             return
-        if tile is not None and tile._siren_btn is not None:
-            tile._siren_btn.set_sensitive(False)
-        try:
-            command = setter(duration)
-        except Exception as exc:
-            self._finish_tile_siren_command(device, duration, exc, tile)
-            return
+        # Keep Stop available during a delayed or uncertain activation.
+        command = device_commands.command_state.camera_siren(
+            client, device, duration, client._published_generation
+        )
         device_commands.submit_observed(
             client,
             command,
@@ -2673,14 +2670,14 @@ class CamerasPage(Gtk.Box):
         *,
         client=None,
     ) -> bool:
-        if error is None:
-            device_commands.command_state.record_siren_success(client, device, duration)
+        if client is not None and get_client() is not client:
+            return GLib.SOURCE_REMOVE
         tile = self._cards.get(int(device.id))
         if expected_tile is not None and tile is not expected_tile:
             tile = None
         if tile is not None and tile._siren_btn is not None:
             tile._siren_btn.set_sensitive(True)
-        if error is not None:
+        if error is not None and tile is not None:
             heading = "Could not stop siren" if duration == 0 else "Could not activate siren"
             self._present_device_command_error(heading, device, error)
         return GLib.SOURCE_REMOVE

@@ -167,23 +167,9 @@ def _signal_label(signal: AlarmSignal) -> str:
     }[signal]
 
 
-def _location_has_active_signal(location: AlarmLocationSnapshot) -> bool:
-    return location.signal in {
-        AlarmSignal.BURGLAR,
-        AlarmSignal.FIRE,
-        AlarmSignal.CARBON_MONOXIDE,
-        AlarmSignal.FIRE_OR_CARBON_MONOXIDE,
-        AlarmSignal.PANIC,
-    }
-
-
 def _location_state_title(location: AlarmLocationSnapshot) -> str:
-    if (
-        location.triggered is TriState.ACTIVE
-        or location.phase is AlarmPhase.ALARMING
-        or _location_has_active_signal(location)
-    ):
-        return f"{_signal_label(location.signal)} active"
+    if signals := location.active_signals:
+        return " · ".join(f"{_signal_label(signal)} active" for signal in sorted(signals))
     if location.phase is AlarmPhase.ENTRY_DELAY:
         return "Entry delay"
     if location.phase is AlarmPhase.EXIT_DELAY:
@@ -768,6 +754,12 @@ class AlarmPage(Gtk.Box):
     def _render_snapshot(self, snapshot: AlarmAccountSnapshot) -> None:
         if not snapshot.locations:
             title, description = self._empty_state_copy(snapshot.status)
+            if snapshot.error_code == "discovery-unavailable":
+                title = "Alarm monitoring interrupted"
+                description = (
+                    "Halo could not verify your locations. Alerts and controls are unavailable "
+                    "until the next successful refresh."
+                )
             self._service_banner.set_revealed(False)
             self._set_status_page(
                 title,
@@ -905,25 +897,19 @@ class AlarmPage(Gtk.Box):
         health = (
             f"{_connection_label(location.connection)} · {_inventory_label(location.inventory)}"
         )
-        if (
-            location.triggered is TriState.ACTIVE
-            or location.phase is AlarmPhase.ALARMING
-            or _location_has_active_signal(location)
-        ):
+        if location.active_signals:
+            health += f" · Panel mode {_mode_label(location.mode)}"
             health += " · Use the Ring app or keypad for critical response"
-        received = getattr(location, "inventory_received_at", None)
+        panel = location.security_panel
+        asset = location.find_asset(panel.asset_id) if panel is not None else None
+        received = asset.inventory_received_at if asset else location.inventory_received_at
         if received is not None:
             from datetime import datetime
 
-            health += f" · Inventory received {datetime.fromtimestamp(received).astimezone():%X %Z}"
-        panel = location.security_panel
-        if panel is not None:
-            asset = location.find_asset(panel.asset_id)
-            if (
-                asset is not None
-                and getattr(asset, "on_battery", TriState.UNKNOWN) is TriState.ACTIVE
-            ):
-                health += " · Last ticket reported hub battery power"
+            label = "Last panel inventory" if asset else "Last inventory"
+            health += f" · {label} {datetime.fromtimestamp(received).astimezone():%x %X %Z}"
+        if asset is not None and asset.on_battery is TriState.ACTIVE:
+            health += " · Last ticket reported hub battery power"
         client = self._alarm_client
         gap_count = (
             getattr(client, "get_alarm_notification_gap_count", lambda: 0)() if client else 0
@@ -939,12 +925,7 @@ class AlarmPage(Gtk.Box):
             self._rendered_devices = location.devices
 
     def _set_state_symbol(self, location: AlarmLocationSnapshot) -> None:
-        critical = (
-            location.triggered is TriState.ACTIVE
-            or location.phase is AlarmPhase.ALARMING
-            or _location_has_active_signal(location)
-        )
-        if critical:
+        if location.active_signals:
             icon = "alarm-symbolic"
             semantic = "error"
         elif location.phase in {AlarmPhase.ENTRY_DELAY, AlarmPhase.EXIT_DELAY}:

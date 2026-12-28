@@ -1,0 +1,217 @@
+"""Exercise the boundaries between startup, serialized refresh and sign-out."""
+
+import asyncio
+import threading
+from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from halo_gtk import account_recovery as recovery
+from halo_gtk import app, settings_page
+from halo_gtk import ring_client as rc
+
+
+@pytest.fixture
+def signed_out(monkeypatch):
+    for key, value in {
+        "_client": None,
+        "_active_client_generation": 0,
+        "_session_generation": 0,
+        "_account_email_cache": None,
+        "_account_email_loaded": True,
+        "_listener_state": rc.LISTENER_OFFLINE,
+    }.items():
+        monkeypatch.setattr(rc, key, value)
+    for name in ("_clear_token", "clear_ring_account_email", "clear_ring_event_credentials"):
+        monkeypatch.setattr(rc, name, Mock())
+
+
+def test_failed_clear_blocks_restart_until_settings_retry(signed_out, monkeypatch):
+    monkeypatch.setattr(rc, "_clear_token", Mock(side_effect=[OSError("locked"), None]))
+    with pytest.raises(OSError):
+        rc.logout_client()
+    assert rc.get_client() is None
+    # Start again without the in-memory flag. The on-disk receipt survives.
+    recovery._clearing = False
+    load = Mock(return_value=None)
+    monkeypatch.setattr(rc, "_load_token", load)
+    assert rc.init_client_from_cache() is None
+    load.assert_not_called()
+    page = SimpleNamespace(
+        _account_email_client=None,
+        _login_status_row=Mock(),
+        _account_email_row=Mock(),
+        _refresh_session_button=Mock(),
+        _logout_button=Mock(),
+        _finish_logout=Mock(),
+    )
+    settings_page.SettingsPage._refresh_account(page)
+    page._logout_button.set_sensitive.assert_called_once_with(True)
+    page._logout_button.set_label.assert_called_once_with("Retry cleanup")
+    monkeypatch.setattr(settings_page.GLib, "idle_add", lambda f, *args: f(*args))
+    settings_page.SettingsPage._logout_worker(page, True)
+    page._finish_logout.assert_called_once_with(None)
+    assert not recovery.cleanup_pending()
+    assert rc.init_client_from_cache() is None
+    load.assert_called_once()
+    assert rc._clear_token.call_count == 2
+    assert not rc.retry_credential_cleanup()
+
+
+@pytest.mark.asyncio
+async def test_refresh_waits_for_storage_without_stalling_ring_loop(signed_out, monkeypatch):
+    client = SimpleNamespace(_published_generation=0)
+    monkeypatch.setattr(rc, "_client", client)
+    release = threading.Event()
+    started = threading.Event()
+
+    def save(token):
+        started.set()
+        assert release.wait(2)
+
+    monkeypatch.setattr(rc, "_save_token", save)
+
+    async def rotate():
+        rc._save_token_for_client(client, 0, {"value": "fake"})
+        return {"value": "fake"}
+
+    auth = SimpleNamespace(async_refresh_tokens=rotate)
+    rc._install_serialized_auth_refresh(auth)
+    refresh = asyncio.create_task(auth.async_refresh_tokens())
+    try:
+        async with asyncio.timeout(1):
+            while not started.is_set():
+                await asyncio.sleep(0.005)
+            # Both media and the alarm listener use this loop.
+            await asyncio.sleep(0.01)
+            assert not refresh.done()
+    finally:
+        release.set()
+    assert await refresh == {"value": "fake"}
+    monkeypatch.setattr(rc, "_save_token", Mock(side_effect=OSError("locked")))
+    with pytest.raises(OSError, match="locked"):
+        await auth.async_refresh_tokens()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_request_cannot_cancel_rotated_token_save(signed_out, monkeypatch):
+    client = SimpleNamespace(_published_generation=0)
+    monkeypatch.setattr(rc, "_client", client)
+    release = threading.Event()
+    blocker = rc._credential_worker.submit(release.wait, 3)
+    saved = []
+    monkeypatch.setattr(rc, "_save_token", saved.append)
+
+    async def rotate():
+        rc._save_token_for_client(client, 0, {"value": "fake"})
+
+    auth = SimpleNamespace(async_refresh_tokens=rotate)
+    rc._install_serialized_auth_refresh(auth)
+    refresh = asyncio.create_task(auth.async_refresh_tokens())
+    try:
+        await asyncio.sleep(0)
+        refresh.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await refresh
+    finally:
+        release.set()
+    assert await asyncio.wrap_future(blocker)
+    await asyncio.wrap_future(rc._credential_worker.submit(lambda: None))
+    assert saved == [{"value": "fake"}]
+
+
+class RestoreHarness:
+    _quitting = False
+    _restore_thread = None
+    _restore_retry_attempt = 0
+    _restore_retry_id = 0
+    _restore_retry_generation = None
+    _restore_session_worker = app.RingApplication._restore_session_worker
+    _finish_session_restore = app.RingApplication._finish_session_restore
+    _show_restore_error = app.RingApplication._show_restore_error
+    _retry_restore = app.RingApplication._retry_restore
+    _start_session_restore = app.RingApplication._start_session_restore
+    _cancel_restore_retry = app.RingApplication._cancel_restore_retry
+    _on_network_changed = app.RingApplication._on_network_changed
+    restore_retry_pending = app.RingApplication.restore_retry_pending
+
+    def get_main_window(self):
+        return None
+
+
+@pytest.mark.parametrize("replaced", [True, False])
+def test_hidden_startup_recovers_or_defers_to_newer_session(signed_out, monkeypatch, replaced):
+    timers = []
+    monkeypatch.setattr(app.GLib, "idle_add", lambda fn, *args: fn(*args))
+    monkeypatch.setattr(
+        app.GLib, "timeout_add_seconds", lambda delay, fn: timers.append((delay, fn)) or 11
+    )
+    load = Mock(side_effect=[OSError("locked"), {"test": "token"}])
+    monkeypatch.setattr(rc, "_load_token", load)
+    client = SimpleNamespace(authenticate_from_token=Mock(), start=Mock())
+    monkeypatch.setattr(rc, "_new_session_candidate", lambda: client)
+    harness = RestoreHarness()
+    harness._restore_session_worker(0)
+    assert harness.restore_retry_pending()
+    assert timers[0][0] == 5
+    if replaced:
+        rc.logout_client()
+
+    def run(**kw):
+        return SimpleNamespace(start=lambda: kw["target"](*kw["args"]))
+
+    monkeypatch.setattr(app, "threading", SimpleNamespace(Thread=run))
+    timers[0][1]()
+    assert load.call_count == (1 if replaced else 2)
+    assert client.start.call_count == (0 if replaced else 1)
+    assert not harness.restore_retry_pending()
+    assert len(timers) == 1
+
+
+def test_connection_receipt_contains_only_timestamp():
+    when = datetime.now().astimezone()
+    recovery.record_connection(when)
+    recovery._last_connection = None
+    recovery.load_connection_time()
+    assert when.strftime("%X") in recovery.last_connection_label()
+    recovery.begin_cleanup()
+    recovery.finish_cleanup()
+    recovery.load_connection_time()
+    assert recovery._last_connection is None
+
+
+def test_retained_secret_requires_retry_but_missing_item_is_already_clear(monkeypatch):
+    from halo_gtk import secret_store
+
+    secret = Mock()
+    secret.password_clear_sync.return_value = False
+    secret.password_lookup_sync.side_effect = ["retained", None]
+    monkeypatch.setattr(secret_store, "_secret_module", lambda: secret)
+    monkeypatch.setattr(secret_store, "_schema", lambda: None)
+    with pytest.raises(secret_store.SecretStoreError, match="retained"):
+        secret_store.clear_ring_account_email()
+    secret_store.clear_ring_account_email()
+
+
+def test_network_recovery_replaces_pending_timer_and_stops_when_no_token(signed_out, monkeypatch):
+    source_remove = Mock()
+    monkeypatch.setattr(app.GLib, "source_remove", source_remove)
+    monkeypatch.setattr(app.GLib, "idle_add", lambda fn, *args: fn(*args))
+    load = Mock(return_value=None)
+    monkeypatch.setattr(rc, "_load_token", load)
+
+    def run(**kw):
+        return SimpleNamespace(start=lambda: kw["target"](*kw["args"]))
+
+    monkeypatch.setattr(app, "threading", SimpleNamespace(Thread=run))
+    harness = RestoreHarness()
+    harness._restore_retry_generation = 0
+    harness._restore_retry_id = 42
+    harness._on_network_changed(None, False)
+    load.assert_not_called()
+    harness._on_network_changed(None, True)
+    source_remove.assert_called_once_with(42)
+    load.assert_called_once()
+    assert not harness.restore_retry_pending()

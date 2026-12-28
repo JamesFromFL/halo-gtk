@@ -45,9 +45,11 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from functools import partial, wraps
 from typing import Any
 
+from halo_gtk import account_recovery
 from halo_gtk.alarm.events import MAX_PENDING_EVENTS, AlarmEventBuffer, AlarmEventReducer
 from halo_gtk.alarm.models import (
     AlarmAccountSnapshot,
@@ -111,6 +113,12 @@ _account_email_loaded = False
 # need to wait for Secret Service. Logout enqueues its clear under _session_lock.
 _credential_worker = concurrent.futures.ThreadPoolExecutor(
     max_workers=1, thread_name_prefix="halo-credentials"
+)
+
+# ring-doorbell invokes its token updater synchronously. During refresh the
+# callback only queues the write. The enclosing coroutine waits for durability.
+_REFRESH_WRITES: ContextVar[list[concurrent.futures.Future] | None] = ContextVar(
+    "refresh_writes", default=None
 )
 
 _APP_USER_AGENT = "android:com.ringapp"
@@ -248,7 +256,22 @@ def _install_serialized_auth_refresh(auth) -> None:
                 return last_result
             if completed_refreshes != observed_refreshes:
                 return last_result
-            last_result = await original_refresh()
+            writes = []
+            scope = _REFRESH_WRITES.set(writes)
+            try:
+                result = await original_refresh()
+            finally:
+                _REFRESH_WRITES.reset(scope)
+            for write in writes:
+                # The SDK already rotated the token. Cancelling an HTTP request
+                # must not cancel the queued save, including during shutdown.
+                pending = asyncio.wrap_future(write)
+                try:
+                    await asyncio.shield(pending)
+                except asyncio.CancelledError:
+                    pending.add_done_callback(_report_detached_save)
+                    raise
+            last_result = result
             completed_refreshes += 1
             return last_result
 
@@ -299,17 +322,9 @@ def _install_device_inventory_refresh(ring) -> None:
         ring._halo_alarm_hubs = {
             family: raw[family] for family in _ALARM_HUB_FAMILIES if family in raw
         }
-        device_data = {}
-        for family, records in raw.items():
-            if family in ring._halo_alarm_hubs:
-                # Alarm discovery validates these separately. An unreadable hub
-                # row cannot withhold a newly observed camera privacy denial.
-                records = records if isinstance(records, list) else ()
-                records = (
-                    row for row in records if isinstance(row, dict) and type(row.get("id")) is int
-                )
-            device_data[family] = {row["id"]: row for row in records}
-        ring.devices_data = device_data
+        from halo_gtk.inventory import index_inventory
+
+        ring.devices_data = index_inventory(raw)
         if inventory_signature() != previous:
             ring._devices = None
 
@@ -326,6 +341,12 @@ def get_client() -> RingClient | None:
     """Return the active RingClient, or None if not yet initialised."""
     with _session_lock:
         return _client
+
+
+def session_generation() -> int:
+    """Fence delayed startup retries against any newer sign-in or sign-out."""
+    with _session_lock:
+        return _session_generation
 
 
 def _begin_session_operation() -> int:
@@ -357,7 +378,17 @@ def _save_token_for_client(client: RingClient, generation: int, token: dict) -> 
             raise SessionSupersededError("Ring session was superseded")
         _persist_token(client, token)
 
-    _credential_worker.submit(persist).result()
+    write = _credential_worker.submit(persist)
+    writes = _REFRESH_WRITES.get()
+    if writes is None:
+        write.result()
+    else:
+        writes.append(write)
+
+
+def _report_detached_save(future) -> None:
+    if not future.cancelled() and (error := future.exception()) is not None:
+        _log.warning("A cancelled refresh could not save the token (%s)", type(error).__name__)
 
 
 def _publish_session_candidate(
@@ -375,6 +406,8 @@ def _persist_and_publish_candidate(
             return False, None
         previous_generation = _active_client_generation
 
+    if account_recovery.cleanup_pending():
+        raise RuntimeError("Clear the previous saved sign-in in Settings before signing in.")
     bind_history = getattr(client, "_bind_history_account", None)
     if callable(bind_history):
         bind_history()
@@ -425,6 +458,7 @@ def _stop_client_quietly(client: RingClient | None) -> None:
 
 
 def _clear_account_credentials() -> None:
+    account_recovery.begin_cleanup()
     first_error = None
     for clear_secret in (_clear_token, clear_ring_account_email, clear_ring_event_credentials):
         try:
@@ -433,6 +467,19 @@ def _clear_account_credentials() -> None:
             first_error = first_error or exc
     if first_error is not None:
         raise first_error
+    account_recovery.finish_cleanup()
+
+
+def retry_credential_cleanup() -> bool:
+    """Retry a failed erase without signing out a replacement session."""
+
+    def retry() -> bool:
+        if get_client() is not None or not account_recovery.cleanup_pending():
+            return False
+        _clear_account_credentials()
+        return True
+
+    return _credential_worker.submit(retry).result()
 
 
 def _clear_rejected_cache_if_current(generation: int) -> None:
@@ -529,6 +576,10 @@ def _set_listener_state(
         if state == _listener_state:
             return
         _listener_state = state
+        if state == LISTENER_CONNECTED:
+            _credential_worker.submit(
+                account_recovery.record_connection, datetime.now().astimezone()
+            )
         callbacks = list(_connection_callbacks)
     from gi.repository import GLib
 
@@ -641,16 +692,19 @@ def init_client(
 
 
 def init_client_from_cache(
-    *, on_retryable_error: Callable[[], None] | None = None
+    *, on_retryable_error: Callable[[], None] | None = None, expected_generation: int | None = None
 ) -> RingClient | None:
     """Restore a RingClient from a cached token without re-authenticating.
 
     Returns None if no token cache exists or if the cached token is invalid.
     """
-    generation = _begin_session_operation()
+    with _session_lock:
+        if expected_generation is not None and _session_generation != expected_generation:
+            return None
+        generation = _begin_session_operation()
     client = None
     try:
-        token = _credential_worker.submit(_load_token).result()
+        token = _credential_worker.submit(_restorable_token).result()
         if token is None:
             return None
         client = _new_session_candidate()
@@ -1031,14 +1085,27 @@ class RingClient:
             )
         return seeds
 
-    async def _async_reconcile_alarm_discovery(self, version, *, read_failed=False) -> None:
+    async def _async_reconcile_alarm_discovery(self, version, *, read_error=None) -> None:
         service = self._alarm_service
         if service is None:
             return
+        if read_error is not None and version == self._alarm_inventory_version:
+            # One bounded, coalesced Alarm-only reread before treating a failed
+            # general GET as a membership gap. Do not retry denied or throttled
+            # reads. The new discovery owns reconciliation under its own version.
+            from ring_doorbell import AuthenticationError
+
+            cause = read_error.__cause__ or read_error
+            if (
+                not isinstance(read_error, AuthenticationError)
+                and getattr(cause, "status", None) not in (401, 403, 429)
+                and await self._async_refresh_alarm_discovery()
+            ):
+                return
         async with self._alarm_reconcile_lock:
             if version != self._alarm_inventory_version or service is not self._alarm_service:
                 return
-            seeds = None if read_failed else await self._async_alarm_location_seeds()
+            seeds = None if read_error is not None else await self._async_alarm_location_seeds()
             if version == self._alarm_inventory_version and service is self._alarm_service:
                 devices = getattr(self._ring, "_halo_alarm_hubs", None)
                 seeds = self._record_alarm_membership(devices, seeds)
@@ -1983,11 +2050,17 @@ class RingClient:
         self._alarm_inventory_version += 1
         version = self._alarm_inventory_version
         self._alarm_discovery_at = None
+        previous_hubs = getattr(ring, "_halo_alarm_hubs", None)
         try:
             await ring.async_update_devices()
             self._record_camera_privacy_receipt(lighting_revision, ring=ring)
-        except Exception:
-            await self._async_reconcile_alarm_discovery(version, read_failed=True)
+        except Exception as exc:
+            # The adapter retains fresh hub rows before processing other
+            # families. An unrelated parsing error must not drop a live hub.
+            received = getattr(ring, "_halo_alarm_hubs", None) is not previous_hubs
+            await self._async_reconcile_alarm_discovery(
+                version, read_error=None if received else exc
+            )
             raise
         await self._async_reconcile_alarm_discovery(version)
 
@@ -3053,6 +3126,13 @@ class RingClient:
 # ---------------------------------------------------------------------------
 # Token persistence (module-level so they can be passed as plain callbacks)
 # ---------------------------------------------------------------------------
+
+
+def _restorable_token() -> dict | None:
+    if account_recovery.cleanup_pending():
+        return None
+    account_recovery.load_connection_time()
+    return _load_token()
 
 
 def _load_token() -> dict | None:

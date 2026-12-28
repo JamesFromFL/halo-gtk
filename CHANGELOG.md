@@ -107,6 +107,12 @@ This section tracks the work toward Halo GTK's first tagged release.
   compatibility contracts.
 
 ### Fixed
+- Alarm headlines and notification ordering during partial outages, sensor
+  alarms and stale inventories.
+- Explicit camera Stop across focused and wall views, camera siren readback
+  and conflicting Ring camera permissions.
+- Background sign-in recovery, failed credential cleanup and preservation
+  of unreadable preferences.
 - A failed packaged-logo decoder no longer prevents the window from opening;
   Halo uses a symbolic icon and keeps navigation available.
 - Preview refreshes reuse an authorized live frame or Ring's cached snapshot

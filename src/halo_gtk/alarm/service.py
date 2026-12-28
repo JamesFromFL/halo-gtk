@@ -436,6 +436,7 @@ class RingAlarmService:
                 await asyncio.gather(*(waiter.future for _, waiter in waiters))
                 return AlarmRefreshResult(AlarmRefreshStatus.REFRESHED, (location_id,))
         except TimeoutError:
+            self._expire_inventory(runtime)
             location = self.snapshot.find_location(location_id)
             status = (
                 AlarmRefreshStatus.INCOMPLETE
@@ -701,10 +702,50 @@ class RingAlarmService:
         )
 
     async def _maintain_location(self, runtime: _LocationRuntime) -> None:
+        # Inventory used for unattended monitoring must survive only one
+        # refresh period plus the bounded wait for a new full report. Command
+        # preflight retains its separate, shorter deadline.
+        deadline = self._monotonic_clock() + self._health_refresh_interval
+        retrying = False
         while not self._should_stop() and self._runtimes.get(runtime.seed.location_id) is runtime:
-            await asyncio.sleep(self._health_refresh_interval)
-            if not self._should_stop():
-                await self.refresh(runtime.seed.location_id, force=True)
+            expired = self._expire_inventory(runtime)
+            remaining = deadline - self._monotonic_clock()
+            if remaining > 0 and not expired:
+                # asyncio time may exclude suspend. Recheck boot time after resume.
+                await asyncio.sleep(min(remaining, 1.0))
+                continue
+            result = await self.refresh(runtime.seed.location_id, force=True)
+            self._expire_inventory(runtime)
+            retrying = not retrying and result.status is not AlarmRefreshStatus.REFRESHED
+            delay = self._health_refresh_interval
+            if retrying:
+                delay = min(delay, self._refresh_timeout)
+            deadline = self._monotonic_clock() + delay
+
+    def _expire_inventory(self, runtime: _LocationRuntime) -> bool:
+        location_id = runtime.seed.location_id
+        if self._closed or self._runtimes.get(location_id) is not runtime:
+            return False
+        location = self._store.snapshot.find_location(location_id)
+        if location is None or location.epoch != runtime.epoch:
+            return False
+        now = self._monotonic_clock()
+        max_age = self._health_refresh_interval + self._refresh_timeout
+        expired = False
+        for asset in location.assets:
+            if asset.stale or asset.inventory_monotonic is None:
+                continue
+            if 0 <= now - asset.inventory_monotonic < max_age:
+                continue
+            self._store.mark_asset_stale(
+                location_id, asset.asset_id, runtime.epoch, connection=asset.connection
+            )
+            expired = True
+        if expired:
+            self._approvals.pop(location_id, None)
+            runtime.phase = "degraded"
+            self._publish()
+        return expired
 
     async def _stop_runtime(self, runtime: _LocationRuntime) -> None:
         if runtime.maintenance_task is not None:

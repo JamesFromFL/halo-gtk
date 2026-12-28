@@ -188,10 +188,19 @@ def save_ring_token(token: dict[str, Any], *, history_profile: str | None = None
     _log.debug("Ring token stored in Secret Service")
 
 
+def _clear_secret(attributes: dict[str, str]) -> None:
+    Secret = _secret_module()
+    schema = _schema()
+    if not Secret.password_clear_sync(schema, dict(attributes), None):
+        # A missing item is a successful idempotent cleanup. A locked or
+        # otherwise retained item must leave sign-in recovery paused.
+        if Secret.password_lookup_sync(schema, dict(attributes), None) is not None:
+            raise SecretStoreError("Secret Service retained a saved Ring credential")
+
+
 def clear_ring_token() -> None:
     """Remove the Ring OAuth token from Secret Service and delete legacy plaintext cache."""
-    Secret = _secret_module()
-    Secret.password_clear_sync(_schema(), dict(_ATTRIBUTES), None)
+    _clear_secret(_ATTRIBUTES)
     LEGACY_TOKEN_CACHE_PATH.unlink(missing_ok=True)
 
 
@@ -219,8 +228,7 @@ def save_ring_account_email(email: str) -> None:
 
 def clear_ring_account_email() -> None:
     """Remove the signed-in Ring account email from Secret Service."""
-    Secret = _secret_module()
-    Secret.password_clear_sync(_schema(), dict(_EMAIL_ATTRIBUTES), None)
+    _clear_secret(_EMAIL_ATTRIBUTES)
 
 
 def validate_ring_event_credentials(credentials: Any) -> dict[str, Any]:
@@ -289,8 +297,7 @@ def save_ring_event_credentials(credentials: Any) -> None:
 
 def clear_ring_event_credentials() -> None:
     """Remove the FCM registration credentials from Secret Service."""
-    Secret = _secret_module()
-    Secret.password_clear_sync(_schema(), dict(_EVENT_CREDENTIAL_ATTRIBUTES), None)
+    _clear_secret(_EVENT_CREDENTIAL_ATTRIBUTES)
 
 
 def _copy_json_value(value: Any, *, depth: int, ancestors: set[int]) -> Any:

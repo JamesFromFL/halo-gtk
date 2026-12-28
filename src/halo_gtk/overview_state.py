@@ -11,8 +11,6 @@ from halo_gtk.alarm.models import (
     AlarmMode,
     AlarmPhase,
     AlarmServiceStatus,
-    AlarmSignal,
-    TriState,
 )
 
 
@@ -38,15 +36,7 @@ def security_summary(snapshot: AlarmAccountSnapshot | None, *, signed_in: bool) 
             "Security status unavailable", "Open Security for connection details."
         )
     locations = snapshot.locations
-    alarming = [
-        loc
-        for loc in locations
-        if (
-            loc.triggered is TriState.ACTIVE
-            or loc.phase is AlarmPhase.ALARMING
-            or loc.signal not in {AlarmSignal.NONE, AlarmSignal.UNKNOWN}
-        )
-    ]
+    alarming = [loc for loc in locations if loc.active_signals]
     if alarming:
         names = ", ".join(loc.name or "Ring location" for loc in alarming)
         return SecuritySummary(

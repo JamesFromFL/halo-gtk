@@ -122,6 +122,13 @@ class RingWindow(Adw.ApplicationWindow):
         content_toolbar.add_top_bar(self._banner)
         self._events_banner = Adw.Banner(title="Reconnecting to Ring events…", revealed=False)
         content_toolbar.add_top_bar(self._events_banner)
+        self._config_banner = Adw.Banner(
+            title="Can’t read preferences. Check alerts and restore or reset Settings.",
+            button_label="Retry",
+            revealed=False,
+        )
+        self._config_banner.connect("button-clicked", lambda *_: self.refresh())
+        content_toolbar.add_top_bar(self._config_banner)
         self._bottom_navigation = Adw.ViewSwitcherBar(stack=self._content_stack)
         content_toolbar.add_bottom_bar(self._bottom_navigation)
 
@@ -580,6 +587,7 @@ class RingWindow(Adw.ApplicationWindow):
             self._resume_after_hide = True
             return
         self._sync_appearance()
+        self._config_banner.set_revealed(config.read_failed())
         client = get_client()
         if client is None or not client.is_authenticated:
             self._banner.set_revealed(True)

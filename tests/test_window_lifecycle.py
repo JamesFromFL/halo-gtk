@@ -429,6 +429,7 @@ def test_hidden_refresh_waits_for_map_and_restores_only_visible_activity(monkeyp
         _resume_after_hide=False,
         _active_page_name="history",
         _banner=SimpleNamespace(set_revealed=lambda _: None),
+        _config_banner=SimpleNamespace(set_revealed=lambda _: None),
         _sync_appearance=lambda: None,
         _update_events_banner=lambda _: None,
         _cameras_page=SimpleNamespace(
@@ -468,6 +469,7 @@ def test_close_before_restore_does_not_reopen_camera_work(monkeypatch):
         _sync_appearance=lambda: None,
         _update_events_banner=lambda _: None,
         _banner=SimpleNamespace(set_revealed=lambda _: None),
+        _config_banner=SimpleNamespace(set_revealed=lambda _: None),
         _cameras_page=SimpleNamespace(refresh=lambda: calls.append("camera work")),
     )
     app = SimpleNamespace(

@@ -196,3 +196,64 @@ def test_revocation_during_screenshot_write_discards_private_staging(monkeypatch
     )
     FocusedLivePage._on_screenshot(page)
     assert list(tmp_path.iterdir()) == [] and not page._screenshot_pending
+
+
+@pytest.mark.parametrize("keep_others", [True, False])
+@pytest.mark.parametrize("action", ["back", "stop", "stop-all"])
+def test_explicit_stop_retires_wall_owner_but_back_reuses_stream(monkeypatch, keep_others, action):
+    from halo_gtk import cameras_page, focused_live_page, live_sessions
+    from tests.test_live_sessions import FakeView
+
+    manager = live_sessions.LiveSessionManager(view_factory=FakeView)
+    monkeypatch.setattr(focused_live_page, "get_live_session_manager", lambda: manager)
+    monkeypatch.setattr(
+        cameras_page._cfg, "load", lambda: {"live_monitoring_keep_streams_in_focus": keep_others}
+    )
+    monkeypatch.setattr(focused_live_page.camera_privacy, "acquire_current", lambda *_: None)
+    camera = SimpleNamespace(id=1)
+    other = SimpleNamespace(id=2)
+    first = manager.acquire(camera, owner=live_sessions.LIVE_MONITORING_OWNER)
+    first.view.get_paintable = lambda: None
+    second = manager.acquire(other, owner=live_sessions.LIVE_MONITORING_OWNER)
+    wall = cameras_page.CamerasPage.__new__(cameras_page.CamerasPage)
+    wall._active_monitoring_stream_ids = {1, 2}
+    wall._show_monitoring_controls = True
+    wall._cards = {
+        1: SimpleNamespace(stop_talking=lambda: None),
+        2: SimpleNamespace(
+            stop_live_monitoring=lambda: manager.release(
+                2, owner=live_sessions.LIVE_MONITORING_OWNER
+            )
+        ),
+    }
+    wall._snapshot_cache = {}
+    wall._update_monitoring_buttons = lambda: None
+    wall._on_open_live_focus = lambda device, *_: manager.acquire(
+        device, owner=live_sessions.FOCUSED_OWNER, volume=0.89
+    )
+    wall._show_live(camera)
+    assert manager.monitoring_counts() == (1 + int(keep_others), 1)
+    stopped = []
+    page = FocusedLivePage.__new__(FocusedLivePage)
+    page._device = camera
+    page._session = first
+    page._view_generation = 1
+    page._still_privacy_lease = None
+    page._set_controls_sensitive = lambda _: None
+    page._clear_video_box = page._cancel_live_ready_poll = lambda: None
+    page._stop_talking = lambda: stopped.append(True)
+    page._monitoring_status = SimpleNamespace(set_label=lambda _: None, set_visible=lambda _: None)
+    page._stop_all_btn = SimpleNamespace(set_visible=lambda _: None)
+    if action == "back":
+        page.leave()
+        assert first.view.volume == 0.89 and first.view.stops == 0
+        assert first.owners == {live_sessions.LIVE_MONITORING_OWNER}
+    else:
+        if action == "stop":
+            page._on_stop()
+        else:
+            page._on_stop_all()
+        assert not first.owners and manager.session_for(camera.id) is None
+        assert first.view.volume == 0 and first.view.stops == 1
+    assert stopped == [True] and page._session is None
+    assert second.active is (keep_others and action != "stop-all")

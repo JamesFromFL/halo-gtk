@@ -108,6 +108,10 @@ class LiveStreamSession:
             return
         self.state = StreamState.STOPPING
         try:
+            try:
+                self.set_volume(0.0)
+            except Exception:
+                _log.exception("Could not mute retiring stream %s", self.device_id)
             return self.view.stop()
         finally:
             self.state = StreamState.STOPPED
@@ -175,6 +179,15 @@ class LiveSessionManager:
 
     def reservation_count(self) -> int:
         return sum(session.active for session in self._sessions.values())
+
+    def monitoring_counts(self) -> tuple[int, int]:
+        """Return the number of retained wall streams and how many are unmuted."""
+        monitored = [
+            session
+            for session in self._sessions.values()
+            if session.active and LIVE_MONITORING_OWNER in session.owners
+        ]
+        return len(monitored), sum(session.volume > 0 for session in monitored)
 
     def session_for(self, device_id: int) -> LiveStreamSession | None:
         return self._sessions.get(int(device_id))
@@ -297,6 +310,13 @@ class LiveSessionManager:
         if not session.owners:
             self._stop_session(session)
             self._admit_waiters()
+
+    def stop_camera(self, session: LiveStreamSession) -> None:
+        """Explicit Stop retires every owner of this exact camera session."""
+        if self.session_for(session.device_id) is not session:
+            return
+        self._stop_session(session)
+        self._admit_waiters()
 
     def stop_all(self) -> None:
         sessions = list(self._sessions.values())

@@ -23,6 +23,11 @@ background check runs every 30 seconds and refreshes inventory older than 60
 seconds. Failed reads do not extend permission. Unknown, expired, and explicitly
 denied settings appear on camera cards and in focused view.
 
+The raw inventory is checked before the Ring library indexes devices. If an ID
+appears twice across camera lists, Halo excludes every conflicting row until
+a fresh read resolves the identity. A malformed accessory row cannot hide a
+camera permission change.
+
 Each operation carries a grant tied to its exact client, device object, and
 settings revision. A replacement account or device, changed settings, or expired
 receipt retires older work. Delayed previews cannot repopulate the cache after

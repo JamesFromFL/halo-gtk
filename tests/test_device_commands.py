@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
+import threading
 from types import SimpleNamespace
+
+import pytest
 
 from halo_gtk import device_commands
 from halo_gtk.cameras_page import CamerasPage, CameraTile
@@ -203,6 +207,12 @@ def test_successful_siren_stop_overrides_stale_sdk_attributes():
     state.record_siren_success(client, device, 0)
     assert state.siren_active(client, device) is False
 
+    device.siren = 27
+    assert state.siren_active(client, device) is True
+    state.record_siren_success(client, device, 0)
+    client._last_device_update_at = 101.0
+    assert state.siren_active(client, device) is True
+
 
 def test_camera_grid_rolls_back_rejected_light_command():
     button = _Button(active=True)
@@ -258,6 +268,7 @@ def test_focused_siren_second_click_stops_after_success(monkeypatch):
     monkeypatch.setattr(device_commands, "command_state", state)
     monkeypatch.setattr(focused_live_page, "_ring_client", lambda: client)
 
+    state.record_siren_success(client, device, 30)
     page._finish_siren_command(device, 30, None, client=client)
     calls = []
     page._set_siren = lambda duration, *, client=None: calls.append((duration, client))
@@ -328,3 +339,117 @@ def test_focused_capability_refresh_uses_intercom_helper(monkeypatch):
 
     assert page._intercom_supported is True
     assert page._mic_btn.visible is True
+
+
+def siren_fixture(monkeypatch, endpoint):
+    from aiohttp.client_middlewares import build_client_middlewares
+
+    from halo_gtk import ring_client
+    from halo_gtk.ring_json import RingJsonTransport
+    from tests.test_alarm_rest import fake_auth
+
+    device = _Device()
+    device.device_api_id = device.id
+    device.family = "stickup_cams"
+    client = SimpleNamespace(
+        is_authenticated=True,
+        all_devices=[device],
+        _stopped=False,
+        _stop_event=threading.Event(),
+        _published_generation=8,
+    )
+    auth, *_ = fake_auth()
+
+    async def request(method, url, **options):
+        assert method == "PUT"
+        assert options["json"] is None
+        send = build_client_middlewares(endpoint, options["middlewares"])
+        return await send(SimpleNamespace(method=method, url=url))
+
+    auth._session.request = request
+    transport = RingJsonTransport(auth)
+    client._get_ring_json_transport = lambda: transport
+    monkeypatch.setattr(ring_client, "_client", client)
+    monkeypatch.setattr(ring_client, "_active_client_generation", 8)
+    return client, device, device_commands.DeviceCommandState()
+
+
+@pytest.mark.asyncio
+async def test_siren_dropped_reply_offers_stop_without_replay(monkeypatch):
+    from aiohttp import ClientConnectionError
+
+    from halo_gtk.ring_json import RingJsonError
+    from tests.test_alarm_rest import Response
+
+    calls = []
+
+    async def endpoint(request):
+        calls.append(str(request.url))
+        if len(calls) == 1:
+            raise ClientConnectionError("lost simulation")
+        return Response()
+
+    client, camera, state = siren_fixture(monkeypatch, endpoint)
+    with pytest.raises(RingJsonError) as error:
+        await state.camera_siren(client, camera, 30, 8)
+    assert error.value.possibly_sent and state.siren_active(client, camera)
+    with pytest.raises(RingJsonError, match="already-active"):
+        await state.camera_siren(client, camera, 30, 8)
+    await state.camera_siren(client, camera, 0, 8)
+    assert calls == [
+        "https://api.ring.com/clients_api/doorbots/12/siren_on?duration=30",
+        "https://api.ring.com/clients_api/doorbots/12/siren_off",
+    ]
+    assert not state.siren_active(client, camera)
+
+
+@pytest.mark.asyncio
+async def test_stop_supersedes_delayed_siren_activation_and_rejects_duplicate(monkeypatch):
+    from halo_gtk.ring_json import RingJsonError
+    from tests.test_alarm_rest import Response
+
+    sent = asyncio.Event()
+    resume = asyncio.Event()
+    calls = []
+
+    async def endpoint(request):
+        calls.append(request.url.path)
+        sent.set()
+        await resume.wait()
+        return Response()
+
+    client, camera, state = siren_fixture(monkeypatch, endpoint)
+    activation = asyncio.create_task(state.camera_siren(client, camera, 30, 8))
+    await asyncio.wait_for(sent.wait(), timeout=1)
+    assert state.siren_active(client, camera)
+    with pytest.raises(RingJsonError, match="busy"):
+        await state.camera_siren(client, camera, 30, 8)
+    stop = asyncio.create_task(state.camera_siren(client, camera, 0, 8))
+    await asyncio.sleep(0)
+    resume.set()
+    await asyncio.gather(stop, activation)
+    assert calls == ["/clients_api/doorbots/12/siren_on", "/clients_api/doorbots/12/siren_off"]
+    assert not state.siren_active(client, camera)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["camera", "account", "report"])
+async def test_siren_rechecks_current_camera_before_send(monkeypatch, change):
+    from halo_gtk.ring_json import RingJsonError
+
+    client, camera, state = siren_fixture(monkeypatch, lambda _: pytest.fail("unexpected send"))
+    transport = client._get_ring_json_transport()
+    earlier = transport._auth._session.request
+
+    async def request(*args, **kwargs):
+        if change == "camera":
+            client.all_devices = [_Device(camera.id)]
+        elif change == "account":
+            client._published_generation += 1
+        else:
+            camera.siren = 28
+        return await earlier(*args, **kwargs)
+
+    transport._auth._session.request = request
+    with pytest.raises(RingJsonError, match="camera-unavailable|already-active"):
+        await state.camera_siren(client, camera, 30, 8)

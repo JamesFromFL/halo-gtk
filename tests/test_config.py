@@ -445,3 +445,43 @@ def test_appearance_round_trip_and_invalid_fallback(tmp_path, monkeypatch):
     for invalid in (None, "automatic", {}, 1):
         config.save({"appearance": invalid})
         assert config.load()["appearance"] == "system"
+
+
+def test_broken_settings_preserved_until_explicit_reset(tmp_path, monkeypatch):
+    import pytest
+
+    from halo_gtk import config
+
+    _redirect_config_store(config, monkeypatch, tmp_path)
+    config.CONFIG_FILE.write_text('{"show_notifications":')
+    cfg = config.load()
+    assert config.read_failed()
+    assert not any(
+        cfg[k]
+        for k in ("show_notifications", "notification_preview_images", "notification_summaries")
+    )
+    with pytest.raises(OSError):
+        config.save(cfg)
+    assert config.CONFIG_FILE.read_text() == '{"show_notifications":'
+    config.reset()
+    assert next(tmp_path.glob("*.unreadable")).read_text() == '{"show_notifications":'
+    assert not config.read_failed()
+
+
+def test_transient_read_error_keeps_preferences_and_retries(tmp_path, monkeypatch):
+    from halo_gtk import config
+
+    _redirect_config_store(config, monkeypatch, tmp_path)
+    config.CONFIG_FILE.write_text('{"show_notifications":false,"appearance":"dark"}')
+    previous = config.load()
+    config.CONFIG_FILE.write_text('{"appearance":"light"}')
+    with monkeypatch.context() as m:
+
+        def unreadable(path=None):
+            raise PermissionError()
+
+        m.setattr(config, "_read_json_file", unreadable)
+        assert config.load() == previous
+        assert config.read_failed()
+    assert config.load()["appearance"] == "light"
+    assert not config.read_failed()

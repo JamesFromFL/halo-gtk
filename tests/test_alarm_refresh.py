@@ -230,3 +230,29 @@ async def test_refresh_result_is_incomplete_when_only_one_asset_answers():
     finally:
         stop.set()
         await task
+
+
+@pytest.mark.asyncio
+async def test_expired_panel_after_suspend_is_read_only_until_fresh_inventory():
+    now = [100.0]
+    service, transport, stop, task = await _start(monotonic_clock=lambda: now[0])
+    try:
+        before = service.snapshot.locations[0]
+        assert before.can_set_mode
+        transport.behavior = "none"
+        now[0] += 3600
+        assert (await service.refresh("loc", force=True)).status is AlarmRefreshStatus.TIMED_OUT
+        loc = service.snapshot.locations[0]
+        assert loc.security_panel.stale
+        assert not loc.can_set_mode
+        assert loc.assets[0].inventory_received_at == before.assets[0].inventory_received_at
+        assert service.snapshot.status.value == "degraded"
+        transport.behavior = "reply"
+        await service.refresh("loc", force=True)
+        loc = service.snapshot.locations[0]
+        assert not loc.security_panel.stale
+        assert loc.can_set_mode
+        assert service.snapshot.status.value == "online"
+    finally:
+        stop.set()
+        await task

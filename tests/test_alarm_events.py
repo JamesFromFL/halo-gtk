@@ -210,3 +210,87 @@ def test_explicit_uncategorized_active_panel_alarm_produces_generic_critical():
     assert len(events) == 1 and events[0].critical
     assert events[0].detail == "Alarm type unknown"
     assert reducer.update(value) == ()
+
+
+def test_reconnect_buffer_matches_latest_health_even_before_gtk_drains():
+    reducer, buffer = AlarmEventReducer(), AlarmEventBuffer()
+    for online in (True, False, True, False):
+        for event in reducer.update(snapshot(online=online)):
+            buffer.put(event)
+    assert [event.kind for event in buffer.drain()[0]] == ["connection-lost"]
+
+
+def test_unknown_older_episode_is_separate_from_current_emergency():
+    reducer = AlarmEventReducer()
+    reducer.update(snapshot(signal=AlarmSignal.FIRE))
+    value = snapshot(signal=AlarmSignal.UNKNOWN)
+    location = value.locations[0]
+    asset = location.assets[0]
+    co = replace(
+        asset.devices[1], kind=AlarmDeviceKind.CO_ALARM, signal=AlarmSignal.CARBON_MONOXIDE
+    )
+    now = replace(asset, devices=(asset.devices[0], co))
+    current = replace(value, locations=(replace(location, assets=(now,)),))
+    (event,) = reducer.update(current)
+    assert event.detail == "Carbon monoxide. Earlier reports unconfirmed: Fire"
+    assert not reducer.update(current)
+    cleared_co = replace(co, signal=AlarmSignal.NONE)
+    next_asset = replace(now, devices=(asset.devices[0], cleared_co))
+    assert not reducer.update(replace(value, locations=(replace(location, assets=(next_asset,)),)))
+    assert reducer.update(snapshot())[0].kind == "alarm-cleared"
+
+
+def test_loss_of_optional_bridge_does_not_drop_or_replay_hub_changes():
+    from tests.test_alarm_store import (
+        AssetSessionInfo,
+        DeviceInfoDocList,
+        DeviceInfoDocUpdate,
+        SessionInfo,
+        _device,
+        _registered_store,
+    )
+
+    reducer = AlarmEventReducer()
+    store, epoch = _registered_store(("base", "base_station_v1"), ("bridge", "beams_bridge_v1"))
+
+    def events(message):
+        return [
+            event.kind
+            for event in reducer.update(store.apply_message("location-1", message, epoch))
+        ]
+
+    def bridge(connection):
+        return SessionInfo((AssetSessionInfo("bridge", connection, "beams_bridge_v1"),))
+
+    panel = _device("panel", "security-panel", mode="none")
+    contact = _device("contact", "sensor.contact", faulted=False)
+    opened = _device("contact", "sensor.contact", faulted=True)
+    assert events(DeviceInfoDocList("bridge", ())) == []
+    assert events(DeviceInfoDocList("base", (panel, contact))) == []
+    assert events(bridge(Connection.OFFLINE)) == ["connection-lost"]
+    assert events(DeviceInfoDocUpdate("base", (opened,))) == ["contact"]
+    assert events(bridge(Connection.ONLINE)) == []
+    assert events(DeviceInfoDocList("bridge", ())) == ["connection-restored"]
+    assert events(DeviceInfoDocUpdate("base", (opened,))) == []
+
+
+def test_cellular_panel_does_not_mask_fresh_alarm_from_separate_online_hub():
+    value = snapshot(signal=AlarmSignal.FIRE)
+    location = value.locations[0]
+    panel = replace(location.assets[0], connection=Connection.CELLULAR_BACKUP, stale=True)
+    co = replace(
+        panel.devices[1],
+        asset_id="other",
+        kind=AlarmDeviceKind.CO_ALARM,
+        signal=AlarmSignal.CARBON_MONOXIDE,
+    )
+    other = replace(location.assets[0], asset_id="other", devices=(co,))
+    location = replace(
+        location,
+        connection=Connection.CELLULAR_BACKUP,
+        inventory=Inventory.PARTIAL,
+        assets=(panel, other),
+    )
+    assert location.active_signals == {AlarmSignal.CARBON_MONOXIDE}
+    (event,) = AlarmEventReducer().update(replace(value, locations=(location,)))
+    assert event.critical and event.detail == "Carbon monoxide"

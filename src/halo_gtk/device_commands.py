@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import threading
 import time
@@ -15,6 +16,9 @@ import gi
 gi.require_version("GLib", "2.0")
 
 from gi.repository import GLib  # noqa: E402
+
+from halo_gtk.camera_privacy import CAMERA_FAMILIES  # noqa: E402
+from halo_gtk.ring_json import RingJsonError  # noqa: E402
 
 _COMMAND_STATE_RECONCILE_SECONDS = 30.0
 
@@ -38,6 +42,15 @@ def reported_light_enabled(device) -> bool:
 def reported_siren_active(device) -> bool:
     """Parse the siren state formats exposed by supported Ring devices."""
     return _first_reported_state(device, ("siren",), include_active=True)
+
+
+def _siren_sample(client, device):
+    # The SDK's seconds_remaining changes only when inventory is replaced.
+    # Include the receipt time to distinguish successive reports of the same value.
+    try:
+        return getattr(client, "_last_device_update_at", None), device.siren
+    except Exception:
+        return None
 
 
 def command_failure_summary(name, error):
@@ -80,6 +93,9 @@ class _OptimisticState:
     light_expires_at: float | None = None
     siren_active_until: float | None = None
     siren_expires_at: float | None = None
+    siren_sample: tuple | None = None
+    pending_siren: asyncio.Task | None = None
+    pending_activation: bool = False
     # Retain identity-only devices so a recycled object id cannot inherit state.
     identity_device: Any | None = None
 
@@ -121,9 +137,15 @@ class DeviceCommandState:
     def siren_active(self, client, device) -> bool:
         with self._lock:
             state = self._state_for(client, device, create=False)
+            if state is not None and state.pending_activation:
+                return True
             if state is not None and state.siren_active_until is not None:
                 now = self._clock()
-                if state.siren_expires_at is not None and state.siren_expires_at > now:
+                if (
+                    state.siren_expires_at is not None
+                    and state.siren_expires_at > now
+                    and state.siren_sample == _siren_sample(client, device)
+                ):
                     return state.siren_active_until > now
                 state.siren_active_until = None
                 state.siren_expires_at = None
@@ -151,6 +173,88 @@ class DeviceCommandState:
                 now = self._clock()
                 state.siren_active_until = now + max(0, duration)
                 state.siren_expires_at = state.siren_active_until + _COMMAND_STATE_RECONCILE_SECONDS
+                state.siren_sample = _siren_sample(client, device)
+
+    async def camera_siren(self, client, device, duration, generation):
+        """Submit one guarded camera siren request from either view.
+
+        Stop may supersede an activation waiting for HTTP admission. Once an
+        activation was sent, the shared write lane orders Stop after it.
+        """
+        from halo_gtk.ring_client import _is_active_client_generation
+
+        identifier = getattr(device, "device_api_id", None)
+        if (
+            type(duration) is not int
+            or duration not in (0, 30)
+            or type(identifier) is not int
+            or not 0 < identifier < 10**19
+        ):
+            raise RingJsonError("invalid-siren-request")
+
+        task = asyncio.current_task()
+
+        def check_camera():
+            if (
+                not _is_active_client_generation(client, generation)
+                or not client.is_authenticated
+                or client._stopped
+                or client._stop_event.is_set()
+                or device.device_api_id != identifier
+                or device.family not in CAMERA_FAMILIES
+                or not any(candidate is device for candidate in client.all_devices)
+                or not has_capability(device, "siren")
+            ):
+                raise RingJsonError("camera-unavailable")
+
+        check_camera()
+        with self._lock:
+            state = self._state_for(client, device, create=True)
+            if state.pending_siren and (duration or not state.pending_activation):
+                raise RingJsonError("siren-busy")
+            if duration and self.siren_active(client, device):
+                raise RingJsonError("siren-already-active")
+            state.pending_siren = task
+            state.pending_activation = bool(duration)
+            sample = _siren_sample(client, device)
+
+        def admission():
+            check_camera()
+            with self._lock:
+                if state.pending_siren is not task:
+                    raise RingJsonError("siren-superseded")
+                if (
+                    duration
+                    and reported_siren_active(device)
+                    and (state.siren_sample != _siren_sample(client, device))
+                ):
+                    raise RingJsonError("siren-already-active")
+
+        path = "on?duration=30" if duration else "off"
+        url = f"https://api.ring.com/clients_api/doorbots/{identifier}/siren_{path}"
+        try:
+            receipt = await client._get_ring_json_transport().request_write(
+                url, method="PUT", json=None, admission=admission
+            )
+            if not receipt.accepted:
+                raise RingJsonError("siren-not-accepted")
+            with self._lock:
+                if state.pending_siren is task:
+                    self.record_siren_success(client, device, duration)
+                    # An observation received during the write still counts
+                    # as a change from the state the user acted on.
+                    state.siren_sample = sample
+        except RingJsonError as exc:
+            # A lost activation response must still offer immediate Stop.
+            with self._lock:
+                if duration and exc.possibly_sent and state.pending_siren is task:
+                    self.record_siren_success(client, device, duration)
+            raise
+        finally:
+            with self._lock:
+                if state.pending_siren is task:
+                    state.pending_siren = None
+                    state.pending_activation = False
 
     def _state_for(self, client, device, *, create: bool) -> _OptimisticState | None:
         if client is None:

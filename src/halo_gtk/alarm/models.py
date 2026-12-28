@@ -395,6 +395,37 @@ class AlarmLocationSnapshot:
     def devices(self) -> tuple[AlarmDeviceSnapshot, ...]:
         return tuple(device for asset in self.assets for device in asset.devices)
 
+    def reported_signals(self) -> dict[tuple[str, str], AlarmSignal]:
+        """Current signals by source. Only an explicit NONE confirms a clear."""
+        signals = {}
+        for asset in self.assets:
+            if asset.stale or asset.connection is not AlarmConnectionStatus.ONLINE:
+                continue
+            for device in asset.devices:
+                if device.stale or device.epoch != self.epoch:
+                    continue
+                key = (asset.asset_id, device.zid)
+                if device.signal not in (AlarmSignal.NONE, AlarmSignal.UNKNOWN):
+                    signals[key] = device.signal
+                elif (
+                    device.kind is AlarmDeviceKind.SECURITY_PANEL
+                    and device.phase is AlarmPhase.ALARMING
+                ):
+                    signals[key] = AlarmSignal.UNKNOWN
+                elif device.signal is AlarmSignal.NONE:
+                    signals[key] = AlarmSignal.NONE
+        return signals
+
+    @property
+    def active_signals(self) -> frozenset[AlarmSignal]:
+        """Include the panel summary even for a provider without individual devices."""
+        values = set(self.reported_signals().values()) - {AlarmSignal.NONE}
+        if self.signal not in (AlarmSignal.NONE, AlarmSignal.UNKNOWN):
+            values.add(self.signal)
+        if not values and (self.triggered is TriState.ACTIVE or self.phase is AlarmPhase.ALARMING):
+            values.add(AlarmSignal.UNKNOWN)
+        return frozenset(values)
+
     @property
     def security_panel(self) -> AlarmDeviceSnapshot | None:
         match = None

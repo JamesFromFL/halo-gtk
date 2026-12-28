@@ -6,6 +6,7 @@ import copy
 import json
 import logging
 import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -112,9 +113,10 @@ _GRID_SIZES = {"small", "medium", "large"}
 # In-memory cache for the parsed settings, keyed by (path, mtime), so the many
 # config.load() callers don't re-read + re-parse + re-normalise the file on every
 # call (e.g. per Ring event, per history row). Invalidated on save()/reset().
-_cache_lock = threading.Lock()
+_cache_lock = threading.RLock()
+_read_error: Path | None = None
 _cached_config: dict[str, Any] | None = None
-_cached_key: tuple[str, float | None] | None = None
+_cached_key: tuple[str, tuple[int, int, int] | None] | None = None
 
 
 def _coerce_bool(value: Any, default: bool) -> bool:
@@ -178,16 +180,12 @@ def _settings():
 
 def _read_json_file(path: Path | None = None) -> dict[str, Any] | None:
     path = path or CONFIG_FILE
-    if not path.exists():
-        return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        _log.warning("Failed to load config from %s: %s", path, exc)
+    except FileNotFoundError:
         return None
     if not isinstance(data, dict):
-        _log.warning("Failed to load config: expected object, got %s", type(data).__name__)
-        return None
+        raise ValueError("Expected a settings object")
     return data
 
 
@@ -338,7 +336,11 @@ def _migrate_existing_config_to_json() -> None:
     """Persist old JSON or GSettings values into the new JSON settings file."""
     global _MIGRATED_GSETTINGS_TO_JSON
 
-    if CONFIG_FILE.exists():
+    try:
+        CONFIG_FILE.stat()
+    except FileNotFoundError:
+        pass
+    else:
         return
 
     data = _read_json_file(LEGACY_CONFIG_FILE)
@@ -370,24 +372,45 @@ def _migrate_existing_config_to_json() -> None:
 
 
 def load() -> dict:
-    _migrate_existing_config_to_json()
-    return _load_cached()
+    global _read_error
+    with _cache_lock:
+        try:
+            _migrate_existing_config_to_json()
+            result = _load_cached()
+        except (OSError, ValueError, RecursionError) as exc:
+            if _read_error != CONFIG_FILE:
+                _log.warning("Cannot read settings (%s). Saving suspended.", type(exc).__name__)
+            _read_error = CONFIG_FILE
+            if _cached_key and _cached_key[0] == str(CONFIG_FILE) and _cached_key[1] is not None:
+                return copy.deepcopy(_cached_config)
+            return dict(
+                defaults(),
+                show_notifications=False,
+                notification_preview_images=False,
+                notification_summaries=False,
+                notify_alarm=False,
+            )
+        _read_error = None
+        return result
+
+
+def read_failed() -> bool:
+    with _cache_lock:
+        return _read_error == CONFIG_FILE
 
 
 def _load_cached() -> dict:
-    try:
-        mtime = CONFIG_FILE.stat().st_mtime
-    except OSError:
-        mtime = None
-    key = (str(CONFIG_FILE), mtime)
     global _cached_config, _cached_key
-    with _cache_lock:
-        if _cached_config is not None and _cached_key == key:
-            return copy.deepcopy(_cached_config)
-        config = _load_json()
-        _cached_config = config
+    try:
+        info = CONFIG_FILE.stat()
+        stamp = info.st_ino, info.st_mtime_ns, info.st_size
+    except FileNotFoundError:
+        stamp = None
+    key = (str(CONFIG_FILE), stamp)
+    if _cached_config is None or _cached_key != key:
+        _cached_config = _load_json()
         _cached_key = key
-        return copy.deepcopy(config)
+    return copy.deepcopy(_cached_config)
 
 
 def _invalidate_cache() -> None:
@@ -398,8 +421,12 @@ def _invalidate_cache() -> None:
 
 
 def save(config: dict) -> None:
-    _write_json_file(config)
-    _invalidate_cache()
+    with _cache_lock:
+        load()
+        if read_failed():
+            raise OSError("Restore or reset unreadable settings before saving")
+        _write_json_file(config)
+        _invalidate_cache()
 
 
 def defaults() -> dict[str, Any]:
@@ -413,9 +440,15 @@ def reset() -> dict[str, Any]:
     if settings is not None:
         _reset_gsettings(settings)
 
-    if CONFIG_FILE.exists():
-        CONFIG_FILE.unlink()
-    if LEGACY_CONFIG_FILE.exists():
-        LEGACY_CONFIG_FILE.unlink()
-    _invalidate_cache()
+    global _read_error
+    with _cache_lock:
+        for path in (CONFIG_FILE, LEGACY_CONFIG_FILE):
+            try:
+                _read_json_file(path)
+            except (ValueError, RecursionError):
+                path.rename(path.with_name(f"{path.name}.{uuid.uuid4().hex}.unreadable"))
+            else:
+                path.unlink(missing_ok=True)
+        _read_error = None
+        _invalidate_cache()
     return defaults()

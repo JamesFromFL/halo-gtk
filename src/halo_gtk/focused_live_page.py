@@ -94,6 +94,13 @@ class FocusedLivePage(Gtk.Box):
         )
         title_copy.append(self._lighting_label)
         top_bar.append(title_copy)
+        self._monitoring_status = Gtk.Label(xalign=0, wrap=True, visible=False)
+        title_copy.append(self._monitoring_status)
+        self._stop_all_btn = Gtk.Button(
+            label="Stop All", tooltip_text="Stop all live cameras", visible=False
+        )
+        self._stop_all_btn.connect("clicked", self._on_stop_all)
+        top_bar.append(self._stop_all_btn)
 
         self._settings_btn = Gtk.Button(
             icon_name="preferences-system-symbolic",
@@ -162,7 +169,7 @@ class FocusedLivePage(Gtk.Box):
         play_box.append(self._play_btn)
         self._stop_btn = Gtk.Button(
             icon_name="media-playback-stop-symbolic",
-            tooltip_text="Stop live stream",
+            tooltip_text="Stop this camera in all views",
         )
         self._stop_btn.connect("clicked", self._on_stop)
         play_box.append(self._stop_btn)
@@ -320,6 +327,7 @@ class FocusedLivePage(Gtk.Box):
         self._set_volume_state(initial_volume)
         self._set_zoom(1.0)
         self._start_session()
+        self._refresh_monitoring_status()
 
     def leave(self) -> None:
         cancel_event = getattr(self, "_still_cancel_event", None)
@@ -364,26 +372,43 @@ class FocusedLivePage(Gtk.Box):
         self._set_controls_sensitive(True)
         self._apply_zoom()
 
-    def _stop_session(self) -> None:
+    def _stop_session(self, *, all_cameras: bool = False) -> None:
         if self._device is None:
             return
         self._cancel_live_ready_poll()
-        if self._session is not None:
-            lease = camera_privacy.acquire_current(self._device, "preview")
-            paintable = self._session.get_paintable()
-            if lease is not None and paintable is not None and self._session.has_current_frame():
-                self._still_paintable = paintable.get_current_image()
-                self._still_privacy_lease = lease
-            if camera_privacy.lease_is_current(self._still_privacy_lease):
-                self._video_view.set_paintable(self._still_paintable)
-            else:
-                self._clear_video_box()
-        # Release only this view's ownership; if Live Monitoring still owns the
-        # session the underlying stream keeps running (don't stop_device()).
-        self._stop_talking()
-        get_live_session_manager().release(self._device.id, owner=FOCUSED_OWNER)
-        self._session = None
-        self._set_controls_sensitive(False)
+        cancel_event = getattr(self, "_still_cancel_event", None)
+        if cancel_event is not None:
+            cancel_event.set()
+        session = self._session
+        try:
+            self._stop_talking()
+            if session is not None:
+                lease = camera_privacy.acquire_current(self._device, "preview")
+                paintable = session.get_paintable()
+                if lease is not None and paintable is not None and session.has_current_frame():
+                    self._still_paintable = paintable.get_current_image()
+                    self._still_privacy_lease = lease
+                if camera_privacy.lease_is_current(self._still_privacy_lease):
+                    self._video_view.set_paintable(self._still_paintable)
+                else:
+                    self._clear_video_box()
+        finally:
+            # Back drops only the focused owner. Stop must release the wall too,
+            # even when retaining the final still failed.
+            if all_cameras:
+                get_live_session_manager().stop_all()
+            elif session is not None:
+                get_live_session_manager().stop_camera(session)
+            self._session = None
+            self._set_controls_sensitive(False)
+            self._refresh_monitoring_status()
+
+    def _refresh_monitoring_status(self) -> None:
+        count, audible = get_live_session_manager().monitoring_counts()
+        label = "camera" if count == 1 else "cameras"
+        self._monitoring_status.set_label(f"Monitoring {count} {label} · {audible} unmuted")
+        self._monitoring_status.set_visible(bool(count))
+        self._stop_all_btn.set_visible(bool(count))
 
     def _clear_video_box(self) -> None:
         self._video_view.set_paintable(None)
@@ -395,6 +420,7 @@ class FocusedLivePage(Gtk.Box):
         if self._device is None:
             return
         self._refresh_lighting()
+        self._refresh_monitoring_status()
         view = camera_privacy.current_view(self._device)
         self._privacy_label.set_label(view.message)
         self._privacy_label.set_visible(view.reason != "allowed")
@@ -578,6 +604,7 @@ class FocusedLivePage(Gtk.Box):
         self._volume_scale.handler_unblock_by_func(self._on_volume_changed)
         if self._session is not None:
             self._session.set_volume(volume)
+            self._refresh_monitoring_status()
 
     def _on_volume_toggled(self, btn: Gtk.ToggleButton) -> None:
         self._set_volume_state(self._previous_volume if btn.get_active() else 0.0)
@@ -649,6 +676,9 @@ class FocusedLivePage(Gtk.Box):
 
     def _on_stop(self, *_args) -> None:
         self._stop_session()
+
+    def _on_stop_all(self, *_args) -> None:
+        self._stop_session(all_cameras=True)
 
     def _on_light_toggled(self, btn: Gtk.ToggleButton) -> None:
         self._refresh_light_icon()
@@ -723,6 +753,7 @@ class FocusedLivePage(Gtk.Box):
             body=f"Activate siren for {device_names.display_name(self._device)}?",
         )
         dialog.add_response("cancel", "Cancel")
+        dialog.add_response("stop", "Stop Siren")
         dialog.add_response("activate", "Activate")
         dialog.set_default_response("cancel")
         dialog.set_close_response("cancel")
@@ -735,34 +766,31 @@ class FocusedLivePage(Gtk.Box):
 
     def _on_siren_confirmed(self, _dialog, response: str, device, client, generation: int) -> None:
         if (
-            response == "activate"
+            response in {"activate", "stop"}
             and generation == self._view_generation
             and self._device is device
             and client is not None
             and _ring_client() is client
         ):
-            self._set_siren(30, client=client)
+            self._set_siren(30 if response == "activate" else 0, client=client)
 
     def _set_siren(self, duration: int, *, client=None) -> None:
         if self._device is None:
             return
-        setter = getattr(self._device, "async_set_siren", None)
         if client is None:
             client = _ring_client()
         device = self._device
-        if client is None or not callable(setter):
+        if client is None:
             self._finish_siren_command(
                 device,
                 duration,
                 RuntimeError("Siren control is unavailable"),
             )
             return
-        self._siren_btn.set_sensitive(False)
-        try:
-            command = setter(duration)
-        except Exception as exc:
-            self._finish_siren_command(device, duration, exc)
-            return
+        # Keep Stop available during a delayed or uncertain activation.
+        command = device_commands.command_state.camera_siren(
+            client, device, duration, client._published_generation
+        )
         device_commands.submit_observed(
             client,
             command,
@@ -782,11 +810,11 @@ class FocusedLivePage(Gtk.Box):
         *,
         client=None,
     ) -> bool:
-        if error is None:
-            device_commands.command_state.record_siren_success(client, device, duration)
+        if client is not None and _ring_client() is not client:
+            return GLib.SOURCE_REMOVE
         if self._device is device:
             self._siren_btn.set_sensitive(True)
-        if error is not None:
+        if error is not None and self._device is device:
             heading = "Could not stop siren" if duration == 0 else "Could not activate siren"
             self._present_device_command_error(heading, device, error)
         return GLib.SOURCE_REMOVE

@@ -15,6 +15,7 @@ from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
 from halo_gtk import (  # noqa: E402
     APP_ID,
     APP_VERSION,
+    account_recovery,
     autostart,  # noqa: E402
 )
 from halo_gtk import config as _config  # noqa: E402
@@ -25,6 +26,7 @@ from halo_gtk.window import RingWindow  # noqa: E402
 _log = logging.getLogger(__name__)
 
 _RESTORE_JOIN_TIMEOUT = 1
+_RESTORE_RETRY_DELAYS = (5, 15, 45, 120, 300)
 
 
 class RingApplication(Adw.Application):
@@ -39,6 +41,10 @@ class RingApplication(Adw.Application):
         self._suppress_initial_activate = start_background
         self._quitting = False
         self._restore_thread: threading.Thread | None = None
+        self._restore_retry_id = 0
+        self._restore_retry_attempt = 0
+        self._restore_retry_generation: int | None = None
+        self._network_handler = 0
         self._setup_actions()
 
     # ------------------------------------------------------------------
@@ -64,6 +70,9 @@ class RingApplication(Adw.Application):
             Notify.init("Halo")
         except (ValueError, ImportError):
             pass  # libnotify not available — graceful degradation
+        self._network_handler = Gio.NetworkMonitor.get_default().connect(
+            "network-changed", self._on_network_changed
+        )
         self.reconcile_autostart()
         self.apply_background_settings()
         if self._start_background:
@@ -80,7 +89,10 @@ class RingApplication(Adw.Application):
         if win is None:
             win = RingWindow(application=self)
         win.present()
-        self._start_session_restore()
+        if self.restore_retry_pending() or account_recovery.cleanup_pending():
+            self._show_restore_error()
+        else:
+            self._start_session_restore()
 
     def get_main_window(self) -> RingWindow | None:
         for win in self.get_windows():
@@ -88,67 +100,115 @@ class RingApplication(Adw.Application):
                 return win
         return None
 
+    def _cancel_restore_retry(self) -> None:
+        if self._restore_retry_id:
+            GLib.source_remove(self._restore_retry_id)
+            self._restore_retry_id = 0
+        self._restore_retry_generation = None
+
+    def _on_network_changed(self, _monitor, available: bool) -> None:
+        if available and self._restore_retry_id:
+            self._start_session_restore()
+
     def _start_session_restore(self) -> None:
-        """Restore cached Ring session without blocking GTK startup."""
-        from halo_gtk.ring_client import get_client
+        """Restore one cached session. Delayed retries never outrank user actions."""
+        from halo_gtk.ring_client import get_client, session_generation
 
-        existing_client = get_client()
-        if existing_client is not None and existing_client.is_authenticated:
+        expected = self._restore_retry_generation
+        self._cancel_restore_retry()
+        generation = session_generation()
+        if self._quitting or (expected is not None and expected != generation):
             return
-        if self._restore_thread is not None and self._restore_thread.is_alive():
+        if get_client() is not None or self._restore_thread is not None:
             return
-
+        if account_recovery.cleanup_pending():
+            self._show_restore_error()
+            return
         self._restore_thread = threading.Thread(
             target=self._restore_session_worker,
+            args=(generation,),
             daemon=True,
         )
         self._restore_thread.start()
 
-    def _restore_session_worker(self) -> None:
+    def _restore_session_worker(self, generation: int) -> None:
         from halo_gtk.ring_client import (
-            get_client,
             init_client_from_cache,
             start_client,
             warm_account_email_cache,
         )
 
-        restored = False
+        retry = False
+
+        def retry_later():
+            nonlocal retry
+            retry = True
+
         try:
             warm_account_email_cache()
         except Exception as exc:
             _log.debug("Could not warm account email cache: %s", exc)
-        existing_client = get_client()
-        if existing_client is not None and existing_client.is_authenticated:
-            restored = True
-        else:
-            client = init_client_from_cache(
-                on_retryable_error=lambda: GLib.idle_add(self._show_restore_error)
-            )
-            # Don't spin up the FCM listener if the user quit mid-restore;
-            # do_shutdown stops the cached client it set.
-            if client is not None and not self._quitting and start_client(client):
-                restored = True
+        if self._quitting:
+            return
+        client = init_client_from_cache(
+            on_retryable_error=retry_later, expected_generation=generation
+        )
+        restored = client is not None and not self._quitting and start_client(client)
         if not self._quitting:
-            GLib.idle_add(self._finish_session_restore, restored)
+            # The guarded restore reserves exactly one session generation.
+            GLib.idle_add(self._finish_session_restore, restored, generation + 1 if retry else None)
+
+    def _retry_restore(self) -> bool:
+        self._restore_retry_id = 0
+        self._start_session_restore()
+        return GLib.SOURCE_REMOVE
 
     def _show_restore_error(self) -> bool:
         from halo_gtk.ring_client import get_client
 
         win = self.get_main_window()
         if not self._quitting and get_client() is None and win is not None and win.get_visible():
-            win.show_toast(
-                "Could not restore your Ring session. Your saved sign-in was kept.",
-                button_label="Retry",
-                callback=self._start_session_restore,
-            )
+            if account_recovery.cleanup_pending():
+                win.show_toast(
+                    "Saved sign-in cleanup is incomplete. Automatic sign-in is paused.",
+                    button_label="Settings",
+                    callback=lambda: self._on_settings(),
+                )
+            elif self.restore_retry_pending():
+                win.show_toast(
+                    "Ring alerts are offline. Retrying automatically.",
+                    button_label="Retry now",
+                    callback=self._start_session_restore,
+                )
         return GLib.SOURCE_REMOVE
 
-    def _finish_session_restore(self, restored: bool) -> bool:
-        if restored and not self._quitting:
+    def _finish_session_restore(self, restored: bool, retry_generation: int | None = None) -> bool:
+        from halo_gtk.ring_client import get_client, session_generation
+
+        self._restore_thread = None
+        if self._quitting:
+            return GLib.SOURCE_REMOVE
+        if restored:
+            self._restore_retry_attempt = 0
             win = self.get_main_window()
             if win is not None:
                 win.refresh()
+        elif retry_generation == session_generation() and get_client() is None:
+            self._restore_retry_generation = retry_generation
+            delay = _RESTORE_RETRY_DELAYS[self._restore_retry_attempt]
+            self._restore_retry_attempt = min(
+                self._restore_retry_attempt + 1, len(_RESTORE_RETRY_DELAYS) - 1
+            )
+            self._restore_retry_id = GLib.timeout_add_seconds(delay, self._retry_restore)
+            self._show_restore_error()
+        elif account_recovery.cleanup_pending():
+            self._show_restore_error()
         return GLib.SOURCE_REMOVE
+
+    def restore_retry_pending(self) -> bool:
+        from halo_gtk.ring_client import session_generation
+
+        return self._restore_retry_generation == session_generation()
 
     def apply_background_settings(self) -> None:
         cfg = _config.load()
@@ -189,6 +249,11 @@ class RingApplication(Adw.Application):
         from halo_gtk.save_jobs import shutdown as shutdown_saves
 
         self._quitting = True
+        if getattr(self, "_restore_retry_id", 0):
+            self._cancel_restore_retry()
+        if getattr(self, "_network_handler", 0):
+            Gio.NetworkMonitor.get_default().disconnect(self._network_handler)
+            self._network_handler = 0
         withdraw_camera_notifications()
         if not shutdown_saves():
             _log.warning("Save worker exceeded the shutdown cleanup allowance")

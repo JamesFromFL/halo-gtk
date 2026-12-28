@@ -192,3 +192,55 @@ async def test_success_cache_is_bound_to_generation_and_service(discovery):
     assert await client._async_refresh_alarm_discovery()
     assert len(calls) == 6
     assert reconciled == [("home",)] * 3
+
+
+@pytest.mark.asyncio
+async def test_general_read_failure_uses_bounded_independent_discovery(discovery):
+    from unittest.mock import AsyncMock
+
+    client, records, calls, reconciled = discovery
+    records.append({"location_id": "home"})
+    client._ring = SimpleNamespace(async_update_devices=AsyncMock(side_effect=TimeoutError))
+    with pytest.raises(TimeoutError):
+        await client._async_read_devices(client._ring)
+    assert reconciled == [("home",)]
+    assert len(calls) == 2
+    records.clear()
+    with pytest.raises(TimeoutError):
+        await client._async_read_devices(client._ring)
+    assert reconciled == [("home",), ()]
+
+
+@pytest.mark.asyncio
+async def test_camera_processing_failure_still_uses_new_hub_receipt(discovery, monkeypatch):
+    client, _, calls, reconciled = discovery
+
+    async def update():
+        client._ring._halo_alarm_hubs = {"base_stations": [{"location_id": "home"}]}
+
+    client._ring = SimpleNamespace(async_update_devices=update)
+
+    def fail(*args, **kwargs):
+        raise ValueError("unrelated camera")
+
+    monkeypatch.setattr(client, "_record_camera_privacy_receipt", fail)
+    with pytest.raises(ValueError, match="unrelated camera"):
+        await client._async_read_devices(client._ring)
+    assert reconciled == [("home",)]
+    assert not calls
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_membership_suspends_and_recovers_on_next_read(discovery):
+    from unittest.mock import AsyncMock
+
+    client, records, calls, reconciled = discovery
+    records.append({"location_id": None})
+    client._ring = SimpleNamespace(async_update_devices=AsyncMock(side_effect=TimeoutError))
+    with pytest.raises(TimeoutError):
+        await client._async_read_devices(client._ring)
+    assert reconciled == [None]
+    assert len(calls) == 2
+    records[0]["location_id"] = "home"
+    assert await client._async_refresh_alarm_discovery()
+    assert reconciled == [None, ("home",)]
