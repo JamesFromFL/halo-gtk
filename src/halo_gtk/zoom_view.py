@@ -49,6 +49,9 @@ class ZoomPaintableView(Gtk.Widget):
         self.set_pan(self._pan_x + dx * 32, self._pan_y + dy * 32)
         return True
 
+    def get_paintable(self):
+        return self._paintable
+
     def set_paintable(self, paintable) -> None:
         self._disconnect_paintable()
         self._paintable = paintable

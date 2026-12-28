@@ -257,7 +257,12 @@ def test_current_privacy_does_not_revoke_access_to_existing_history_recordings(m
     observe(client.camera_privacy, device)
     device.async_recording_url = AsyncMock(return_value="https://fixture.invalid/history")
     monkeypatch.setattr(client, "_run", asyncio.run)
-    assert client.recording_url(device, 8) == "https://fixture.invalid/history"
+    client._published_generation = 5
+    client._authenticated = True
+    client._ring = SimpleNamespace(devices=lambda: SimpleNamespace(all_devices=[device]))
+    monkeypatch.setattr(ring_client, "_client", client)
+    monkeypatch.setattr(ring_client, "_active_client_generation", 5)
+    assert client.recording_url(device, 8, 5) == "https://fixture.invalid/history"
     device.async_recording_url.assert_awaited_once_with(8)
 
 

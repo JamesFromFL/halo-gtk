@@ -71,7 +71,7 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def safe_directory(path: Path, *, owned: bool = True) -> None:
+def safe_directory(path: Path, *, owned: bool = True, create: bool = True) -> None:
     """Reject symlinks anywhere, and foreign ownership at installer boundaries."""
     if not path.is_absolute() or any(ord(c) < 32 for c in str(path)):
         raise InstallError(f"Invalid absolute path: {path}")
@@ -82,8 +82,10 @@ def safe_directory(path: Path, *, owned: bool = True) -> None:
                 raise InstallError(f"Directory is a symlink or non-directory: {parent}")
             if info.st_mode & stat.S_IWOTH and not info.st_mode & stat.S_ISVTX:
                 raise InstallError(f"Unsafe writable ancestor: {parent}")
-        else:
+        elif create:
             parent.mkdir(mode=0o700)
+        else:
+            raise InstallError(f"Missing managed directory: {parent}")
     if owned and path.stat().st_uid != os.getuid():
         raise InstallError(f"Directory is owned by another user: {path}")
 
@@ -279,6 +281,29 @@ def quote_exec(value: str) -> str:
     return '"' + value.replace("\\", "\\\\") + '"'
 
 
+def owns_autostart(snapshot, launcher: Path) -> bool:
+    """Only exact generated entries belong to this native installation."""
+    command = quote_exec(str(launcher))
+    contents = base64.b64decode(snapshot["data"]).decode(errors="replace")
+    template = (
+        "[Desktop Entry]\nType=Application\nName=Halo\nComment=Start Halo\nExec={}\n"
+        f"Icon={APP_ID}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+    )
+    return contents in (template.format(command), template.format(command + " --background"))
+
+
+def remove_checkout_autostart() -> None:
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    if not config.is_absolute():
+        config = Path.home() / ".config"
+    path = config / "autostart" / f"{APP_ID}.desktop"
+    if path.is_symlink() or not path.is_file():
+        return
+    snapshot = file_snapshot(path)
+    if snapshot and owns_autostart(snapshot, Path.home() / ".local/bin/halo-gtk"):
+        restore_file(path, None)
+
+
 def default_root() -> Path:
     home = Path.home()
     value = Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share")
@@ -341,6 +366,7 @@ class Manager:
         }
         self.journal = root / "transaction.json"
         self.installation = root / "installation.json"
+        self.cleanup = root / "cleanup.json"
         config = Path(os.environ.get("XDG_CONFIG_HOME") or self.home / ".config")
         if home is not None or not config.is_absolute():
             config = self.home / ".config"
@@ -366,7 +392,7 @@ class Manager:
         if not isinstance(name, str) or not RELEASE_ID.fullmatch(name):
             raise InstallError("Invalid release identifier")
         path = self.root / "releases" / name
-        safe_directory(path)
+        safe_directory(path, create=False)
         return path
 
     def pointer(self, name: str) -> str | None:
@@ -483,7 +509,8 @@ class Manager:
         self, repository: Path, ref: str, *, uv: str = "uv", python: str = sys.executable
     ) -> str:
         temporary = self.root / ("stage-" + uuid.uuid4().hex)
-        safe_directory(temporary)
+        safe_directory(self.root, create=False)
+        temporary.mkdir(mode=0o700)
         completed = False
         try:
             revision = self._run(
@@ -561,7 +588,9 @@ class Manager:
                 except (InstallError, OSError, KeyError):
                     continue
             name = f"{revision[:12]}-{lock[:12]}-{uuid.uuid4().hex[:12]}"
-            release = self.release(name)
+            release = self.root / "releases" / name
+            safe_directory(release.parent, create=False)
+            release.mkdir(mode=0o700)
             with self.lease(name):
                 json_write(release / "candidate.json", {"format": FORMAT, "release": name})
                 os.rename(source, release / "source")
@@ -590,6 +619,11 @@ class Manager:
         finally:
             if completed:
                 shutil.rmtree(temporary)
+            else:
+                # Keep command diagnostics, never a second full source tree.
+                (temporary / "source.tar").unlink(missing_ok=True)
+                if (temporary / "source").exists():
+                    shutil.rmtree(temporary / "source")
 
     def _build(self, release: Path, *, uv: str, python: str):
         safe_directory(self.root / "build-cache")
@@ -689,8 +723,9 @@ class Manager:
         }
 
     def recover(self) -> bool:
+        recovered = self._finish_cleanup()
         if not self.journal.exists():
-            return False
+            return recovered
         transaction = json_read(self.journal)
         if (
             not isinstance(transaction, dict)
@@ -751,12 +786,38 @@ class Manager:
             if "autostart_before" in transaction:
                 restore_file(self.autostart, transaction["autostart_before"])
         elif transaction.get("operation") == "uninstall":
-            self._remove_releases(transaction["releases"])
+            self._remove_releases(transaction["releases"], committed=True)
         self.journal.unlink()
         sync_directory(self.root)
         return True
 
-    def _remove_releases(self, names):
+    def _finish_cleanup(self) -> bool:
+        """Resume removal after a rename, even if candidate.json is already gone."""
+        if not self.cleanup.exists():
+            return False
+        receipt = json_read(self.cleanup)
+        if (
+            not isinstance(receipt, dict)
+            or receipt.get("format") != FORMAT
+            or not isinstance(receipt.get("destination"), str)
+            or not re.fullmatch(r"removing-[a-f0-9]{32}", receipt["destination"])
+            or type(receipt.get("device")) is not int
+            or type(receipt.get("inode")) is not int
+        ):
+            raise InstallError("Invalid release cleanup receipt")
+        destination = self.root / receipt["destination"]
+        if os.path.lexists(destination):
+            safe_directory(destination, create=False)
+            info = destination.lstat()
+            if (info.st_dev, info.st_ino) != (receipt["device"], receipt["inode"]):
+                raise InstallError("Cleanup directory changed outside the transaction")
+            shutil.rmtree(destination)
+            sync_directory(self.root)
+        self.cleanup.unlink()
+        sync_directory(self.root)
+        return True
+
+    def _remove_releases(self, names, *, committed=False):
         if not isinstance(names, list) or len(set(names)) != len(names):
             raise InstallError("Invalid release cleanup journal")
         with contextlib.ExitStack() as stack:
@@ -765,16 +826,50 @@ class Manager:
                 if not isinstance(name, str) or not RELEASE_ID.fullmatch(name):
                     raise InstallError("Invalid release cleanup identifier")
                 path = self.root / "releases" / name
-                if not path.exists() and not path.is_symlink():
+                if not os.path.lexists(path):
                     continue
-                safe_directory(path)
+                if committed and not os.path.lexists(path / "candidate.json"):
+                    # Older installers deleted contents in place. Retain any
+                    # unidentifiable remnants without stranding the journal.
+                    print(f"Keeping unmarked release entry: {name}", file=sys.stderr)
+                    continue
                 self._candidate(name)
                 stack.enter_context(self.lease(name))
                 paths.append(path)
             for path in paths:
-                shutil.rmtree(path)
+                # Rename while leased, then only clean the original directory
+                # identity. Recovery before the rename leaves the candidate intact.
+                info = path.lstat()
+                destination = self.root / ("removing-" + uuid.uuid4().hex)
+                if os.path.lexists(destination):
+                    raise InstallError("Cleanup destination already exists")
+                json_write(
+                    self.cleanup,
+                    {
+                        "format": FORMAT,
+                        "destination": destination.name,
+                        "device": info.st_dev,
+                        "inode": info.st_ino,
+                    },
+                )
+                self.checkpoint("cleanup-prepared")
+                path.rename(destination)
+                sync_directory(self.root)
+                sync_directory(path.parent)
+                self.checkpoint("cleanup-renamed")
+                self._finish_cleanup()
                 self.checkpoint("removed-" + path.name)
-            sync_directory(self.root / "releases")
+
+    def _owned_releases(self):
+        for path in sorted((self.root / "releases").iterdir()):
+            try:
+                self._candidate(path.name)
+            except (InstallError, OSError):
+                if path.name in (self.pointer("current"), self.pointer("previous")):
+                    raise
+                print(f"Keeping unrecognized release entry: {path.name!r}", file=sys.stderr)
+                continue
+            yield path
 
     def _candidate(self, name: str) -> None:
         marker = json_read(self.release(name) / "candidate.json")
@@ -785,8 +880,8 @@ class Manager:
         self.recover()
         protected = {self.pointer("current"), self.pointer("previous")}
         removed = []
-        for path in sorted((self.root / "releases").iterdir()):
-            if path.name in protected or not RELEASE_ID.fullmatch(path.name) or path.is_symlink():
+        for path in self._owned_releases():
+            if path.name in protected:
                 continue
             try:
                 self._remove_releases([path.name])
@@ -799,17 +894,21 @@ class Manager:
         self.recover()
         self.manifest(name)
         current = self.pointer("current")
-        if current == name:
-            return
+        repairing = current == name
         with contextlib.ExitStack() as stack:
-            if current:
+            if current and not repairing:
                 stack.enter_context(self.lease(current))
             stack.enter_context(self.lease(name))
             self._health(self.release(name))
             installed = self.installed()
             before = {key: file_snapshot(path) for key, path in self.assets.items()}
+            if repairing and not installed:
+                raise InstallError("Missing installation metadata. Cannot repair safely.")
             if installed:
-                if before != installed["published"]:
+                if any(
+                    value != installed["published"][key] and not (repairing and value is None)
+                    for key, value in before.items()
+                ):
                     raise InstallError(
                         "Managed desktop files were changed; refusing to overwrite them"
                     )
@@ -820,6 +919,8 @@ class Manager:
             elif installed is None and checkout_running(self.assets["launcher"]):
                 raise Busy("The checkout app is running; close it before migration")
             after = self.desired_assets()
+            if repairing and before == after:
+                return
             transaction = {
                 "format": FORMAT,
                 "phase": "prepared",
@@ -839,7 +940,8 @@ class Manager:
                 transaction["phase"] = "published"
                 json_write(self.journal, transaction)
                 self.checkpoint("published")
-                self.set_pointer("previous", current)
+                if not repairing:
+                    self.set_pointer("previous", current)
                 self.checkpoint("previous")
                 self.set_pointer("current", name)
                 self.checkpoint("current")
@@ -878,8 +980,11 @@ class Manager:
         current, previous = self.pointer("current"), self.pointer("previous")
         releases = []
         for path in sorted((self.root / "releases").iterdir()):
-            if not RELEASE_ID.fullmatch(path.name):
-                raise InstallError("Unexpected file in managed releases")
+            try:
+                self._candidate(path.name)
+            except (InstallError, OSError):
+                releases.append({"release": path.name, "validated": False, "unrecognized": True})
+                continue
             try:
                 metadata = self.manifest(path.name)
                 releases.append(
@@ -899,10 +1004,9 @@ class Manager:
         installed = self.installed()
         if installed is None:
             return
-        releases = list((self.root / "releases").iterdir())
+        releases = list(self._owned_releases())
         with contextlib.ExitStack() as stack:
             for path in releases:
-                self._candidate(path.name)
                 stack.enter_context(self.lease(path.name))
             before = {key: file_snapshot(path) for key, path in self.assets.items()}
             if before != installed["published"]:
@@ -926,7 +1030,7 @@ class Manager:
                 and installed["originals"]["launcher"] is None
             ):
                 autostart = file_snapshot(self.autostart)
-                if autostart and self._owns_autostart(autostart):
+                if autostart and owns_autostart(autostart, self.assets["launcher"]):
                     transaction.update(autostart_before=autostart, autostart_after=None)
             json_write(self.journal, transaction)
             try:
@@ -947,15 +1051,6 @@ class Manager:
         # Drop the preflight leases before recovery reacquires them for cleanup.
         # The journal remains until deletion succeeds; interrupted cleanup retries.
         self.recover()
-
-    def _owns_autostart(self, snapshot) -> bool:
-        command = quote_exec(str(self.assets["launcher"]))
-        contents = base64.b64decode(snapshot["data"]).decode(errors="replace")
-        template = (
-            "[Desktop Entry]\nType=Application\nName=Halo\nComment=Start Halo\nExec={}\n"
-            f"Icon={APP_ID}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
-        )
-        return contents in (template.format(command), template.format(command + " --background"))
 
     def launch(self, arguments: list[str]) -> None:
         # The installer lock closes the pointer-read/lease-acquire race.
@@ -994,6 +1089,7 @@ def main():
         sub.add_argument("--uv", default="uv")
         sub.add_argument("--python", default=sys.executable)
         sub.add_argument("--replace-checkout", action="store_true")
+    commands.add_parser("remove-checkout-autostart")
     sub = commands.add_parser("checkout-guard")
     sub.add_argument("operation", choices=("install", "update", "uninstall"))
     sub = commands.add_parser("activate")
@@ -1005,6 +1101,9 @@ def main():
     sub.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     try:
+        if args.action == "remove-checkout-autostart":
+            remove_checkout_autostart()
+            return
         if args.action == "checkout-guard":
             checkout_guard(args.operation)
             return

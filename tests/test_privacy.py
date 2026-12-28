@@ -92,3 +92,28 @@ def test_clear_debug_logs_does_not_truncate_active_symlink_target(monkeypatch, t
         handler.close()
 
     assert outside.read_text() == "preserve"
+
+
+def test_clear_wall_previews_drops_blur_and_rejects_queued_result():
+    import threading
+    from unittest.mock import Mock
+
+    from halo_gtk.cameras_page import CamerasPage
+
+    page = CamerasPage.__new__(CamerasPage)
+    page._snapshot_cancel_event = cancel = threading.Event()
+    page._snapshot_generation = 4
+    page._snapshot_cache = {1: b"clear"}
+    page._snapshot_cache_leases = {1: object()}
+    page._obscured_previews = {1: object()}
+    page._snapshot_inflight_generations = {1: 4}
+    page._snapshot_pending_events = {1: object()}
+    page._snapshot_restart_timer_ids = {1}
+    page._cards = {1: Mock()}
+    page._snapshot_updates_active = False
+    page.clear_cached_previews()
+    page._set_card_snapshot(1, b"late", 4)
+    assert cancel.is_set()
+    page._cards[1].clear_snapshot.assert_called_once()
+    assert not page._obscured_previews and not page._snapshot_cache
+    assert not page._snapshot_pending_events

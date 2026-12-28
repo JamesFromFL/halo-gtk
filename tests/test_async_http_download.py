@@ -62,8 +62,8 @@ def fake_session(monkeypatch, response):
 
 
 @pytest.mark.asyncio
-async def test_signed_url_is_literal_and_transport_is_cookieless(monkeypatch, tmp_path):
-    response = AsyncResponse(headers={"Content-Length": "5"})
+async def test_signed_url_is_literal_and_transport_is_cookieless(monkeypatch, tmp_path, mp4_bytes):
+    response = AsyncResponse(headers={"Content-Length": str(len(mp4_bytes))}, chunks=[mp4_bytes])
     session, options = fake_session(monkeypatch, response)
     signed = "https://example.test/a%2Fb?sig=a%2Bb%2f&key=a+b&n=%31"
     result = await http_download.async_download_https(signed, tmp_path / "video.mp4")
@@ -72,7 +72,7 @@ async def test_signed_url_is_literal_and_transport_is_cookieless(monkeypatch, tm
     assert isinstance(options["cookie_jar"], http_download.aiohttp.DummyCookieJar)
     assert options["auto_decompress"] is False
     assert options["trust_env"] is False
-    assert result.read_bytes() == b"video"
+    assert result.read_bytes() == mp4_bytes
 
 
 @pytest.mark.asyncio
@@ -193,3 +193,22 @@ async def test_active_job_cancellation_closes_native_transport_and_removes_parti
         async with asyncio.timeout(2):
             while manager._loop is not None and not manager._loop.is_closed():
                 await asyncio.sleep(0.005)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,body",
+    [(200, b""), (204, b""), (206, b"partial"), (200, b"<html>unavailable</html>"), (200, None)],
+)
+async def test_incomplete_recording_keeps_existing_file(
+    monkeypatch, tmp_path, status, body, mp4_bytes
+):
+    fake_session(
+        monkeypatch, AsyncResponse(status=status, chunks=[mp4_bytes[:-8] if body is None else body])
+    )
+    dest = tmp_path / "old.mp4"
+    dest.write_bytes(b"old")
+    with pytest.raises(http_download.DownloadError):
+        await http_download.async_download_https("https://example.test/clip", dest)
+    assert dest.read_bytes() == b"old"
+    assert not list(tmp_path.glob("*.part"))

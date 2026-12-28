@@ -13,4 +13,8 @@ def test_public_properties_redact_sensitive_allowlisted_keys():
     properties = inspect_ring_power._public_properties(Device(), power_only=False)
 
     assert properties["address"] == "<redacted>"
-    assert properties["name"] == "Front Door"
+    assert properties["name"] == "<redacted>"
+
+
+def test_long_urls_are_filtered_before_shortening():
+    assert inspect_ring_power._sanitize("https://example.test/" + "x" * 420) == "<redacted-url>"

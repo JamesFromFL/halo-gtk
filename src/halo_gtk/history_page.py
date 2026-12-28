@@ -8,6 +8,7 @@ import re
 import threading
 import weakref
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -22,7 +23,7 @@ from gi.repository import Adw, Gdk, GLib, Gst, Gtk, Pango  # noqa: E402
 from halo_gtk import activity_icons, device_names, favorites, media_paths, save_jobs  # noqa: E402
 from halo_gtk import config as _cfg  # noqa: E402
 from halo_gtk.http_download import DownloadError, async_download_https  # noqa: E402
-from halo_gtk.ring_client import get_client  # noqa: E402
+from halo_gtk.ring_client import RingClient, get_client  # noqa: E402
 from halo_gtk.ring_events import normalized_event_kind  # noqa: E402
 from halo_gtk.zoom_view import (  # noqa: E402
     ZOOM_MAX,
@@ -803,6 +804,52 @@ class _VideoPlayer(Gtk.Box):
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class RecordingSelection:
+    """Keep immutable account, camera and clip identity through UI and worker handoffs."""
+
+    client: RingClient
+    generation: int
+    device: object | None
+    event_id: int | str | None
+    local_path: str | None
+
+    def current(self) -> bool:
+        if self.local_path:
+            archive = favorites.archive_directory()
+            if (
+                self.device is not None
+                or archive is None
+                or Path(self.local_path).parent != archive / "videos"
+            ):
+                return False
+        return (
+            self.client is not None
+            and get_client() is self.client
+            and self.client.recording_target_current(self.device, self.generation)
+        )
+
+    def url(self):
+        if self.device is None or self.event_id is None or not self.current():
+            return None
+        return self.client.recording_url(self.device, self.event_id, self.generation)
+
+    def matches(self, event: dict) -> bool:
+        return (
+            self.device is event.get("_device")
+            and self.event_id == event.get("id")
+            and self.local_path == event.get("_local_video_path")
+            and self.current()
+        )
+
+
+def _dismiss_removal(page) -> None:
+    dialog = getattr(page, "_removal_dialog", None)
+    if dialog is not None:
+        page._removal_dialog = None
+        dialog.force_close()
+
+
 class HistoryPage(Gtk.Box):
     """Adw.NavigationSplitView — event list on left, player on right."""
 
@@ -824,6 +871,9 @@ class HistoryPage(Gtk.Box):
         self._history_exhausted_device_ids: set[int] = set()
         self._history_failed_device_ids: set[int] = set()
         self._history_client = None
+        self._history_account_generation = None
+        self._selection: RecordingSelection | None = None
+        self._removal_dialog = None
         self._history_loading = False
         self._history_exhausted = False
         self._history_request_generation = 0
@@ -837,6 +887,7 @@ class HistoryPage(Gtk.Box):
         return self._nav_split
 
     def do_unroot(self) -> None:
+        _dismiss_removal(self)
         self._alarm_history.deactivate(clear=True)
         self._history_request_generation += 1
         self._playback_request_generation += 1
@@ -1085,7 +1136,11 @@ class HistoryPage(Gtk.Box):
                 "document-save-symbolic", "Download to ~/Videos/halo-gtk/", self._on_download
             )
         )
-        actions_box.append(_action_btn("edit-delete-symbolic", "Delete event", self._on_delete))
+        self._delete_local_btn = _action_btn(
+            "edit-delete-symbolic", "Delete local copy…", self._on_delete
+        )
+        self._delete_local_btn.set_visible(False)
+        actions_box.append(self._delete_local_btn)
         self._clear_event_details()
 
         from halo_gtk.alarm_history import AlarmHistoryView
@@ -1210,6 +1265,8 @@ class HistoryPage(Gtk.Box):
 
     def on_page_hidden(self) -> None:
         """Stop playback and reject delayed history work after page exit."""
+        _dismiss_removal(self)
+        self._selection = None
         self._save_ui_generation = getattr(self, "_save_ui_generation", 0) + 1
         self._history_request_generation += 1
         self._playback_request_generation += 1
@@ -1226,9 +1283,12 @@ class HistoryPage(Gtk.Box):
         select_event_id: int | None = None,
     ) -> None:
         """Load event history.  Optionally pre-select *filter_device_id*."""
+        _dismiss_removal(self)
+        self._selection = None
         self._save_ui_generation = getattr(self, "_save_ui_generation", 0) + 1
         client = get_client()
         self._history_client = client
+        self._history_account_generation = getattr(client, "_published_generation", None)
         if client is None or not client.is_authenticated:
             self._show_signed_out_state()
             return
@@ -1269,6 +1329,8 @@ class HistoryPage(Gtk.Box):
         self._events = []
         self._selected_device_id = None
         self._pending_event_id = None
+        _dismiss_removal(self)
+        self._selection = None
         self._current_event = None
         self._player.stop()
         self._clear_event_details()
@@ -1615,7 +1677,19 @@ class HistoryPage(Gtk.Box):
         event = getattr(row, "_event_data", None)
         if event is None:
             return
+        selection = RecordingSelection(
+            self._history_client,
+            self._history_account_generation,
+            event.get("_device"),
+            event.get("id"),
+            event.get("_local_video_path"),
+        )
+        if not selection.current():
+            self._show_save_toast("Camera or account changed. Refresh Activity.")
+            return
+        _dismiss_removal(self)
         self._player.stop()
+        self._selection = selection
         self._current_event = event
         self._update_favorite_button()
         self._update_event_details(event)
@@ -1635,77 +1709,52 @@ class HistoryPage(Gtk.Box):
 
         self._retry_current_recording()
 
+    def _selected_recording(self) -> RecordingSelection | None:
+        selection = self._selection
+        if selection and self._current_event is not None and selection.matches(self._current_event):
+            return selection
+        self._show_save_toast("Camera or account changed. Refresh Activity.")
+        return None
+
     def _retry_current_recording(self) -> None:
-        if self._current_event is None:
+        if self._current_event is None or (selection := self._selected_recording()) is None:
             return
         self._playback_request_generation += 1
-        generation = self._playback_request_generation
         threading.Thread(
             target=self._load_and_play,
-            args=(self._current_event, generation, self._history_client, self._save_ui_generation),
+            args=(selection, self._playback_request_generation, self._save_ui_generation),
             daemon=True,
         ).start()
 
-    def _load_and_play(self, event: dict, generation: int, client, ui_generation: int) -> None:
-        if get_client() is not client or generation != self._playback_request_generation:
-            return
-        local_path = event.get("_local_video_path")
-        if local_path:
-            self._queue_history_result(
-                client,
-                ui_generation,
-                "_load_file_if_current",
-                Path(local_path),
-                generation,
-                playback_generation=generation,
-            )
+    def _load_and_play(
+        self, selection: RecordingSelection, generation: int, ui_generation: int
+    ) -> None:
+        if not selection.current() or generation != self._playback_request_generation:
             return
 
-        device = event.get("_device")
-        event_id = event.get("id")
-        if client is None or device is None or event_id is None:
+        def deliver(method, *args):
             self._queue_history_result(
-                client,
-                ui_generation,
-                "_show_recording_error",
-                "No recording is available",
-                playback_generation=generation,
+                selection, ui_generation, method, *args, playback_generation=generation
             )
+
+        if selection.local_path:
+            deliver("_load_file_if_current", Path(selection.local_path), generation)
             return
         try:
-            url = client.recording_url(device, event_id)
+            url = selection.url()
             if url:
-                self._queue_history_result(
-                    client,
-                    ui_generation,
-                    "_load_url_if_current",
-                    url,
-                    generation,
-                    playback_generation=generation,
-                )
+                deliver("_load_url_if_current", url, generation)
             else:
-                self._queue_history_result(
-                    client,
-                    ui_generation,
-                    "_show_recording_error",
-                    "No recording is available",
-                    playback_generation=generation,
-                )
+                deliver("_show_recording_error", "No recording is available")
         except Exception as exc:
-            _log.debug("Failed to get recording URL for event %s: %s", event_id, exc)
-            self._queue_history_result(
-                client,
-                ui_generation,
-                "_show_recording_error",
-                "Could not load the recording. Try again.",
-                playback_generation=generation,
-            )
+            _log.debug("Could not load recording (%s)", type(exc).__name__)
+            deliver("_show_recording_error", "Could not load the recording. Try again.")
 
     def _show_recording_error(self, message: str) -> None:
         self._player.show_error(message)
 
     def _queue_history_result(
-        self, client, generation, method, *args, playback_generation=None
+        self, selection, generation, method, *args, playback_generation=None
     ) -> None:
         """Deliver an operation result only to its still-visible page and session."""
         reference = weakref.ref(self)
@@ -1714,7 +1763,8 @@ class HistoryPage(Gtk.Box):
             page = reference()
             if (
                 page is None
-                or get_client() is not client
+                or selection is not page._selection
+                or not selection.current()
                 or page.get_root() is None
                 or getattr(page, "_save_ui_generation", 0) != generation
                 or (
@@ -1747,29 +1797,33 @@ class HistoryPage(Gtk.Box):
 
     def _on_favorite(self, *_) -> None:
         ev = self._current_event
-        if ev is None:
+        if ev is None or not self._selected_recording() or not favorites.archive_available():
             return
         if ev.get("_metadata_missing"):
             _log.debug("Cannot remove local favorite with missing metadata from Favorite button")
             return
         if ev.get("_is_local_favorite") or favorites.cached_is_favorited(ev):
-            self._remove_local_favorite(ev)
+            self._confirm_remove_local_favorite(ev)
             return
 
         thumbnail = self._player.get_current_frame_png()
         self._start_media_save(ev, "favorite", thumbnail=thumbnail)
 
     def _start_media_save(self, event: dict, kind: str, *, thumbnail=None) -> None:
-        client = get_client()
-        device = event.get("_device")
-        event_id = event.get("id")
-        if client is None or device is None or event_id is None:
+        selection = self._selected_recording()
+        if selection is None or self._current_event is not event:
+            return
+        client, device, event_id = selection.client, selection.device, selection.event_id
+        event = dict(event)
+        if device is None or event_id is None:
             self._show_save_toast("No recording is available to save")
             return
 
         async def operation(job):
             job.checkpoint()
-            url = await asyncio.wrap_future(client.submit(device.async_recording_url(event_id)))
+            url = await asyncio.wrap_future(
+                client.submit(client.async_recording_url(device, event_id, selection.generation))
+            )
             job.checkpoint()
             if not url:
                 raise DownloadError("No recording is available")
@@ -1796,7 +1850,7 @@ class HistoryPage(Gtk.Box):
             "Saving favorite" if kind == "favorite" else "Saving recording",
             operation,
             on_success=finished,
-            is_current=lambda: get_client() is client,
+            is_current=selection.current,
         )
 
     def _show_save_toast(self, message: str, **kwargs):
@@ -1852,6 +1906,8 @@ class HistoryPage(Gtk.Box):
             if toast is not None:
                 toast.dismiss()
                 toasts.pop(id(job), None)
+            if is_current is not None and not is_current():
+                return
             if job.state == "succeeded":
                 page = page_ref()
                 if (
@@ -1862,7 +1918,7 @@ class HistoryPage(Gtk.Box):
                 ):
                     on_success(page, job.result)
                 window.show_toast(
-                    "Saved" if job.key[0] != "remove-favorite" else "Favorite removed"
+                    "Local copy deleted" if job.key[0] == "remove-favorite" else "Saved"
                 )
             elif job.state == "cancelled":
                 window.show_toast("Save cancelled")
@@ -1872,6 +1928,8 @@ class HistoryPage(Gtk.Box):
                     if isinstance(job.error, TimeoutError)
                     else "Could not save. Try again."
                 )
+                if job.key[0] == "remove-favorite":
+                    message = "Could not confirm deletion. Check Favorites."
                 window.show_toast(message)
                 _log.debug("Save failed (%s)", type(job.error).__name__)
 
@@ -1883,108 +1941,69 @@ class HistoryPage(Gtk.Box):
             self._show_save_toast("The save queue is full. Try again when another save finishes.")
             return None
 
-    def _remove_local_favorite(self, event: dict) -> None:
-        was_local = bool(event.get("_is_local_favorite"))
-
+    def _remove_local_favorite(self, event, selection) -> None:
         async def operation(job):
-            if event.get("_metadata_missing"):
-                local_path = event.get("_local_video_path")
-                job.begin_commit()
-                if local_path:
-                    Path(local_path).unlink(missing_ok=True)
-            else:
-                await favorites.async_remove_favorite(event, control=job)
+            if not await favorites.async_remove_favorite(event, control=job):
+                raise OSError("The saved copy is no longer available")
 
         def finished(page, _result):
-            favorite_id = favorites.favorite_id_for_event(event)
-            if was_local and (
-                page._current_event is event
-                or (
-                    favorite_id is not None
-                    and page._current_event is not None
-                    and favorite_id == favorites.favorite_id_for_event(page._current_event)
-                )
-            ):
-                page._reset_current_event()
-            favorites.request_reconcile(page._after_favorite_change, force=True)
+            page._after_local_removal(event)
 
-        key = favorites.favorite_id_for_event(event) or event.get("_local_video_path")
+        key = favorites.favorite_id_for_event(event) or event["_local_video_path"]
         self._submit_save_job(
-            get_client(),
+            selection.client,
             ("remove-favorite", key),
-            "Removing favorite",
+            "Deleting local copy",
             operation,
             on_success=finished,
+            is_current=selection.current,
         )
 
+    def _after_local_removal(self, event):
+        current = self._current_event
+        if current and current.get("_local_video_path") == event["_local_video_path"]:
+            self._reset_current_event()
+        favorites.request_reconcile(self._after_favorite_change, force=True)
+
     def _after_favorite_change(self) -> bool:
+        if self._history_client is not get_client():
+            return GLib.SOURCE_REMOVE
+        if favorites.archive_read_failed():
+            self._show_save_toast("Could not read Favorites. Check the archive in Settings.")
         self._update_favorite_button()
         self._fill_event_rows()
         return GLib.SOURCE_REMOVE
 
     def _on_share(self, *_) -> None:
         """Copy the recording URL to the clipboard."""
-        ev = self._current_event
-        if ev is None:
+        if (selection := self._selected_recording()) is None:
             return
-        if local_path := ev.get("_local_video_path"):
-            self._do_copy_clipboard(Path(local_path).resolve().as_uri())
+        if selection.local_path:
+            self._do_copy_clipboard(Path(selection.local_path).resolve().as_uri())
             return
         threading.Thread(
             target=self._copy_url_to_clipboard,
-            args=(
-                ev,
-                getattr(self, "_save_ui_generation", 0),
-                self._playback_request_generation,
-                get_client(),
-            ),
+            args=(selection, self._save_ui_generation, self._playback_request_generation),
             daemon=True,
         ).start()
 
-    def _copy_url_to_clipboard(
-        self, event: dict, generation=None, playback=None, client=None
-    ) -> None:
-        client = get_client() if generation is None else client
-        generation = getattr(self, "_save_ui_generation", 0) if generation is None else generation
-        playback = self._playback_request_generation if playback is None else playback
-        device = event.get("_device")
-        event_id = event.get("id")
-        if client is None or device is None or event_id is None:
-            self._queue_history_result(
-                client,
-                generation,
-                "_show_save_toast",
-                "No recording URL is available",
-                playback_generation=playback,
-            )
+    def _copy_url_to_clipboard(self, selection, generation, playback) -> None:
+        if generation != self._save_ui_generation or playback != self._playback_request_generation:
             return
         try:
-            url = client.recording_url(device, event_id)
-            if url:
-                self._queue_history_result(
-                    client,
-                    generation,
-                    "_do_copy_clipboard",
-                    url,
-                    playback_generation=playback,
-                )
-            else:
-                self._queue_history_result(
-                    client,
-                    generation,
-                    "_show_save_toast",
-                    "No recording URL is available",
-                    playback_generation=playback,
-                )
+            url = selection.url()
+            message = "No recording URL is available"
         except Exception as exc:
-            _log.debug("Failed to fetch URL for share: %s", exc)
-            self._queue_history_result(
-                client,
-                generation,
-                "_show_save_toast",
-                "Could not get the recording URL. Try again.",
-                playback_generation=playback,
-            )
+            _log.debug("Could not get recording URL (%s)", type(exc).__name__)
+            url = None
+            message = "Could not get the recording URL. Try again."
+        self._queue_history_result(
+            selection,
+            generation,
+            "_do_copy_clipboard" if url else "_show_save_toast",
+            url or message,
+            playback_generation=playback,
+        )
 
     def _do_copy_clipboard(self, text: str) -> bool:
         display = self.get_display()
@@ -1996,7 +2015,7 @@ class HistoryPage(Gtk.Box):
 
     def _on_download(self, *_) -> None:
         ev = self._current_event
-        if ev is None:
+        if ev is None or not self._selected_recording():
             return
         if local_path := ev.get("_local_video_path"):
             self._open_folder(Path(local_path).parent)
@@ -2005,6 +2024,8 @@ class HistoryPage(Gtk.Box):
 
     def _on_screenshot(self, *_) -> None:
         if getattr(self, "_alarm_history_active", False):
+            return
+        if (selection := self._selected_recording()) is None:
             return
         png = self._player.get_current_frame_png()
         if png is None:
@@ -2026,11 +2047,12 @@ class HistoryPage(Gtk.Box):
                 page._open_folder(result["path"].parent)
 
         self._submit_save_job(
-            get_client(),
+            selection.client,
             ("screenshot", id(self._current_event)),
             "Saving screenshot",
             operation,
             on_success=finished,
+            is_current=selection.current,
         )
 
     def _open_folder(self, path: Path) -> bool:
@@ -2041,90 +2063,81 @@ class HistoryPage(Gtk.Box):
         return GLib.SOURCE_REMOVE
 
     def _on_delete(self, *_) -> None:
-        ev = self._current_event
-        if ev is None:
-            return
-        if ev.get("_is_local_favorite"):
-            self._confirm_remove_local_favorite(ev)
-            return
-
-        dialog = Adw.AlertDialog(
-            heading="Delete this event?",
-            body="The recording will be permanently deleted from Ring.",
-        )
-        dialog.add_response("cancel", "Cancel")
-        dialog.add_response("delete", "Delete")
-        dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
-        dialog.set_default_response("cancel")
-        dialog.set_close_response("cancel")
-        dialog.connect("response", self._on_delete_confirmed, ev)
-        dialog.present(self)
+        event = self._current_event
+        if event and event.get("_is_local_favorite"):
+            self._confirm_remove_local_favorite(event)
 
     def _confirm_remove_local_favorite(self, event: dict) -> None:
+        selection = self._selected_recording()
+        if (
+            selection is None
+            or event is not self._current_event
+            or not favorites.archive_available()
+        ):
+            return
+        if not event.get("_is_local_favorite"):
+            key = favorites.favorite_id_for_event(event)
+            event = next(
+                (
+                    item
+                    for item in favorites.cached_favorite_events()
+                    if key is not None and item.get("_favorite_id") == key
+                ),
+                None,
+            )
+        if not event or not event.get("_local_video_path"):
+            self._show_save_toast("Saved copy unavailable. Refresh Activity.")
+            return
+        _dismiss_removal(self)
         dialog = Adw.AlertDialog(
-            heading="Remove this favorite?",
-            body="The archived local clip will be deleted from Halo favorites.",
+            heading="Delete this local recording?",
+            body=(
+                "Removing this Favorite permanently deletes the archived video from this computer. "
+                "It may be your only copy. Saving a copy keeps the Favorite and exports the video "
+                "to your recording folder. Ring recordings are unchanged."
+            ),
         )
         dialog.add_response("cancel", "Cancel")
-        dialog.add_response("remove", "Remove")
+        dialog.add_response("copy", "Save a Copy")
+        dialog.add_response("remove", "Delete Local Copy")
         dialog.set_response_appearance("remove", Adw.ResponseAppearance.DESTRUCTIVE)
         dialog.set_default_response("cancel")
         dialog.set_close_response("cancel")
-        dialog.connect("response", self._on_remove_local_favorite_confirmed, event)
+        self._removal_dialog = dialog
+        dialog.connect("response", self._on_remove_local_favorite_confirmed, dict(event), selection)
         dialog.present(self)
 
-    def _on_remove_local_favorite_confirmed(self, _dialog, response: str, event: dict) -> None:
+    def _on_remove_local_favorite_confirmed(self, dialog, response, event, selection) -> None:
+        if self._removal_dialog is not dialog:
+            return
+        self._removal_dialog = None
+        if (
+            response == "cancel"
+            or self._selection is not selection
+            or self._selected_recording() is not selection
+            or not favorites.archive_available()
+        ):
+            return
         if response == "remove":
-            self._remove_local_favorite(event)
+            self._remove_local_favorite(event, selection)
+        elif response == "copy":
+            source = Path(event["_local_video_path"])
 
-    def _on_delete_confirmed(self, dialog, response: str, event: dict) -> None:
-        if response != "delete":
-            return
-        threading.Thread(
-            target=self._do_delete,
-            args=(event, getattr(self, "_save_ui_generation", 0), get_client()),
-            daemon=True,
-        ).start()
+            async def operation(job):
+                archive = favorites.archive_directory()
+                if archive is None or source.parent != archive / "videos" or source.is_symlink():
+                    raise OSError("The archived copy is unavailable")
+                destination = media_paths.video_dir(event.get("camera_name"))
+                return await asyncio.to_thread(media_paths.copy_video, source, destination, job)
 
-    def _do_delete(self, event: dict, generation=None, client=None) -> None:
-        client = get_client() if generation is None else client
-        generation = getattr(self, "_save_ui_generation", 0) if generation is None else generation
-        device = event.get("_device")
-        event_id = event.get("id")
-        if client is None or get_client() is not client or device is None or event_id is None:
-            self._queue_history_result(
-                client, generation, "_show_save_toast", "No recording is available to delete"
+            self._submit_save_job(
+                selection.client,
+                ("copy-favorite", str(source)),
+                "Saving a copy",
+                operation,
+                on_success=lambda page, path: page._open_folder(path.parent),
+                is_current=selection.current,
             )
-            return
-        try:
-            client.delete_recording(device, event_id)
-            _log.debug("Deleted event %s", event_id)
-            self._queue_history_result(client, generation, "_after_delete", event)
-            self._queue_history_result(client, generation, "_show_save_toast", "Recording deleted")
-        except Exception as exc:
-            _log.debug("Delete failed: %s", exc)
-            message = (
-                "Deletion timed out. It may have completed; refresh before trying again."
-                if isinstance(exc, TimeoutError)
-                else "Could not delete the recording. Refresh before trying again."
-            )
-            self._queue_history_result(client, generation, "_show_save_toast", message)
-
-    def _after_delete(self, event: dict) -> bool:
-        deleted_id = favorites.favorite_id_for_event(event)
-
-        def matches(candidate: dict | None) -> bool:
-            return candidate is event or (
-                candidate is not None
-                and deleted_id is not None
-                and favorites.favorite_id_for_event(candidate) == deleted_id
-            )
-
-        self._events = [candidate for candidate in self._events if not matches(candidate)]
-        if matches(self._current_event):
-            self._reset_current_event()
-        self._fill_event_rows()
-        return GLib.SOURCE_REMOVE
 
     def _on_previous_event(self) -> None:
         self._select_adjacent_event(-1)
@@ -2270,6 +2283,8 @@ class HistoryPage(Gtk.Box):
 
     def _reset_current_event(self) -> None:
         self._playback_request_generation += 1
+        _dismiss_removal(self)
+        self._selection = None
         self._current_event = None
         self._player.stop()
         self._clear_event_details()
@@ -2385,16 +2400,21 @@ class HistoryPage(Gtk.Box):
 
     def _update_favorite_button(self) -> None:
         event = self._current_event
-        if event is None or event.get("_metadata_missing"):
+        self._delete_local_btn.set_visible(bool(event and event.get("_is_local_favorite")))
+        if event is None or event.get("_metadata_missing") or not favorites.archive_available():
             self._favorite_btn.set_sensitive(False)
             self._favorite_btn.set_icon_name("non-starred-symbolic")
-            self._favorite_btn.set_tooltip_text("Favorite")
+            self._favorite_btn.set_tooltip_text(
+                "Sign in again with your keyring available to use Favorites"
+                if event and not favorites.archive_available()
+                else "Favorite"
+            )
             return
 
         self._favorite_btn.set_sensitive(True)
         if event.get("_is_local_favorite") or favorites.cached_is_favorited(event):
             self._favorite_btn.set_icon_name("starred-symbolic")
-            self._favorite_btn.set_tooltip_text("Remove from Favorites")
+            self._favorite_btn.set_tooltip_text("Remove local copy from Favorites…")
         else:
             self._favorite_btn.set_icon_name("non-starred-symbolic")
             self._favorite_btn.set_tooltip_text("Add to Favorites")

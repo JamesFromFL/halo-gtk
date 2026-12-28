@@ -564,6 +564,11 @@ class RingWindow(Adw.ApplicationWindow):
         else:
             self.refresh()
 
+    def clear_cached_previews(self):
+        self._dashboard_cameras_page.clear_cached_previews()
+        self._cameras_page.clear_cached_previews()
+        self._focused_live_page.clear_cached_previews()
+
     def stop_runtime_streams(self) -> None:
         """Stop any camera stream that could otherwise survive window teardown."""
         self._focused_live_page.leave()

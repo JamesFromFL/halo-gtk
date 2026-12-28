@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import threading
+from pathlib import Path
 from typing import Any
 
-from halo_gtk import storage_paths
+from halo_gtk import profile, storage_paths
 from halo_gtk.atomic_io import atomic_write_json
 
 CONFIG_DIR = storage_paths.config_dir()
@@ -84,25 +85,27 @@ def set_nickname(device_or_id: Any, nickname: str) -> None:
         raise ValueError("Cannot save a nickname for a device without an id")
 
     cleaned = " ".join(str(nickname).strip().split())
-    data = _read_nicknames()
+    path = profile.device_file(NICKNAMES_FILE, writing=True)
+    data = _read_nicknames_from_disk(path, strict=True)
     if cleaned:
         data[str(key)] = cleaned
     else:
         data.pop(str(key), None)
-    _write_nicknames(data)
+    _write_nicknames(data, path)
 
 
 def _read_nicknames() -> dict[str, str]:
+    path = profile.device_file(NICKNAMES_FILE)
     try:
-        mtime = NICKNAMES_FILE.stat().st_mtime
+        mtime = path.stat().st_mtime
     except OSError:
         mtime = None
-    key = (str(NICKNAMES_FILE), mtime)
+    key = (str(path), mtime)
     global _cached_nicknames, _cached_key
     with _cache_lock:
         if _cached_nicknames is not None and _cached_key == key:
             return dict(_cached_nicknames)
-        data = _read_nicknames_from_disk()
+        data = _read_nicknames_from_disk(path)
         _cached_nicknames = data
         _cached_key = key
         return dict(_cached_nicknames)
@@ -115,22 +118,22 @@ def _invalidate_cache() -> None:
         _cached_key = None
 
 
-def _read_nicknames_from_disk() -> dict[str, str]:
-    if not NICKNAMES_FILE.is_file():
-        return {}
+def _read_nicknames_from_disk(path, *, strict=False) -> dict[str, str]:
     try:
-        data = json.loads(NICKNAMES_FILE.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        nicknames = payload.get("nicknames", payload) if isinstance(payload, dict) else None
+        if not isinstance(nicknames, dict):
+            raise ValueError("Invalid nickname data")
+    except FileNotFoundError:
         return {}
-    if not isinstance(data, dict):
-        return {}
-    nicknames = data.get("nicknames", data)
-    if not isinstance(nicknames, dict):
+    except (OSError, ValueError):
+        if strict:
+            raise
         return {}
     return {str(key): str(value).strip() for key, value in nicknames.items() if str(value).strip()}
 
 
-def _write_nicknames(nicknames: dict[str, str]) -> None:
+def _write_nicknames(nicknames: dict[str, str], path: Path) -> None:
     payload = {"version": 1, "nicknames": dict(sorted(nicknames.items()))}
-    atomic_write_json(NICKNAMES_FILE, payload, prefix=".device-nicknames-")
+    atomic_write_json(path, payload, prefix=".device-nicknames-")
     _invalidate_cache()

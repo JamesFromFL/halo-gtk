@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import tempfile
 from pathlib import Path
 
@@ -46,6 +47,36 @@ def video_dir(camera_name: str | None = None) -> Path:
 
 def should_open_after_save() -> bool:
     return bool(_config.load().get("open_folder_after_save", False))
+
+
+def copy_video(source: Path, directory: Path, control) -> Path:
+    """Copy a saved clip privately, checking cancellation before publication."""
+    directory.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with (
+            source.open("rb") as clip,
+            tempfile.NamedTemporaryFile(
+                dir=directory, prefix=".halo-", suffix=".part", delete=False
+            ) as staged,
+        ):
+            temporary = Path(staged.name)
+            info = os.fstat(clip.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+                raise OSError("No saved video to copy")
+            while block := clip.read(256 * 1024):
+                control.checkpoint()
+                staged.write(block)
+                control.progress(staged.tell(), info.st_size)
+            if staged.tell() != info.st_size:
+                raise OSError("The saved video changed during copying")
+            staged.flush()
+            os.fsync(staged.fileno())
+        control.begin_commit()
+        return install_unique(temporary, directory / source.name)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def write_unique_bytes(

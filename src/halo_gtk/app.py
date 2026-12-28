@@ -212,10 +212,13 @@ class RingApplication(Adw.Application):
 
     def apply_background_settings(self) -> None:
         cfg = _config.load()
-        should_hold = bool(
-            cfg.get("background_service", False)
-            or (self._start_background and cfg.get("autostart_login", False))
-        )
+        should_hold = bool(cfg.get("background_service", False))
+        # An old login entry may still request --background after the user
+        # changed settings or a previous desktop entry update was interrupted.
+        if self._start_background and not (
+            should_hold and cfg.get("autostart_login") and cfg.get("autostart_background")
+        ):
+            self._start_background = self._suppress_initial_activate = False
         if should_hold and not self._background_hold:
             self.hold()
             self._background_hold = True
@@ -232,6 +235,8 @@ class RingApplication(Adw.Application):
         if not autostart.is_supported():
             return
         cfg = _config.load()
+        if _config.read_failed():
+            return
         try:
             autostart.set_enabled(
                 bool(cfg.get("autostart_login", False)),

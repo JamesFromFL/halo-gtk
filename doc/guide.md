@@ -301,11 +301,15 @@ from its last successful position. A recording playback error also offers
 **Retry** so Halo can request the recording again.
 
 Activity provides recording playback with previous/next navigation, scrubbing,
-volume, fullscreen, and screenshots. Favorites, sharing, downloads, and deletion
-are available where Ring supplies the recording and the account can perform
-the action. Local Favorites retain selected recordings on this computer;
-changing Ring's current camera privacy does not erase historical recordings or
-files you already saved.
+volume, fullscreen, and screenshots. You can copy an available recording URL,
+download a clip or keep it as a local Favorite. Use the Ring app to delete a
+cloud recording. Changing camera privacy leaves historical recordings and files
+you already saved intact.
+
+Unstarring a Favorite or selecting **Delete local copy** asks for confirmation.
+Choose **Save a Copy** to export a separate file to your recording folder and
+keep the Favorite. **Delete Local Copy** permanently removes the archived video
+from this computer. It leaves the Ring recording and separate exports alone.
 
 Recording previews use verified HTTPS and a bounded child process for download,
 decode, and conversion. Preview inputs are limited to 8 MiB of recording body
@@ -448,6 +452,18 @@ cached snapshot rather than requesting a new capture. See
 [camera privacy](camera-privacy.md) for setting names, freshness checks, and
 revocation behavior.
 
+### Device preferences and local copies
+
+Device nicknames, saved layouts, monitoring selections and device-specific
+alert rules are separate for each bound Ring sign-in. Appearance and general
+quiet hours are shared on this desktop. Earlier unassigned settings files remain
+in place. Review device rules and live selections when first using a profile.
+Sign in again if Halo cannot identify the active profile. **Earlier Favorites**
+in Settings opens the pre-profile archive without assigning it to an account.
+
+Clear Cached Previews discards images in both camera grids and retained stills.
+Allowed previews can return on a later refresh. Saved clips stay intact.
+
 ### Default paths
 
 These are native-installation defaults. Absolute `XDG_CONFIG_HOME`,
@@ -516,8 +532,10 @@ summaries contain no device names, account details, URLs or media.
 
 For a useful bug report, include Halo's revision/version, distribution and
 installation profile, steps to reproduce, the exact visible error, and whether
-the official Ring app behaves the same way. Export logs from
-**Settings → Advanced → Export Debug Logs**, review them, and attach only the
+the official Ring app behaves the same way. Choose **Settings → Advanced →
+Export Diagnostics**. The ZIP contains a summary and optional counts by log
+level. It excludes raw messages. Local logging defaults to warnings and errors.
+Use `HALO_DEBUG=1` for a temporary verbose run when needed. Attach only the
 relevant redacted material to an [issue](https://github.com/JamesFromFL/halo-gtk/issues).
 Do not include passwords, MFA codes, tokens, private camera footage, or raw
 account responses. Do not trigger alarms, sirens, audible tests, or entrance

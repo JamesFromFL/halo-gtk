@@ -15,6 +15,7 @@ import requests
 from yarl import URL
 
 from halo_gtk.atomic_io import install_unique
+from halo_gtk.recording_validation import valid_recording
 
 DOWNLOAD_TIMEOUT = (10, 30)
 DOWNLOAD_CHUNK_BYTES = 1024 * 1024
@@ -79,9 +80,8 @@ async def async_download_https(
                         current_url = _validated_https_url(urljoin(current_url, location))
                         continue
                     response.raise_for_status()
+                    _require_complete(response.status, response.headers)
                     _validated_https_url(str(response.url))
-                    if response.headers.get("Content-Encoding", "identity").lower() != "identity":
-                        raise DownloadError("Encoded recording downloads are not supported")
                     declared = response.headers.get("Content-Length")
                     if declared is not None and (not declared.isascii() or not declared.isdigit()):
                         raise DownloadError("Recording download has an invalid size")
@@ -116,6 +116,7 @@ async def async_download_https(
                     break
         if not finished:
             raise DownloadError("Recording download exceeded the redirect limit")
+        _check_media(temporary)
         # All awaited HTTP cleanup completes before publication. Cancellation
         # after this fence cannot turn a committed save into a cancelled result.
         if control is not None:
@@ -163,6 +164,7 @@ def download_https(
                 continue
 
             response.raise_for_status()
+            _require_complete(status_code, response.headers)
             _validated_https_url(getattr(response, "url", current_url))
             _validate_declared_size(response.headers.get("Content-Length"), max_bytes)
             return _write_response_atomically(
@@ -173,6 +175,18 @@ def download_https(
             )
 
     raise DownloadError("Recording download exceeded the redirect limit")
+
+
+def _require_complete(status, headers):
+    if status != 200 or "Content-Range" in headers:
+        raise DownloadError("A complete recording is required")
+    if headers.get("Content-Encoding", "identity").lower() != "identity":
+        raise DownloadError("Encoded recording downloads are not supported")
+
+
+def _check_media(path: Path) -> None:
+    if not valid_recording(path):
+        raise DownloadError("The downloaded file is incomplete or is not a video recording")
 
 
 def _validated_https_url(url: str) -> str:
@@ -233,6 +247,10 @@ def _write_response_atomically(
                 tmp.write(chunk)
             tmp.flush()
             os.fsync(tmp.fileno())
+        total = response.headers.get("Content-Length")
+        if total is not None and str(downloaded) != total:
+            raise DownloadError("Recording download did not match its declared size")
+        _check_media(tmp_path)
         if replace_existing:
             os.replace(tmp_path, destination)
             installed_path = destination

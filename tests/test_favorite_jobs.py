@@ -23,6 +23,7 @@ def wait_until(predicate):
 @pytest.fixture
 def archive(monkeypatch, tmp_path):
     root = tmp_path / "favorites"
+    monkeypatch.setattr(favorites, "archive_directory", lambda: root)
     for name, value in {
         "FAVORITES_DIR": root,
         "FAVORITE_VIDEOS_DIR": root / "videos",
@@ -219,3 +220,45 @@ async def test_async_index_transactions_serialize_coroutines_on_same_thread(arch
     release.set()
     await asyncio.gather(task1, task2)
     assert entered == [1, 2]
+
+
+def test_replacement_profile_retires_pending_scan_and_cached_ids(monkeypatch, archive, idle):
+    owner = [archive]
+    monkeypatch.setattr(favorites, "archive_directory", lambda: owner[0])
+    entered, release = threading.Event(), threading.Event()
+
+    def scan():
+        if owner[0] == archive:
+            entered.set()
+            assert release.wait(2)
+            return [{"_favorite_id": "101-202"}]
+        return [{"_favorite_id": "101-203"}]
+
+    monkeypatch.setattr(favorites, "favorite_events", scan)
+    favorites.request_reconcile(force=True)
+    assert entered.wait(2)
+    owner[0] = archive / "other"
+    assert favorites.cached_favorite_events() == []
+    release.set()
+    wait_until(lambda: not favorites._snapshot_loading)
+    assert favorites.cached_favorite_events() == [{"_favorite_id": "101-203"}]
+    assert not favorites.cached_is_favorited({"device_id": 101, "id": 202})
+    owner[0] = None
+    assert favorites.cached_favorite_events() == []
+    assert not favorites.cached_is_favorited({"device_id": 101, "id": 203})
+
+
+@pytest.mark.asyncio
+async def test_switch_while_download_in_progress_never_publishes(monkeypatch, archive):
+    owner = [archive]
+    monkeypatch.setattr(favorites, "archive_directory", lambda: owner[0])
+
+    async def switch(_url, destination, **kwargs):
+        destination.write_bytes(b"clip")
+        owner[0] = archive / "replacement"
+
+    monkeypatch.setattr(favorites, "async_download_https", switch)
+    with pytest.raises(favorites.ArchiveError):
+        await favorites.async_add_favorite({"id": 202, "device_id": 101}, "synthetic")
+    assert not list(archive.rglob("*.mp4"))
+    assert not list(archive.rglob("index.json"))

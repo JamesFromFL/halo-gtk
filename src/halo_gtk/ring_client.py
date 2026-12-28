@@ -2314,13 +2314,34 @@ class RingClient:
                 page.cursors[device_id] = oldest
         return page
 
-    def recording_url(self, device, event_id: int) -> str | None:
-        """Return a playable recording URL for a Ring history event."""
-        return self._run(device.async_recording_url(event_id))
+    def recording_target_current(self, device, generation: int) -> bool:
+        """Only the selected account can act on its recordings or local archive."""
+        return (
+            _is_active_client_generation(self, generation)
+            and self.is_authenticated
+            and not self._stopped
+            and not self._stop_event.is_set()
+            and (
+                device is None  # A local Favorite may outlive its camera.
+                or (
+                    getattr(device, "family", None) in CAMERA_FAMILIES
+                    and any(candidate is device for candidate in self.all_devices)
+                )
+            )
+        )
 
-    def delete_recording(self, device, event_id: int) -> None:
-        """Delete a Ring recording event."""
-        self._run(device.async_delete_recording(event_id))
+    async def async_recording_url(self, device, event_id: int, generation: int) -> str | None:
+        """Check again on the Ring loop, including after a queued submission."""
+        if device is None or not self.recording_target_current(device, generation):
+            return None
+        url = await device.async_recording_url(event_id)
+        return url if self.recording_target_current(device, generation) else None
+
+    def recording_url(self, device, event_id: int, generation: int) -> str | None:
+        """Return a playable recording URL for the original Ring session only."""
+        if not self.recording_target_current(device, generation):
+            return None
+        return self._run(self.async_recording_url(device, event_id, generation))
 
     def is_event_active(self, event) -> bool:
         """Return whether a push event should still have an active live event."""

@@ -9,12 +9,9 @@ python3 -I "$REPO_ROOT/scripts/managed_install.py" checkout-guard uninstall
 
 APP_ID="io.github.JamesFromFL.HaloGtk"
 APP_NAME="halo-gtk"
-CONFIG_HOME="${XDG_CONFIG_HOME:-}"
-[[ "$CONFIG_HOME" = /* ]] || CONFIG_HOME="$HOME/.config"
 DATA_HOME="${XDG_DATA_HOME:-}"
 [[ "$DATA_HOME" = /* ]] || DATA_HOME="$HOME/.local/share"
 BIN_DIR="$HOME/.local/bin"
-AUTOSTART_DIR="$CONFIG_HOME/autostart"
 DESKTOP_DIR="$DATA_HOME/applications"
 ICON_THEME_DIR="$DATA_HOME/icons/hicolor"
 SCHEMA_DIR="$DATA_HOME/glib-2.0/schemas"
@@ -49,7 +46,7 @@ main() {
   rm -f "$BIN_DIR/$APP_NAME"
 
   log "Removing autostart entry"
-  rm -f "$AUTOSTART_DIR/$APP_ID.desktop"
+  python3 -I "$REPO_ROOT/scripts/managed_install.py" remove-checkout-autostart
 
   log "Removing desktop file"
   rm -f "$DESKTOP_DIR/$APP_ID.desktop"

@@ -7,7 +7,7 @@ import re
 import uuid
 from typing import Any
 
-from halo_gtk import storage_paths
+from halo_gtk import profile, storage_paths
 from halo_gtk.atomic_io import atomic_write_json
 
 CONFIG_DIR = storage_paths.config_dir()
@@ -71,16 +71,9 @@ def _normalise_layout(value: Any) -> dict[str, Any] | None:
 
 def load_layouts() -> list[dict[str, Any]]:
     """Load saved custom layouts from disk."""
-    if not LAYOUTS_FILE.exists():
-        return []
-
     try:
-        data = json.loads(LAYOUTS_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return []
-
-    raw_layouts = data.get("layouts") if isinstance(data, dict) else None
-    if not isinstance(raw_layouts, list):
+        raw_layouts = _existing(profile.device_file(LAYOUTS_FILE))
+    except (OSError, ValueError):
         return []
 
     layouts: list[dict[str, Any]] = []
@@ -94,13 +87,25 @@ def load_layouts() -> list[dict[str, Any]]:
     return layouts
 
 
+def _existing(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    if not isinstance(data, dict) or not isinstance(data.get("layouts"), list):
+        raise ValueError("Invalid saved layouts")
+    return data["layouts"]
+
+
 def save_layouts(layouts: list[dict[str, Any]]) -> None:
     """Persist custom layouts, discarding malformed records."""
+    path = profile.device_file(LAYOUTS_FILE, writing=True)
+    _existing(path)
     normalised = [
         layout for layout in (_normalise_layout(item) for item in layouts) if layout is not None
     ]
     atomic_write_json(
-        LAYOUTS_FILE,
+        path,
         {"layouts": normalised},
         prefix=".live-monitoring-layouts-",
     )

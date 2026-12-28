@@ -1,6 +1,7 @@
 """Entry point — `uv run halo-gtk` or `python -m halo_gtk`."""
 
 import logging
+import os
 import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -37,6 +38,7 @@ def _log_dir() -> Path:
 
 def _setup_logging() -> None:
     """Log warnings to stderr and verbose app diagnostics to a rotating file."""
+    level = logging.DEBUG if os.environ.get("HALO_DEBUG") == "1" else logging.WARNING
     formatter = RedactingFormatter(_LOG_FORMAT)
     root = logging.getLogger()
     root.setLevel(logging.WARNING)
@@ -56,14 +58,13 @@ def _setup_logging() -> None:
             backupCount=_LOG_BACKUP_COUNT,
             encoding="utf-8",
         )
-        file_handler.setLevel(logging.DEBUG)
+        file_handler.setLevel(level)
         file_handler.setFormatter(formatter)
         root.addHandler(file_handler)
     except OSError as exc:
         logging.getLogger(__name__).warning("Could not initialise file logging: %s", exc)
 
-    # Show info/debug from our own code but keep third-party libs quiet.
-    logging.getLogger("halo_gtk").setLevel(logging.DEBUG)
+    logging.getLogger("halo_gtk").setLevel(level)
     logging.getLogger("firebase_messaging").setLevel(logging.CRITICAL)
 
     # ring-doorbell currently logs newer stickup camera models as ERROR even

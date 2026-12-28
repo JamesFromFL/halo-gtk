@@ -217,10 +217,13 @@ def test_selecting_an_event_stops_the_previous_recording_before_requesting_url(m
 
     calls = []
     event = {"id": 7, "device_id": 42}
+    client = SimpleNamespace(recording_target_current=lambda *_: True)
+    monkeypatch.setattr(history_page, "get_client", lambda: client)
     page = SimpleNamespace(
         _current_event=None,
         _playback_request_generation=3,
-        _history_client=None,
+        _history_client=client,
+        _history_account_generation=2,
         _save_ui_generation=0,
         _player=SimpleNamespace(stop=lambda: calls.append("stop")),
         _update_favorite_button=lambda: None,
@@ -235,6 +238,7 @@ def test_selecting_an_event_stops_the_previous_recording_before_requesting_url(m
         lambda **_kwargs: SimpleNamespace(start=lambda: calls.append("fetch")),
     )
 
+    page._selected_recording = lambda: HistoryPage._selected_recording(page)
     page._retry_current_recording = lambda: HistoryPage._retry_current_recording(page)
     HistoryPage._on_event_selected(page, None, SimpleNamespace(_event_data=event))
 
@@ -266,29 +270,31 @@ def test_refresh_invalidates_pending_recording_requests(monkeypatch):
     assert calls == ["reset-playback", "fetch"]
 
 
-def test_delayed_delete_preserves_other_cameras_and_newer_playback():
-    deleted = {"id": 7, "device_id": 42}
-    other_camera = {"id": 7, "device_id": 99}
-    newly_selected = {"id": 8, "device_id": 42}
-    calls = []
-    page = SimpleNamespace(
-        _events=[deleted, other_camera, newly_selected],
-        _current_event=newly_selected,
-        _reset_current_event=lambda: calls.append("reset"),
-        _fill_event_rows=lambda: calls.append("rows"),
-    )
-
-    HistoryPage._after_delete(page, deleted)
-
-    assert page._events == [other_camera, newly_selected]
-    assert page._current_event is newly_selected
-    assert calls == ["rows"]
-
-
-def test_delayed_delete_rebuild_keeps_navigation_without_restarting_current_clip(monkeypatch):
+def test_local_removal_preserves_same_ring_event_and_newer_playback(monkeypatch):
     from halo_gtk import history_page
 
-    deleted = {"id": 7, "device_id": 42}
+    removed = {"id": 7, "device_id": 42, "_local_video_path": "clip.mp4"}
+    cloud = {"id": 7, "device_id": 42}
+    calls = []
+    page = SimpleNamespace(
+        _events=[cloud],
+        _current_event=cloud,
+        _reset_current_event=lambda: calls.append("reset"),
+        _after_favorite_change=lambda: calls.append("rows"),
+    )
+    monkeypatch.setattr(history_page.favorites, "request_reconcile", lambda cb, **_: cb())
+    HistoryPage._after_local_removal(page, removed)
+    assert page._events == [cloud]
+    assert page._current_event is cloud
+    assert calls == ["rows"]
+    page._current_event = dict(removed)
+    HistoryPage._after_local_removal(page, removed)
+    assert calls == ["rows", "reset", "rows"]
+
+
+def test_favorites_rebuild_keeps_navigation_without_restarting_current_clip(monkeypatch):
+    from halo_gtk import history_page
+
     playing = {"id": 8, "device_id": 42}
     following = {"id": 9, "device_id": 42}
     activated = []
@@ -322,7 +328,7 @@ def test_delayed_delete_rebuild_keeps_navigation_without_restarting_current_clip
         return row
 
     page = SimpleNamespace(
-        _events=[deleted, playing, following],
+        _events=[playing, following],
         _current_event=dict(playing),  # Match identity even if the event dict was replaced.
         _pending_event_id=None,
         _history_exhausted=True,
@@ -337,7 +343,7 @@ def test_delayed_delete_rebuild_keeps_navigation_without_restarting_current_clip
     page._select_adjacent_event = lambda offset: HistoryPage._select_adjacent_event(page, offset)
     monkeypatch.setattr(history_page._cfg, "load", lambda: {"event_history_next_auto_play": True})
 
-    HistoryPage._after_delete(page, deleted)
+    page._fill_event_rows()
 
     assert event_list.get_selected_row()._event_data is playing
     assert activated == []
@@ -346,22 +352,6 @@ def test_delayed_delete_rebuild_keeps_navigation_without_restarting_current_clip
     HistoryPage._select_adjacent_event(page, -1)
     assert event_list.get_selected_row()._event_data is playing
     assert activated == [following, playing]
-
-
-def test_delete_invalidates_pending_playback_for_a_matching_event():
-    deleted = {"id": 7, "device_id": 42}
-    calls = []
-    page = SimpleNamespace(
-        _events=[dict(deleted)],
-        _current_event=dict(deleted),
-        _reset_current_event=lambda: calls.append("reset"),
-        _fill_event_rows=lambda: calls.append("rows"),
-    )
-
-    HistoryPage._after_delete(page, deleted)
-
-    assert page._events == []
-    assert calls == ["reset", "rows"]
 
 
 def test_queued_end_of_stream_does_not_restart_autoplay_after_stop(monkeypatch):

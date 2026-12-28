@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 import fcntl
 import json
+import os
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -19,6 +21,7 @@ from typing import Any
 from halo_gtk import device_names, storage_paths
 from halo_gtk.atomic_io import atomic_write_json
 from halo_gtk.http_download import async_download_https, download_https
+from halo_gtk.secret_store import valid_history_profile
 
 DATA_DIR = storage_paths.data_dir()
 FAVORITES_DIR = DATA_DIR / "favorites"
@@ -39,7 +42,8 @@ _async_locks_guard = threading.Lock()
 _VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov", ".webm", ".mkv"}
 
 _snapshot_lock = threading.Lock()
-_snapshot_key: str | None = None
+_snapshot_key: Path | None = None
+_snapshot_failed = False
 _snapshot_events: tuple = ()
 _snapshot_ids: frozenset[str] = frozenset()
 _snapshot_updated = 0.0
@@ -49,24 +53,67 @@ _snapshot_generation = 0
 _snapshot_retry_after = 0.0
 
 
+class ArchiveError(OSError):
+    """An archive needs attention. Never substitute an empty index on write."""
+
+
+def archive_directory() -> Path | None:
+    """Only a bound Ring profile can identify an account's local archive."""
+    from halo_gtk.ring_client import get_client
+
+    client = get_client()
+    profile = getattr(client, "_history_profile", None)
+    if getattr(client, "is_authenticated", False) and valid_history_profile(profile):
+        return FAVORITES_DIR / "profiles" / profile
+    return None
+
+
+def archive_available() -> bool:
+    return archive_directory() is not None
+
+
+def archive_read_failed() -> bool:
+    with _snapshot_lock:
+        return _snapshot_key == archive_directory() and _snapshot_failed
+
+
+def _require_archive() -> Path:
+    root = archive_directory()
+    if root is None:
+        raise ArchiveError("Sign in again to use account-specific Favorites")
+    return root
+
+
+def _check_owner(root: Path) -> None:
+    if root != archive_directory():
+        raise ArchiveError("The Favorites account changed")
+
+
 def cached_favorite_events() -> list[dict[str, Any]]:
     """Return copied immutable-cache entries without filesystem work on GTK."""
     request_reconcile()
     with _snapshot_lock:
+        if _snapshot_key is None or _snapshot_key != archive_directory():
+            return []
         return [dict(event) for event in _snapshot_events]
 
 
 def cached_is_favorited(event: dict[str, Any]) -> bool:
     request_reconcile()
     with _snapshot_lock:
-        return favorite_id_for_event(event) in _snapshot_ids
+        return (
+            _snapshot_key is not None
+            and _snapshot_key == archive_directory()
+            and favorite_id_for_event(event) in _snapshot_ids
+        )
 
 
 def request_reconcile(callback=None, *, force: bool = False) -> None:
     """Coalesce background scans; a mutation during a scan forces a fresh pass."""
     global _snapshot_key, _snapshot_loading, _snapshot_events, _snapshot_ids
     global _snapshot_updated, _snapshot_generation, _snapshot_retry_after
-    key = str(FAVORITES_INDEX)
+    global _snapshot_failed
+    key = archive_directory()
     ready = []
     start = False
     with _snapshot_lock:
@@ -75,6 +122,10 @@ def request_reconcile(callback=None, *, force: bool = False) -> None:
             _snapshot_updated = 0.0
             _snapshot_retry_after = 0.0
             _snapshot_generation += 1
+            _snapshot_failed = False
+            _snapshot_callbacks.clear()
+        if key is None:
+            return
         if force:
             _snapshot_generation += 1
         if callback is not None:
@@ -102,12 +153,22 @@ def request_reconcile(callback=None, *, force: bool = False) -> None:
 
     def worker():
         global _snapshot_events, _snapshot_ids, _snapshot_updated, _snapshot_loading
-        global _snapshot_retry_after
+        global _snapshot_retry_after, _snapshot_failed
         while True:
             with _snapshot_lock:
                 generation = _snapshot_generation
+                owner = _snapshot_key
+                if owner is None:
+                    _snapshot_loading = False
+                    return
             try:
                 events = favorite_events()
+                if any(
+                    event.get("_local_video_path")
+                    and Path(event["_local_video_path"]).parent != owner / "videos"
+                    for event in events
+                ):
+                    raise ArchiveError("The Favorites account changed during a scan")
                 snapshot = tuple(MappingProxyType(dict(event)) for event in events)
                 ids = frozenset(
                     str(event["_favorite_id"]) for event in events if event.get("_favorite_id")
@@ -118,7 +179,12 @@ def request_reconcile(callback=None, *, force: bool = False) -> None:
             with _snapshot_lock:
                 if generation != _snapshot_generation:
                     continue
+                if owner != archive_directory():
+                    _snapshot_loading = False
+                    _snapshot_callbacks.clear()
+                    return
                 now = time.monotonic()
+                _snapshot_failed = snapshot is None
                 if snapshot is not None:
                     _snapshot_events, _snapshot_ids = snapshot, ids
                     _snapshot_updated = now
@@ -173,30 +239,23 @@ def is_favorited(event: dict[str, Any]) -> bool:
 
 
 def _favorited_ids() -> set[str]:
-    """Return the indexed favorite ids, cached by index mtime.
-
-    Does not prune missing media (that is index_entries()'s job) — this is the
-    per-row membership check used while building history lists.
-    """
-    try:
-        mtime = FAVORITES_INDEX.stat().st_mtime
-    except OSError:
-        mtime = None
-    key = (str(FAVORITES_INDEX), mtime)
+    """Cache indexed IDs per profile without pruning missing media."""
     global _cached_ids, _cached_ids_key
-    with _ids_lock:
-        if _cached_ids is not None and _cached_ids_key == key:
-            return set(_cached_ids)
-        data = _read_index()
-        favorites_list = data.get("favorites", []) if isinstance(data, dict) else []
-        ids = {
-            str(entry.get("favorite_id"))
-            for entry in favorites_list
-            if isinstance(entry, dict) and entry.get("favorite_id")
-        }
-        _cached_ids = ids
-        _cached_ids_key = key
-        return set(_cached_ids)
+    root = archive_directory()
+    if root is None:
+        return set()
+    index = root / "index.json"
+    try:
+        key = (str(index), index.stat().st_mtime_ns)
+        with _ids_lock:
+            if _cached_ids is not None and _cached_ids_key == key:
+                return set(_cached_ids)
+            ids = {entry["favorite_id"] for entry in _read_index(root)["favorites"]}
+            _cached_ids = ids
+            _cached_ids_key = key
+            return set(ids)
+    except OSError:
+        return set()
 
 
 def _invalidate_favorite_ids_cache() -> None:
@@ -207,55 +266,51 @@ def _invalidate_favorite_ids_cache() -> None:
 
 
 def index_entries() -> list[dict[str, Any]]:
-    """Return valid indexed favorites, pruning entries whose media disappeared."""
-    with _index_transaction():
-        return _index_entries_locked()
+    """Read a profile's index, pruning only confirmed missing media."""
+    root = archive_directory()
+    if root is None:
+        return []
+    with _index_transaction(root):
+        return _index_entries_locked(root)
 
 
-def _index_entries_locked() -> list[dict[str, Any]]:
-    data = _read_index()
-    entries = data.get("favorites", []) if isinstance(data, dict) else []
-    valid_entries = []
-    changed = False
-    for entry in entries:
-        if not isinstance(entry, dict):
-            changed = True
-            continue
-        try:
-            video_path = Path(str(entry.get("video_path", ""))).expanduser()
-            present = video_path.is_file()
-        except (OSError, ValueError):
-            present = False
-        if present:
-            valid_entries.append(entry)
-        else:
-            changed = True
+def _file_present(path: Path) -> bool:
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(mode):
+        raise ArchiveError("Expected a regular archive file")
+    return True
 
-    if changed:
-        _write_index(valid_entries)
 
-    return valid_entries
+def _index_entries_locked(root: Path) -> list[dict[str, Any]]:
+    entries = _read_index(root)["favorites"]
+    _recover_add(root, entries)
+    valid = [row for row in entries if _file_present(Path(row["video_path"]))]
+    if len(valid) != len(entries):
+        _write_index(root, valid)
+    return valid
 
 
 def favorite_events() -> list[dict[str, Any]]:
-    """Return indexed favorites plus local video files with missing metadata."""
-    indexed = [_entry_to_event(entry) for entry in index_entries()]
-    indexed_paths = {
-        Path(str(entry.get("_local_video_path", ""))).resolve()
-        for entry in indexed
-        if entry.get("_local_video_path")
-    }
-
-    orphaned = []
-    if FAVORITE_VIDEOS_DIR.is_dir():
-        for path in sorted(FAVORITE_VIDEOS_DIR.iterdir(), key=lambda item: item.name.lower()):
-            if not path.is_file() or path.suffix.lower() not in _VIDEO_EXTENSIONS:
-                continue
-            if path.resolve() in indexed_paths:
-                continue
-            orphaned.append(_missing_metadata_event(path))
-
-    return sorted(indexed + orphaned, key=_event_sort_key, reverse=True)
+    """Scan this profile's indexed and unindexed clips under the same lock."""
+    root = archive_directory()
+    if root is None:
+        return []
+    with _index_transaction(root):
+        indexed = [_entry_to_event(entry) for entry in _index_entries_locked(root)]
+        indexed_paths = {Path(entry["_local_video_path"]) for entry in indexed}
+        orphaned = []
+        videos = root / "videos"
+        if videos.is_dir():
+            for path in sorted(videos.iterdir(), key=lambda item: item.name.lower()):
+                if path in indexed_paths or path.suffix.lower() not in _VIDEO_EXTENSIONS:
+                    continue
+                if _file_present(path):
+                    orphaned.append(_missing_metadata_event(path))
+        _check_owner(root)
+        return sorted(indexed + orphaned, key=_event_sort_key, reverse=True)
 
 
 def add_favorite(
@@ -265,54 +320,57 @@ def add_favorite(
     thumbnail_bytes: bytes | None = None,
 ) -> dict[str, Any]:
     """Download *recording_url* into the local archive and index it."""
-    staging_path = _new_staging_path(event)
+    root = _require_archive()
+    staging_path = _new_staging_path(root, event)
     try:
         download_https(recording_url, staging_path)
-        return _publish_favorite(event, staging_path, thumbnail_bytes)
+        with _index_transaction(root):
+            _check_owner(root)
+            return _write_favorite_locked(root, event, staging_path, thumbnail_bytes)
     finally:
         staging_path.unlink(missing_ok=True)
 
 
 async def async_add_favorite(event, recording_url, *, thumbnail_bytes=None, control=None):
     """App-owned archive save with cancellable transport and a final index fence."""
-    staging_path = _new_staging_path(event)
+    root = _require_archive()
+    staging_path = _new_staging_path(root, event)
     try:
         await async_download_https(recording_url, staging_path, control=control, publish=False)
-        async with _async_index_transaction(control):
+        async with _async_index_transaction(control, root=root):
+            _check_owner(root)
             if control is not None:
                 control.begin_commit()
-            entry = _write_favorite_locked(event, staging_path, thumbnail_bytes)
+            entry = _write_favorite_locked(root, event, staging_path, thumbnail_bytes)
         request_reconcile(force=True)
         return entry
     finally:
         staging_path.unlink(missing_ok=True)
 
 
-def _new_staging_path(event) -> Path:
+def _new_staging_path(root: Path, event) -> Path:
     if favorite_id_for_event(event) is None:
         raise ValueError("Cannot favorite an event without device and event ids")
-    FAVORITE_VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
-    FAVORITE_THUMBNAILS_DIR.mkdir(parents=True, exist_ok=True)
+    _prepare_archive(root)
+    (root / "videos").mkdir(exist_ok=True, mode=0o700)
+    (root / "thumbnails").mkdir(exist_ok=True, mode=0o700)
     with tempfile.NamedTemporaryFile(
-        dir=FAVORITE_VIDEOS_DIR, prefix=".download-", suffix=".part", delete=False
+        dir=root / "videos", prefix=".download-", suffix=".part", delete=False
     ) as temporary:
         return Path(temporary.name)
 
 
-def _publish_favorite(event, staging_path, thumbnail_bytes):
-    with _index_transaction():
-        return _write_favorite_locked(event, staging_path, thumbnail_bytes)
-
-
-def _write_favorite_locked(event, staging_path, thumbnail_bytes):
+def _write_favorite_locked(root, event, staging_path, thumbnail_bytes):
+    # Validate and reconcile before touching any previously archived files.
+    entries = _index_entries_locked(root)
     favorite_id = favorite_id_for_event(event)
-    video_path = FAVORITE_VIDEOS_DIR / _video_filename(event)
-    staging_path.replace(video_path)
-    thumbnail_path = ""
-    if thumbnail_bytes:
-        thumb = FAVORITE_THUMBNAILS_DIR / f"{video_path.stem}.png"
-        thumb.write_bytes(thumbnail_bytes)
-        thumbnail_path = str(thumb)
+    for item in entries:
+        if item["favorite_id"] == favorite_id:
+            return item
+    video_path = root / "videos" / _video_filename(event)
+    thumb = root / "thumbnails" / f"{video_path.stem}.png" if thumbnail_bytes else None
+    if _file_present(video_path) or (thumb and _file_present(thumb)):
+        raise FileExistsError("An archive file already exists at this location")
     entry = {
         "favorite_id": favorite_id,
         "event_id": str(event.get("id")),
@@ -321,13 +379,58 @@ def _write_favorite_locked(event, staging_path, thumbnail_bytes):
         "event_kind": str(event.get("kind") or "event"),
         "created_at": _event_created_at(event).isoformat(),
         "video_path": str(video_path),
-        "thumbnail_path": thumbnail_path,
+        "thumbnail_path": str(thumb) if thumb else "",
         "filename": video_path.name,
     }
-    entries = [item for item in _index_entries_locked() if item.get("favorite_id") != favorite_id]
-    entries.append(entry)
-    _write_index(entries)
+    # A journal moves the recovery boundary ahead of public filenames. A
+    # completed video link without its final index can be recovered on reopen.
+    journal = root / ".pending-add.json"
+    pending = {"entry": entry, "staged": staging_path.name}
+    atomic_write_json(journal, pending, prefix=".pending-")
+    if thumb:
+        with thumb.open("xb") as out:
+            out.write(thumbnail_bytes)
+    os.link(staging_path, video_path)
+    staging_path.unlink()
+    _write_index(root, [*entries, entry])
+    journal.unlink()
     return entry
+
+
+def _recover_add(root: Path, entries: list[dict]) -> None:
+    journal = root / ".pending-add.json"
+    try:
+        data = journal.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return
+    try:
+        pending = json.loads(data)
+        entry, staged = pending["entry"], pending["staged"]
+    except (ValueError, RecursionError, TypeError, KeyError) as exc:
+        raise ArchiveError("Unreadable pending Favorite") from exc
+    if not isinstance(staged, str) or not re.fullmatch(r"\.download-[a-z0-9_]+\.part", staged):
+        raise ArchiveError("Invalid pending Favorite file")
+    _validate_entry(root, entry)
+    staging_path = root / "videos" / staged
+    if (
+        _file_present(staging_path)
+        and _file_present(Path(entry["video_path"]))
+        and not staging_path.samefile(entry["video_path"])
+    ):
+        raise ArchiveError("Pending Favorite conflicts with another clip")
+    existing = next((e for e in entries if e["favorite_id"] == entry["favorite_id"]), None)
+    if existing is not None:
+        if existing != entry:
+            raise ArchiveError("Pending Favorite conflicts with the existing index")
+    elif _file_present(Path(entry["video_path"])):
+        if any(row["video_path"] == entry["video_path"] for row in entries):
+            raise ArchiveError("Pending Favorite conflicts with another entry")
+        entries.append(entry)
+        _write_index(root, entries)
+    elif entry.get("thumbnail_path"):
+        Path(entry["thumbnail_path"]).unlink(missing_ok=True)
+    staging_path.unlink(missing_ok=True)
+    journal.unlink()
 
 
 def _removal_id(event_or_id):
@@ -338,46 +441,75 @@ def _removal_id(event_or_id):
 
 def remove_favorite(event_or_id: dict[str, Any] | str) -> bool:
     """Remove a favorite from the index and delete its archived files."""
-    favorite_id = _removal_id(event_or_id)
-    if favorite_id is None:
-        return False
-    with _index_transaction():
-        return _remove_favorite_locked(favorite_id)
+    root = _require_archive()
+    with _index_transaction(root):
+        _check_owner(root)
+        return _remove_favorite_locked(root, event_or_id)
 
 
 async def async_remove_favorite(event_or_id, *, control=None):
-    favorite_id = _removal_id(event_or_id)
-    if favorite_id is None:
-        return False
-    async with _async_index_transaction(control):
+    root = _require_archive()
+    async with _async_index_transaction(control, root=root):
+        _check_owner(root)
         if control is not None:
             control.begin_commit()
-        removed = _remove_favorite_locked(favorite_id)
+        removed = _remove_favorite_locked(root, event_or_id)
     request_reconcile(force=True)
     return removed
 
 
-def _remove_favorite_locked(favorite_id):
-    removed = False
-    remaining = []
-    for entry in _index_entries_locked():
-        if entry.get("favorite_id") != favorite_id:
-            remaining.append(entry)
+def _remove_favorite_locked(root: Path, event_or_id) -> bool:
+    entries = _index_entries_locked(root)
+    event = event_or_id if isinstance(event_or_id, dict) else {}
+    expected = event.get("_local_video_path")
+    if expected:
+        _validate_file(root / "videos", expected)
+    if event.get("_metadata_missing"):
+        if not expected or any(entry["video_path"] == expected for entry in entries):
+            return False
+        path = Path(expected)
+        if path.suffix.lower() not in _VIDEO_EXTENSIONS or not _file_present(path):
+            return False
+        path.unlink()
+        return True
+
+    favorite_id = _removal_id(event_or_id)
+    for entry in entries:
+        if entry["favorite_id"] != favorite_id:
             continue
-        removed = True
-        _delete_managed_file(entry.get("video_path"), FAVORITE_VIDEOS_DIR)
-        _delete_managed_file(entry.get("thumbnail_path"), FAVORITE_THUMBNAILS_DIR)
-    if removed:
-        _write_index(remaining)
-    return removed
+        if expected and entry["video_path"] != expected:
+            return False
+        # Leave the metadata intact until the clip really is gone. If the
+        # final index update fails, the next scan prunes the missing clip.
+        if entry.get("thumbnail_path"):
+            Path(entry["thumbnail_path"]).unlink(missing_ok=True)
+        Path(entry["video_path"]).unlink()
+        _write_index(root, [row for row in entries if row is not entry])
+        return True
+    return False
+
+
+def _prepare_archive(root: Path) -> None:
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for path in (
+        root,
+        root.parent,
+        root / "videos",
+        root / "thumbnails",
+        root / "index.json",
+        root / ".index.lock",
+        root / ".pending-add.json",
+    ):
+        if path.is_symlink():
+            raise ArchiveError("Unexpected link in Favorites archive")
 
 
 @contextlib.contextmanager
-def _index_transaction():
+def _index_transaction(root: Path):
     """Blocking API for background readers and legacy synchronous callers."""
     with _index_lock:
-        FAVORITES_DIR.mkdir(parents=True, exist_ok=True)
-        with (FAVORITES_DIR / ".index.lock").open("a+b") as lock_file:
+        _prepare_archive(root)
+        with (root / ".index.lock").open("a+b") as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
                 yield
@@ -386,8 +518,10 @@ def _index_transaction():
 
 
 @contextlib.asynccontextmanager
-async def _async_index_transaction(control=None):
+async def _async_index_transaction(control=None, *, root=None):
     """Yield while waiting for thread/process locks; never stall other saves."""
+    if root is None:
+        root = _require_archive()
     loop = asyncio.get_running_loop()
     with _async_locks_guard:
         reference = _async_locks.get(loop)
@@ -401,8 +535,8 @@ async def _async_index_transaction(control=None):
                 control.checkpoint()
             await asyncio.sleep(0.01)
         try:
-            FAVORITES_DIR.mkdir(parents=True, exist_ok=True)
-            with (FAVORITES_DIR / ".index.lock").open("a+b") as lock_file:
+            _prepare_archive(root)
+            with (root / ".index.lock").open("a+b") as lock_file:
                 while True:
                     if control is not None:
                         control.checkpoint()
@@ -419,21 +553,57 @@ async def _async_index_transaction(control=None):
             _index_lock.release()
 
 
-def _read_index() -> dict[str, Any]:
-    if not FAVORITES_INDEX.is_file():
-        return {"version": 1, "favorites": []}
+def _validate_file(folder: Path, value: Any) -> None:
+    if (
+        not isinstance(value, str)
+        or not value
+        or Path(value).parent != folder
+        or Path(value).name in {"", ".", ".."}
+        or str(Path(value)) != value
+        or folder.is_symlink()
+        or Path(value).is_symlink()
+    ):
+        raise ArchiveError("File does not belong to this Favorites archive")
+
+
+def _validate_entry(root: Path, entry) -> None:
+    if (
+        not isinstance(entry, dict)
+        or not isinstance(entry.get("favorite_id"), str)
+        or not entry["favorite_id"]
+    ):
+        raise ArchiveError("Invalid Favorite metadata")
+    _validate_file(root / "videos", entry.get("video_path"))
+    if entry.get("thumbnail_path"):
+        _validate_file(root / "thumbnails", entry["thumbnail_path"])
+
+
+def _read_index(root: Path) -> dict[str, Any]:
     try:
-        data = json.loads(FAVORITES_INDEX.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError):
+        data = json.loads((root / "index.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {"version": 1, "favorites": []}
-    if not isinstance(data, dict) or not isinstance(data.get("favorites"), list):
-        return {"version": 1, "favorites": []}
+    except (ValueError, RecursionError) as exc:
+        raise ArchiveError("Unreadable Favorites index") from exc
+    if (
+        not isinstance(data, dict)
+        or data.get("version") != 1
+        or not isinstance(data.get("favorites"), list)
+    ):
+        raise ArchiveError("Unsupported Favorites index")
+    ids, paths = set(), set()
+    for entry in data["favorites"]:
+        _validate_entry(root, entry)
+        if entry["favorite_id"] in ids or entry["video_path"] in paths:
+            raise ArchiveError("Duplicate Favorite metadata")
+        ids.add(entry["favorite_id"])
+        paths.add(entry["video_path"])
     return data
 
 
-def _write_index(entries: list[dict[str, Any]]) -> None:
+def _write_index(root: Path, entries: list[dict[str, Any]]) -> None:
     payload = {"version": 1, "favorites": entries}
-    atomic_write_json(FAVORITES_INDEX, payload, prefix=".index-")
+    atomic_write_json(root / "index.json", payload, prefix=".index-")
     _invalidate_favorite_ids_cache()
 
 
@@ -523,17 +693,3 @@ def _safe_filename(value: str) -> str:
     cleaned = re.sub(r"[^a-z0-9._-]+", "-", cleaned)
     cleaned = re.sub(r"-+", "-", cleaned).strip(".-")
     return cleaned or "unknown"
-
-
-def _delete_managed_file(value: Any, root: Path) -> None:
-    """Delete only a file whose resolved parent remains within *root*."""
-    if not value:
-        return
-    path = Path(value).expanduser()
-    try:
-        if not path.parent.resolve().is_relative_to(root.resolve()):
-            return
-        if path.is_file() or path.is_symlink():
-            path.unlink()
-    except OSError:
-        pass

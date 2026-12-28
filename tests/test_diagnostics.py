@@ -2,71 +2,42 @@
 
 import zipfile
 
+import pytest
+
 from halo_gtk import diagnostics, privacy
 
 
-def test_export_debug_logs_writes_zip_with_logs(monkeypatch, tmp_path):
-    state_dir = tmp_path / "state"
-    state_dir.mkdir()
-    (state_dir / "halo-gtk.log").write_text("active log")
-    (state_dir / "halo-gtk.log.1").write_text("rotated log")
-    (state_dir / "other.log").write_text("ignored")
-    monkeypatch.setattr(privacy, "STATE_DIR", state_dir)
-
-    archive = diagnostics.export_debug_logs(tmp_path / "diagnostics")
-
-    assert archive == tmp_path / "diagnostics.zip"
-    with zipfile.ZipFile(archive) as zf:
-        names = set(zf.namelist())
-        assert "diagnostics.txt" in names
-        assert "logs/halo-gtk.log" in names
-        assert "logs/halo-gtk.log.1" in names
-        assert "logs/other.log" not in names
-        assert zf.read("logs/halo-gtk.log").decode() == "active log"
+def test_export_summarizes_only_real_logs_without_messages(monkeypatch, tmp_path):
+    monkeypatch.setattr(privacy, "STATE_DIR", tmp_path)
+    for name in ("halo-gtk.log", "halo-gtk.log.1", "halo-gtk.log.my-notes"):
+        (tmp_path / name).write_text(
+            "2026-11-10 00:00:00 halo_gtk ERROR Secret Garden https://example.test/123"
+        )
+    for counts in (False, True):
+        report = diagnostics.export_debug_logs(tmp_path / "report.zip", include_counts=counts)
+        with zipfile.ZipFile(report) as z:
+            assert z.namelist() == ["diagnostics.txt"]
+            text = z.read("diagnostics.txt").decode()
+        assert "Secret Garden" not in text and "example.test" not in text
+        assert ("ERROR: 2" in text) is counts
+    assert privacy.clear_debug_logs() == 2
+    assert (tmp_path / "halo-gtk.log.my-notes").read_text()
 
 
-def test_export_debug_logs_handles_missing_logs(monkeypatch, tmp_path):
-    monkeypatch.setattr(privacy, "STATE_DIR", tmp_path / "missing")
+def test_export_failure_preserves_selected_and_sibling_files(tmp_path, monkeypatch):
+    previous = tmp_path / "report.zip"
+    previous.write_bytes(b"old")
+    with pytest.raises(ValueError):
+        diagnostics.export_debug_logs(tmp_path / "report")
 
-    archive = diagnostics.export_debug_logs(tmp_path / "diagnostics.zip")
+    def fail(*args):
+        raise OSError("out of space")
 
-    with zipfile.ZipFile(archive) as zf:
-        assert zf.namelist() == ["diagnostics.txt"]
-        assert "No Halo debug logs found" in zf.read("diagnostics.txt").decode()
-
-
-def test_export_debug_logs_redacts_secrets_and_signed_urls(monkeypatch, tmp_path):
-    state_dir = tmp_path / "state"
-    state_dir.mkdir()
-    (state_dir / "halo-gtk.log").write_text(
-        "\n".join(
-            [
-                "GET https://api.ring.test/recording/1?token=signed-secret&expires=123",
-                "Authorization: Bearer authorization-secret",
-                'refresh_token: "refresh-secret"',
-                "password=account-secret",
-                "JWT eyJhbGciOiJIUzI1NiJ9.cGF5bG9hZA.c2lnbmF0dXJl",
-                "camera stream connected",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(privacy, "STATE_DIR", state_dir)
-
-    archive = diagnostics.export_debug_logs(tmp_path / "diagnostics.zip")
-
-    with zipfile.ZipFile(archive) as zf:
-        exported = zf.read("logs/halo-gtk.log").decode()
-    for secret in (
-        "signed-secret",
-        "authorization-secret",
-        "refresh-secret",
-        "account-secret",
-        "cGF5bG9hZA",
-    ):
-        assert secret not in exported
-    assert "https://api.ring.test/recording/1?<redacted>" in exported
-    assert "camera stream connected" in exported
+    monkeypatch.setattr(zipfile.ZipFile, "writestr", fail)
+    with pytest.raises(OSError):
+        diagnostics.export_debug_logs(previous)
+    assert previous.read_bytes() == b"old"
+    assert list(tmp_path.iterdir()) == [previous]
 
 
 def test_profile_metadata_checkout_clean_modified_and_irrelevant_cwd(tmp_path, monkeypatch):
@@ -174,7 +145,7 @@ def test_flatpak_export_accepts_only_installed_halo_identity_and_deployment_hash
         diagnostics, "build_metadata", lambda: _build_metadata(module, Path("/app"), info)
     )
     monkeypatch.setattr(privacy, "STATE_DIR", tmp_path / "absent")
-    with zipfile.ZipFile(diagnostics.export_debug_logs(tmp_path / "archive")) as archive:
+    with zipfile.ZipFile(diagnostics.export_debug_logs(tmp_path / "archive.zip")) as archive:
         report = archive.read("diagnostics.txt").decode()
     assert "Install profile: Flatpak" in report and f"Flatpak deployment commit: {commit}" in report
     assert "Source revision: unavailable" in report and "contextual-secret" not in report
@@ -194,7 +165,7 @@ def test_timing_opt_in_bounds_export_and_immediate_purge(tmp_path, monkeypatch):
     monkeypatch.setattr(privacy, "STATE_DIR", tmp_path / "absent")
 
     def export():
-        with zipfile.ZipFile(diagnostics.export_debug_logs(tmp_path / "test")) as bundle:
+        with zipfile.ZipFile(diagnostics.export_debug_logs(tmp_path / "test.zip")) as bundle:
             return bundle.read("diagnostics.txt").decode()
 
     timing.video_buffer(12, None, 13)

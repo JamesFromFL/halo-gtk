@@ -191,6 +191,7 @@ def test_native_closing_settings_and_main_exits_and_releases_lease(tmp_path):
 
     manager = Manager(tmp_path / "halo-gtk" / "managed", home=tmp_path)
     name = "-".join(("a" * 12, "b" * 12, "c" * 12))
+    (manager.root / "releases" / name).mkdir(mode=0o700, parents=True)
     # The managed launcher passes its shared lock to the actual GTK process
     # through exec. Give this isolated child the same descriptor lifetime.
     child = """

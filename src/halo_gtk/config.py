@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from halo_gtk import APP_ID, storage_paths
+from halo_gtk import APP_ID, profile, storage_paths
 from halo_gtk.atomic_io import atomic_write_json
 from halo_gtk.notification_rules import normalize as normalize_notification_rules
 
@@ -288,7 +288,12 @@ def _load_json() -> dict[str, Any]:
         data = _read_json_file(LEGACY_CONFIG_FILE)
     if data is None:
         return dict(_DEFAULTS)
-    return _normalise_config(data)
+    result = _normalise_config(data)
+    if "profiles" in data:
+        if not isinstance(data["profiles"], dict):
+            raise ValueError("Invalid saved account preferences")
+        result["profiles"] = data["profiles"]
+    return result
 
 
 def _load_gsettings(settings) -> dict[str, Any]:
@@ -308,6 +313,8 @@ def _load_gsettings(settings) -> dict[str, Any]:
 
 def _write_json_file(config: dict[str, Any]) -> None:
     payload = _normalise_config(config)
+    if "profiles" in config:
+        payload["profiles"] = config["profiles"]
     atomic_write_json(CONFIG_FILE, payload, prefix=".settings-")
 
 
@@ -371,18 +378,50 @@ def _migrate_existing_config_to_json() -> None:
     _log.info("Migrated GSettings values to settings.json")
 
 
+_DEVICE_FIELDS = (
+    "camera_order",
+    "live_monitoring_camera_order",
+    "live_monitoring_camera_ids",
+    "live_monitoring_hidden_camera_ids",
+    "live_monitoring_autostart",
+)
+
+
+def _for_profile(data, key):
+    profiles = data.pop("profiles", {})
+    if key is not None:
+        saved = profiles.get(key, {})
+        if not isinstance(saved, dict):
+            raise ValueError("Invalid device preferences")
+        scoped = _normalise_config(saved)
+        for name in _DEVICE_FIELDS:
+            data[name] = scoped[name]
+        rules = normalize_notification_rules(data["notification_rules"])
+        rules["devices"] = scoped["notification_rules"]["devices"]
+        data["notification_rules"] = rules
+        data["_profile"] = key
+    return data
+
+
 def load() -> dict:
+    return _load_profile(profile.active_profile())
+
+
+def _load_profile(key):
     global _read_error
     with _cache_lock:
         try:
             _migrate_existing_config_to_json()
-            result = _load_cached()
+            result = _for_profile(_load_cached(), key)
         except (OSError, ValueError, RecursionError) as exc:
             if _read_error != CONFIG_FILE:
                 _log.warning("Cannot read settings (%s). Saving suspended.", type(exc).__name__)
             _read_error = CONFIG_FILE
             if _cached_key and _cached_key[0] == str(CONFIG_FILE) and _cached_key[1] is not None:
-                return copy.deepcopy(_cached_config)
+                try:
+                    return _for_profile(copy.deepcopy(_cached_config), key)
+                except ValueError:
+                    pass
             return dict(
                 defaults(),
                 show_notifications=False,
@@ -421,11 +460,34 @@ def _invalidate_cache() -> None:
 
 
 def save(config: dict) -> None:
+    key = profile.active_profile()
     with _cache_lock:
-        load()
+        before = _load_profile(key)
         if read_failed():
             raise OSError("Restore or reset unreadable settings before saving")
-        _write_json_file(config)
+        existing = _load_cached()
+        profiles = existing.pop("profiles", {})
+        value = _normalise_config(config)
+        if config.get("_profile", key) != key:
+            raise ValueError("The Ring account changed. Reopen preferences.")
+        if key == "unbound" and (
+            any(before[name] != value[name] for name in _DEVICE_FIELDS)
+            or before["notification_rules"]["devices"] != value["notification_rules"]["devices"]
+        ):
+            raise ValueError("Sign in again to bind device preferences to this account.")
+        if key is not None:
+            saved = {name: value[name] for name in _DEVICE_FIELDS}
+            saved["notification_rules"] = {"devices": value["notification_rules"]["devices"]}
+            if key != "unbound":
+                profiles[key] = saved
+            for name in _DEVICE_FIELDS:
+                value[name] = existing[name]
+            value["notification_rules"]["devices"] = existing["notification_rules"].get(
+                "devices", {}
+            )
+        if profiles:
+            value["profiles"] = profiles
+        _write_json_file(value)
         _invalidate_cache()
 
 

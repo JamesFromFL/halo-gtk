@@ -44,6 +44,7 @@ def available_devices(client) -> list[tuple[str, str, str]]:
 class NotificationPreferences(Adw.PreferencesDialog):
     def __init__(self):
         super().__init__(title="Notification Rules", content_width=560, content_height=650)
+        self._account = get_client()
         self._original = rules.normalize(config.load().get("notification_rules"))
         self._devices = []
         self._reset_devices = False
@@ -148,6 +149,8 @@ class NotificationPreferences(Adw.PreferencesDialog):
             )
             if self._quiet.get_active() and start == end:
                 raise ValueError("Choose different start and end times for quiet hours")
+            if self._account is not get_client():
+                raise ValueError("Ring account changed. Reopen device rules.")
             cfg = config.load()
             current = rules.normalize(cfg.get("notification_rules"))
             if current != self._original:

@@ -34,6 +34,11 @@ _POWER_KEY_PARTS = (
     "wired",
 )
 _SENSITIVE_KEY_PARTS = (
+    "id",
+    "description",
+    "name",
+    "serial",
+    "timestamp",
     "address",
     "auth",
     "authorization",
@@ -124,7 +129,7 @@ def _update_health(client, device) -> None:
     try:
         client.submit(updater()).result(timeout=20)
     except Exception as exc:
-        print(f"Health update failed for {getattr(device, 'name', 'Unknown device')}: {exc}")
+        print(f"Health update failed ({type(exc).__name__})")
 
 
 def _device_payload(device, *, power_only: bool) -> dict[str, Any]:
@@ -142,7 +147,6 @@ def _device_payload(device, *, power_only: bool) -> dict[str, Any]:
         raw_health_attrs = _sanitize(health_attrs)
 
     return {
-        "device_api_id": _sanitize(_safe_getattr(device, "device_api_id")),
         "family": _sanitize(_safe_getattr(device, "family")),
         "halo_power_icon": status.icon_name,
         "halo_power_tooltip": status.tooltip,
@@ -150,7 +154,6 @@ def _device_payload(device, *, power_only: bool) -> dict[str, Any]:
         "halo_network_tooltip": network_status.tooltip,
         "kind": _sanitize(_safe_getattr(device, "kind")),
         "model": _sanitize(_safe_getattr(device, "model")),
-        "name": _sanitize(_safe_getattr(device, "name")),
         "public_properties": public_properties,
         "raw_attrs": raw_attrs,
         "raw_health_attrs": raw_health_attrs,
@@ -171,7 +174,7 @@ def _safe_getattr(device, attr_name: str) -> Any:
     try:
         return getattr(device, attr_name, None)
     except Exception as exc:
-        return f"<error: {exc}>"
+        return f"<error: {type(exc).__name__}>"
 
 
 def _public_properties(device, *, power_only: bool) -> dict[str, Any]:
@@ -251,10 +254,10 @@ def _sanitize(value: Any, *, key: str = "", depth: int = 0) -> Any:
         return "<max-depth>"
     if isinstance(value, _SCALAR_TYPES):
         if isinstance(value, str):
+            if "://" in value:
+                return "<redacted-url>"
             if len(value) > 300:
                 return value[:297] + "..."
-            if value.startswith(("http://", "https://")):
-                return "<redacted-url>"
         return value
     if isinstance(value, dict):
         sanitized = {}

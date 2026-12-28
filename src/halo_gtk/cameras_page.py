@@ -2854,6 +2854,20 @@ class CamerasPage(Gtk.Box):
     # Helpers
     # ------------------------------------------------------------------
 
+    def clear_cached_previews(self) -> None:
+        """Discard both derivatives and reject queued pre-clear work."""
+        self._snapshot_generation += 1
+        self._cancel_snapshot_work()
+        self._snapshot_cache.clear()
+        self._snapshot_cache_leases.clear()
+        self._obscured_previews.clear()
+        self._snapshot_inflight_generations.clear()
+        self._snapshot_pending_events.clear()
+        self._snapshot_restart_timer_ids.clear()
+        for device_id, tile in self._cards.items():
+            tile.clear_snapshot()
+            self._start_refresh_timer(device_id)
+
     def _clear_grid(self) -> None:
         self._snapshot_generation += 1
         self._cancel_snapshot_work()

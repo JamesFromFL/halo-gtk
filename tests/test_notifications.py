@@ -518,6 +518,7 @@ def test_rule_dialog_applies_visible_camera_rule_after_save(
     from halo_gtk.notification_preferences import NotificationPreferences
 
     dialog = NotificationPreferences.__new__(NotificationPreferences)
+    dialog._account = ring_client.get_client()
     dialog._original = notification_rules.normalize({})
     on, off = (SimpleNamespace(get_active=lambda value=value: value) for value in (True, False))
     keep = SimpleNamespace(get_selected=lambda: 0)

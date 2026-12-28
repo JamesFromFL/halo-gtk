@@ -145,6 +145,9 @@ def test_stage_failure_preserves_active_release_and_keeps_candidate_diagnostics(
     assert manager.pointer("current") == old
     assert snapshots(manager) == before
     assert any(not item["validated"] for item in manager.status()["releases"])
+    assert not list(manager.root.glob("stage-*/source*"))
+    assert len(manager.prune()) == 1
+    assert manager.pointer("current") == old
 
 
 def test_activate_rollback_twice_preserves_shared_user_data(manager, repository):
@@ -465,7 +468,7 @@ def test_special_path_launcher_arguments_and_concrete_release_lease(
 
 
 def test_build_commands_pin_tools_and_frozen_lock(manager, tmp_path, monkeypatch):
-    release = manager.release("a" * 12 + "-" + "b" * 12 + "-" + "c" * 12)
+    release = manager.root / "releases" / ("a" * 12 + "-" + "b" * 12 + "-" + "c" * 12)
     source = release / "source/data"
     source.mkdir(parents=True)
     (source / f"{managed.APP_ID}.gschema.xml").write_text("schema")
@@ -648,16 +651,21 @@ def test_uninstall_preserves_custom_autostart(manager, repository):
     assert manager.autostart.read_text() == "custom user autostart"
 
 
-def test_uninstall_refuses_unowned_release_before_removing_launcher(manager, repository):
+def test_uninstall_preserves_unowned_release_and_removes_owned_launcher(
+    manager, repository, capsys
+):
     name = stage(manager, repository)
     activate(manager, name)
-    before = snapshots(manager)
-    unknown = manager.release("a" * 12 + "-" + "b" * 12 + "-" + "c" * 12)
+    unknown = manager.root / "releases" / ("a" * 12 + "-" + "b" * 12 + "-" + "c" * 12)
+    unknown.mkdir()
     (unknown / "unrelated").write_text("preserve")
-    with manager.lock(), pytest.raises(managed.InstallError):
+    with manager.lock():
+        assert manager.prune() == []
+        assert any(item.get("unrecognized") for item in manager.status()["releases"])
         manager.uninstall()
-    assert snapshots(manager) == before
-    assert manager.pointer("current") == name
+    assert "Keeping unrecognized" in capsys.readouterr().err
+    assert manager.pointer("current") is None
+    assert not any(path.exists() for path in manager.assets.values())
     assert (unknown / "unrelated").read_text() == "preserve"
 
 
@@ -766,3 +774,85 @@ def test_active_launcher_available_while_building(manager, repository, monkeypat
     monkeypatch.setattr(managed, "Manager", lambda root: manager)
     monkeypatch.setattr(sys, "argv", [str(SCRIPT), "stage", "--repository", str(repository)])
     managed.main()
+
+
+def test_unknown_release_activation_is_read_only(manager, repository):
+    name = stage(manager, repository)
+    activate(manager, name)
+    missing = "d" * 12 + "-" + "e" * 12 + "-" + "f" * 12
+    before = set(manager.root.rglob("*"))
+    with pytest.raises(managed.InstallError, match="Missing managed directory"):
+        activate(manager, missing)
+    assert set(manager.root.rglob("*")) == before
+    with manager.lock():
+        assert not manager.prune()
+        manager.uninstall()
+    assert not list((manager.root / "releases").iterdir())
+
+
+@pytest.mark.parametrize("asset", ["launcher", "desktop"])
+def test_reactivate_restores_missing_asset_and_retains_previous(manager, repository, asset):
+    old, new = two_releases(manager, repository)
+    activate(manager, new)
+    published = snapshots(manager)
+    manager.assets[asset].unlink()
+    activate(manager, new)
+    assert snapshots(manager) == published
+    assert manager.pointer("previous") == old
+    manager.assets[asset].write_text("outside edit")
+    with pytest.raises(managed.InstallError, match="changed"):
+        activate(manager, new)
+    assert manager.assets[asset].read_text() == "outside edit"
+
+
+@pytest.mark.parametrize("boundary", ["cleanup-prepared", "cleanup-renamed", "partial"])
+@pytest.mark.parametrize("operation", ["prune", "uninstall"])
+def test_resumes_interrupted_cleanup_without_requiring_deleted_marker(
+    manager, repository, monkeypatch, boundary, operation
+):
+    old, new = two_releases(manager, repository)
+
+    def interrupt(name):
+        if name == "cleanup-renamed" and boundary == "partial":
+            destination = manager.root / managed.json_read(manager.cleanup)["destination"]
+            (destination / "candidate.json").unlink()
+            raise OSError("interrupted")
+        if name == boundary:
+            raise OSError("interrupted")
+
+    monkeypatch.setattr(manager, "checkpoint", interrupt)
+    with manager.lock(), pytest.raises(OSError, match="interrupted"):
+        getattr(manager, operation)()
+    assert manager.cleanup.exists()
+    monkeypatch.setattr(manager, "checkpoint", lambda *_: None)
+    with manager.lock():
+        assert manager.recover()
+        assert not manager.recover()
+        getattr(manager, operation)()
+    assert not list(manager.root.glob("removing-*"))
+    assert not (manager.root / "releases" / new).exists()
+    assert manager.pointer("current") == (old if operation == "prune" else None)
+
+
+def test_legacy_interrupted_uninstall_preserves_unmarked_remnants(
+    manager, repository, monkeypatch, capsys
+):
+    name = stage(manager, repository)
+    activate(manager, name)
+    directory = manager.release(name)
+
+    def legacy_cleanup(*args, **kwargs):
+        (directory / "candidate.json").unlink()
+        raise OSError("previous installer interrupted")
+
+    with monkeypatch.context() as patch, manager.lock():
+        patch.setattr(manager, "_remove_releases", legacy_cleanup)
+        with pytest.raises(OSError, match="previous installer"):
+            manager.uninstall()
+
+    with manager.lock():
+        assert manager.recover()
+        assert not manager.journal.exists()
+        assert directory.exists()
+        assert manager.status()["current"] is None
+    assert "Keeping unmarked release" in capsys.readouterr().err

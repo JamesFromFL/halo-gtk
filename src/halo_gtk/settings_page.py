@@ -282,9 +282,16 @@ class SettingsPage(Gtk.Box):
         self._add_button_row(
             locations_group,
             "Favorites Archive",
-            "Open locally archived favorite event clips.",
+            "Open local clips for the signed-in Ring account.",
             "Open",
             self._on_open_favorites_folder_clicked,
+        )
+        self._add_button_row(
+            locations_group,
+            "Earlier Favorites",
+            "Open unassigned clips saved by older versions on this desktop.",
+            "Open",
+            self._on_open_legacy_favorites_clicked,
         )
 
         options_group = Adw.PreferencesGroup(title="Saving Behavior")
@@ -594,10 +601,10 @@ class SettingsPage(Gtk.Box):
             "Turning this off discards the samples.",
             self._on_timing_toggled,
         )
-        self._add_button_row(
+        self._export_button = self._add_button_row(
             diagnostics_group,
-            "Export Debug Logs",
-            "Save Halo debug logs to a zip file for troubleshooting.",
+            "Export Diagnostics",
+            "Review what is included before saving a troubleshooting report.",
             "Export",
             self._on_export_logs_clicked,
         )
@@ -693,9 +700,7 @@ class SettingsPage(Gtk.Box):
             self._refresh_account()
             background_enabled = cfg.get("background_service", False)
             self._set_switch_active(self._background_switch, background_enabled)
-            autostart_enabled = autostart.is_supported() and (
-                cfg.get("autostart_login", False) or autostart.is_enabled()
-            )
+            autostart_enabled = autostart.is_enabled()
             self._autostart_switch.set_sensitive(autostart.is_supported())
             self._set_switch_active(
                 self._autostart_switch,
@@ -908,11 +913,15 @@ class SettingsPage(Gtk.Box):
         if self._refreshing:
             return
         cfg = _config.load()
+        previous = dict(cfg)
         enabled = switch.get_active()
         cfg["background_service"] = enabled
         if not enabled:
             cfg["autostart_background"] = False
-        if not self._save_config(cfg):
+        if autostart.is_supported() and autostart.is_enabled():
+            if not self._save_autostart_config(cfg, previous):
+                return
+        elif not self._save_config(cfg):
             return
         self.refresh()
         self._apply_app_settings()
@@ -1039,7 +1048,9 @@ class SettingsPage(Gtk.Box):
             _log.warning("Failed to update login startup: %s", exc)
             self.refresh()
             self._show_save_error(
-                "Could not update login startup. Check folder permissions and try again."
+                "Halo kept your custom login entry. Review it before enabling Launch at Login."
+                if isinstance(exc, FileExistsError)
+                else "Could not update login startup. Check folder permissions and try again."
             )
             return False
         if self._save_config(cfg):
@@ -1100,8 +1111,21 @@ class SettingsPage(Gtk.Box):
         self._save_config(cfg)
 
     def _on_open_favorites_folder_clicked(self, *_args) -> None:
-        favorites.FAVORITES_DIR.mkdir(parents=True, exist_ok=True)
-        media_paths.open_folder(favorites.FAVORITES_DIR)
+        directory = favorites.archive_directory()
+        if directory is None:
+            self._set_storage_message("Sign in again to open account-specific Favorites.")
+            return
+        self._open_archive_folder(directory)
+
+    def _on_open_legacy_favorites_clicked(self, *_args) -> None:
+        self._open_archive_folder(favorites.FAVORITE_VIDEOS_DIR)
+
+    def _open_archive_folder(self, directory: Path) -> None:
+        try:
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            media_paths.open_folder(directory)
+        except (OSError, GLib.Error):
+            self._set_storage_message("Could not open the Favorites folder.")
 
     def _on_reset_directories_clicked(self, *_args) -> None:
         cfg = _config.load()
@@ -1139,7 +1163,8 @@ class SettingsPage(Gtk.Box):
     def _on_clear_preview_cache_clicked(self, *_args) -> None:
         self._confirm_destructive_action(
             "Clear cached previews?",
-            "This deletes local cached camera preview images and generated thumbnails.",
+            "This removes saved thumbnails and the images on Overview and Cameras. "
+            "Allowed previews return on the next refresh. Your recordings stay saved.",
             self._clear_preview_cache,
         )
 
@@ -1166,16 +1191,18 @@ class SettingsPage(Gtk.Box):
 
     def _clear_preview_cache(self) -> None:
         try:
-            removed = privacy.clear_preview_cache()
+            app = Gtk.Application.get_default()
+            if app:
+                for window in app.get_windows():
+                    if clear := getattr(window, "clear_cached_previews", None):
+                        clear()
+            privacy.clear_preview_cache()
         except Exception as exc:
             _log.warning("Failed to clear cached previews: %s", exc)
             self._set_storage_message(f"Could not clear cached previews: {exc}")
             return
 
-        if removed:
-            self._set_storage_message("Cleared cached thumbnails and previews.")
-        else:
-            self._set_storage_message("No cached thumbnails or previews found.")
+        self._set_storage_message("Cleared cached thumbnails and previews.")
 
     def _on_timing_toggled(self, switch, _pspec) -> None:
         if not self._refreshing:
@@ -1200,32 +1227,65 @@ class SettingsPage(Gtk.Box):
         self._storage_message_row.set_visible(True)
 
     def _on_export_logs_clicked(self, *_args) -> None:
+        review = Adw.AlertDialog(
+            heading="Export diagnostics?",
+            body="Includes app and platform versions, build information, and any enabled "
+            "timing summaries. You can add counts by log level. Camera names, messages, "
+            "URLs and recordings are excluded.",
+        )
+        review.add_response("cancel", "Cancel")
+        review.add_response("counts", "Include Counts")
+        review.add_response("summary", "Summary Only")
+        review.set_default_response("summary")
+        review.set_close_response("cancel")
+        review.connect("response", self._choose_export_path)
+        review.present(self)
+
+    def _choose_export_path(self, _review, choice):
+        if choice not in {"summary", "counts"}:
+            return
         dialog = Gtk.FileChooserNative(
-            title="Export Debug Logs",
+            title="Export Diagnostics",
             transient_for=self.get_root() if isinstance(self.get_root(), Gtk.Window) else None,
             action=Gtk.FileChooserAction.SAVE,
             accept_label="Export",
             cancel_label="Cancel",
         )
         dialog.set_current_name(f"halo-gtk-diagnostics-{datetime.now():%Y%m%d-%H%M%S}.zip")
-        dialog.connect("response", self._on_export_logs_response)
+        dialog.connect("response", self._on_export_logs_response, choice == "counts")
         dialog.show()
 
-    def _on_export_logs_response(self, dialog: Gtk.FileChooserNative, response: int) -> None:
-        if response == Gtk.ResponseType.ACCEPT:
-            file = dialog.get_file()
-            path = Path(file.get_path()) if file is not None and file.get_path() else None
-            if path is not None:
-                try:
-                    archive = diagnostics.export_debug_logs(path)
-                except Exception as exc:
-                    _log.warning("Failed to export debug logs: %s", exc)
-                    self._set_advanced_message(f"Could not export debug logs: {exc}")
-                else:
-                    self._set_advanced_message(
-                        f"Exported debug logs to {self._display_path(str(archive))}."
-                    )
+    def _on_export_logs_response(self, dialog, response, include_counts=False):
+        file = dialog.get_file() if response == Gtk.ResponseType.ACCEPT else None
+        path = Path(file.get_path()) if file is not None and file.get_path() else None
         dialog.destroy()
+        if response != Gtk.ResponseType.ACCEPT:
+            return
+        if not path or path.suffix.lower() != ".zip":
+            self._set_advanced_message("Choose a local filename ending in .zip.")
+            return
+        self._export_button.set_sensitive(False)
+        self._set_advanced_message("Exporting diagnostics…")
+
+        def publish():
+            try:
+                diagnostics.export_debug_logs(path, include_counts=include_counts)
+            except Exception as exc:
+                _log.warning("Diagnostic export failed (%s)", type(exc).__name__)
+                GLib.idle_add(self._finish_export, None)
+            else:
+                GLib.idle_add(self._finish_export, path)
+
+        threading.Thread(target=publish, daemon=True).start()
+
+    def _finish_export(self, path):
+        self._export_button.set_sensitive(True)
+        self._set_advanced_message(
+            f"Exported diagnostics to {self._display_path(str(path))}."
+            if path
+            else "Could not export diagnostics. Check disk space and folder permissions."
+        )
+        return GLib.SOURCE_REMOVE
 
     def _on_reset_settings_clicked(self, *_args) -> None:
         dialog = Adw.AlertDialog(

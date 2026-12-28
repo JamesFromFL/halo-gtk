@@ -134,6 +134,7 @@ def test_preferences_save_failure_does_not_claim_success(monkeypatch):
 
     dialog = NotificationPreferences.__new__(NotificationPreferences)
     dialog._original = rules.normalize({})
+    dialog._account = None
     dialog._devices = []
     dialog._reset_devices = False
     dialog._start = SimpleNamespace(get_text=lambda: "22:00")

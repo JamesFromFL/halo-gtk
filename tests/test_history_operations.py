@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from halo_gtk import history_page
-from halo_gtk.history_page import HistoryPage
+from halo_gtk.history_page import HistoryPage, RecordingSelection
 
 
 class Toast:
@@ -48,7 +48,7 @@ class Page:
     _queue_history_result = HistoryPage._queue_history_result
     _copy_url_to_clipboard = HistoryPage._copy_url_to_clipboard
     _load_and_play = HistoryPage._load_and_play
-    _do_delete = HistoryPage._do_delete
+    _selected_recording = HistoryPage._selected_recording
 
     def __init__(self, window):
         self.window = window
@@ -61,9 +61,6 @@ class Page:
 
     def _do_copy_clipboard(self, value):
         self.actions.append(("copy", value))
-
-    def _after_delete(self, event):
-        self.actions.append(("delete", event))
 
     def _load_url_if_current(self, *args):
         self.actions.append(("play", args))
@@ -156,7 +153,7 @@ def test_save_progress_cancel_and_timeout_are_visible(monkeypatch):
     assert window.toasts[-1].title == "Saving timed out. Try again."
 
 
-@pytest.mark.parametrize("operation", ["play", "share", "delete"])
+@pytest.mark.parametrize("operation", ["play", "share"])
 @pytest.mark.parametrize("failure", ["missing", "error", "timeout"])
 def test_operation_failures_are_visible_and_stale_callbacks_are_dropped(
     monkeypatch, operation, failure
@@ -171,25 +168,21 @@ def test_operation_failures_are_visible_and_stale_callbacks_are_dropped(
             raise TimeoutError()
         raise RuntimeError("private URL must not be shown")
 
-    client = SimpleNamespace(recording_url=recording_url, delete_recording=recording_url)
+    client = SimpleNamespace(recording_url=recording_url, recording_target_current=lambda *_: True)
     monkeypatch.setattr(history_page, "get_client", lambda: client)
     window = Window()
     page = Page(window)
     errors = []
     page._player = SimpleNamespace(show_error=errors.append)
-    event = {"id": 1, "_device": object()}
+    page._selection = RecordingSelection(client, 7, object(), 1, None)
     if operation == "play":
-        page._load_and_play(event, 2, client, page._save_ui_generation)
-    elif operation == "share":
-        page._copy_url_to_clipboard(event)
+        page._load_and_play(page._selection, 2, page._save_ui_generation)
     else:
-        page._do_delete(event)
+        page._copy_url_to_clipboard(page._selection, page._save_ui_generation, 2)
     for callback in pending:
         callback()
     messages = errors if operation == "play" else [toast.title for toast in window.toasts]
     assert messages
-    if operation == "delete" and failure == "timeout":
-        assert "may have completed" in window.toasts[-1].title
     assert "private URL" not in messages[-1]
     page._save_ui_generation += 1
     window.toasts.clear()
@@ -199,16 +192,134 @@ def test_operation_failures_are_visible_and_stale_callbacks_are_dropped(
     assert window.toasts == [] and errors == []
 
 
-def test_deletion_does_not_start_after_account_changed(monkeypatch):
-    old = SimpleNamespace(delete_recording=lambda *_args: pytest.fail("stale account command"))
-    monkeypatch.setattr(history_page, "get_client", lambda: object())
-    monkeypatch.setattr(history_page.GLib, "idle_add", lambda callback: None)
-    Page(Window())._do_delete({"id": 1, "_device": object()}, 3, old)
+def test_cloud_event_never_offers_delete(monkeypatch):
+    page = Page(Window())
+    page._current_event = {"id": 1, "_device": object()}
+    visible = []
+    page._delete_local_btn = SimpleNamespace(set_visible=visible.append)
+    page._favorite_btn = SimpleNamespace(
+        set_sensitive=lambda *_: None,
+        set_icon_name=lambda *_: None,
+        set_tooltip_text=lambda *_: None,
+    )
+    monkeypatch.setattr(history_page.favorites, "archive_available", lambda: True)
+    monkeypatch.setattr(history_page.favorites, "cached_is_favorited", lambda _: True)
+    HistoryPage._update_favorite_button(page)
+    HistoryPage._on_delete(page)
+    assert visible == [False]
+    assert not hasattr(history_page.RingClient, "delete_recording")
 
 
 def test_recording_retry_drops_worker_after_account_replacement(monkeypatch):
     old = SimpleNamespace(recording_url=lambda *_: pytest.fail("stale recording URL fetch"))
     monkeypatch.setattr(history_page, "get_client", lambda: object())
     page = Page(Window())
-    page._load_and_play({"id": 1, "_device": object()}, 2, old, page._save_ui_generation)
+    page._load_and_play(RecordingSelection(old, 7, object(), 1, None), 2, page._save_ui_generation)
     assert not page.actions
+
+
+def _page_with_account(monkeypatch):
+    from halo_gtk import ring_client
+
+    client = ring_client.RingClient()
+    device = SimpleNamespace(
+        id=42,
+        family="doorbots",
+        async_recording_url=lambda *_: pytest.fail("unexpected Ring request"),
+    )
+    client._published_generation = 4
+    client._authenticated = True
+    client._ring = SimpleNamespace(devices=lambda: SimpleNamespace(all_devices=[device]))
+    monkeypatch.setattr(ring_client, "_client", client)
+    monkeypatch.setattr(ring_client, "_active_client_generation", 4)
+    page = HistoryPage.__new__(HistoryPage)
+    page._current_event = {"id": 5, "_device": device}
+    page._selection = RecordingSelection(client, 4, device, 5, None)
+    page._save_ui_generation = 8
+    page._playback_request_generation = 7
+    page._show_save_toast = lambda *_: None
+    return page, client, device
+
+
+@pytest.mark.parametrize("change", ["account", "generation", "device", "event"])
+def test_media_actions_submit_nothing_after_context_changes(monkeypatch, change):
+    from halo_gtk import ring_client
+
+    page, client, camera = _page_with_account(monkeypatch)
+    page._submit_save_job = lambda *_a, **_k: pytest.fail("unexpected save job")
+    monkeypatch.setattr(
+        history_page.threading, "Thread", lambda **_: pytest.fail("unexpected worker")
+    )
+    if change == "account":
+        monkeypatch.setattr(ring_client, "_client", object())
+    elif change == "generation":
+        client._published_generation += 1
+    elif change == "device":
+        client._ring = SimpleNamespace(
+            devices=lambda: SimpleNamespace(all_devices=[SimpleNamespace(**vars(camera))])
+        )
+    else:
+        page._current_event["id"] += 1
+    page._on_download()
+    page._on_share()
+    page._on_favorite()
+    page._on_screenshot()
+
+
+@pytest.mark.asyncio
+async def test_mismatched_account_prevents_a_queued_url_lookup(monkeypatch):
+    from halo_gtk import ring_client
+
+    page, client, camera = _page_with_account(monkeypatch)
+    queued = client.async_recording_url(camera, 5, page._selection.generation)
+    monkeypatch.setattr(ring_client, "_client", object())
+    assert await queued is None
+
+
+@pytest.mark.parametrize("action", ["_on_delete", "_on_favorite"])
+@pytest.mark.parametrize("response", ["copy", "cancel", "remove", "account-change"])
+def test_local_only_clip_actions_require_confirmation(monkeypatch, tmp_path, action, response):
+    import asyncio
+    from unittest.mock import Mock
+
+    from halo_gtk import ring_client
+
+    page, client, _ = _page_with_account(monkeypatch)
+    source = tmp_path / "videos" / "local.mp4"
+    source.parent.mkdir()
+    source.write_bytes(b"last copy")
+    event = {
+        "id": "5",
+        "device_id": "42",
+        "_local_video_path": str(source),
+        "_is_local_favorite": True,
+    }
+    page._selection = RecordingSelection(client, 4, None, "5", str(source))
+    page._current_event = event
+    page._removal_dialog = None
+    dialog = Mock()
+    monkeypatch.setattr(history_page.Adw, "AlertDialog", lambda **_: dialog)
+    monkeypatch.setattr(history_page.favorites, "archive_directory", lambda: tmp_path)
+    monkeypatch.setattr(history_page.media_paths, "video_dir", lambda _: tmp_path / "exported")
+    operations = []
+    page._submit_save_job = lambda owner, key, label, op, **kw: operations.append((key[0], op, kw))
+    getattr(page, action)()
+    assert operations == []
+    dialog.set_default_response.assert_called_once_with("cancel")
+    _, callback, captured, selection = dialog.connect.call_args.args
+    if response == "account-change":
+        monkeypatch.setattr(ring_client, "_client", object())
+    callback(dialog, "remove" if response == "account-change" else response, captured, selection)
+    if response in {"cancel", "account-change"}:
+        assert operations == []
+    else:
+        key, operation, kwargs = operations[0]
+        assert kwargs["is_current"]()
+        if response == "remove":
+            assert key == "remove-favorite"
+        else:
+            assert key == "copy-favorite"
+            destination = asyncio.run(operation(Mock()))
+            assert destination.read_bytes() == source.read_bytes()
+            assert destination.parent == tmp_path / "exported"
+    assert source.read_bytes() == b"last copy"

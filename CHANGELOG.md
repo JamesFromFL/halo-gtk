@@ -107,6 +107,11 @@ This section tracks the work toward Halo GTK's first tagged release.
   compatibility contracts.
 
 ### Fixed
+- Isolated saved recordings and device preferences by account. Removing a
+  Favorite asks for confirmation and offers to save a copy.
+- Recording downloads check the MP4 structure before publication. Diagnostic
+  exports omit log messages and only replace the chosen ZIP after success.
+- Managed installer recovery, login startup ownership and preview cleanup.
 - Alarm headlines and notification ordering during partial outages, sensor
   alarms and stale inventories.
 - Explicit camera Stop across focused and wall views, camera siren readback

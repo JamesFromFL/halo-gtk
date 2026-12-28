@@ -191,11 +191,12 @@ def save_ring_token(token: dict[str, Any], *, history_profile: str | None = None
 def _clear_secret(attributes: dict[str, str]) -> None:
     Secret = _secret_module()
     schema = _schema()
-    if not Secret.password_clear_sync(schema, dict(attributes), None):
-        # A missing item is a successful idempotent cleanup. A locked or
-        # otherwise retained item must leave sign-in recovery paused.
-        if Secret.password_lookup_sync(schema, dict(attributes), None) is not None:
-            raise SecretStoreError("Secret Service retained a saved Ring credential")
+    if Secret.password_clear_sync(schema, dict(attributes), None):
+        return
+    # A missing item is a successful idempotent cleanup. A locked or
+    # otherwise retained item must leave sign-in recovery paused.
+    if Secret.password_lookup_sync(schema, dict(attributes), None) is not None:
+        raise SecretStoreError("Secret Service retained a saved Ring credential")
 
 
 def clear_ring_token() -> None:

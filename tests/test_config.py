@@ -485,3 +485,42 @@ def test_transient_read_error_keeps_preferences_and_retries(tmp_path, monkeypatc
         assert config.read_failed()
     assert config.load()["appearance"] == "light"
     assert not config.read_failed()
+
+
+def test_account_preferences_do_not_cross_accounts(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import pytest
+
+    from halo_gtk import config, device_names, live_layouts, ring_client
+
+    _redirect_config_store(config, monkeypatch, tmp_path)
+    monkeypatch.setattr(config, "_GSETTINGS_ENABLED", False)
+    monkeypatch.setattr(device_names, "NICKNAMES_FILE", tmp_path / "names.json")
+    monkeypatch.setattr(live_layouts, "LAYOUTS_FILE", tmp_path / "layouts.json")
+    account = SimpleNamespace(_history_profile="a" * 32)
+    monkeypatch.setattr(ring_client, "get_client", lambda: account)
+    cfg = config.load()
+    cfg.update(
+        appearance="dark",
+        live_monitoring_camera_ids=[123],
+        notification_rules={"devices": {"camera:123": {"enabled": False}}},
+    )
+    config.save(cfg)
+    device_names.set_nickname("123", "Garden")
+    live_layouts.save_layouts([{"id": "one", "name": "Outdoors"}])
+    account._history_profile = "b" * 32
+    other = config.load()
+    assert other["appearance"] == "dark"
+    assert other["live_monitoring_camera_ids"] is None
+    assert not other["notification_rules"]["devices"]
+    assert not device_names.get_nickname("123")
+    assert not live_layouts.load_layouts()
+    with pytest.raises(ValueError):
+        config.save(cfg)
+    config.save(other)
+    account._history_profile = "a" * 32
+    assert config.load()["live_monitoring_camera_ids"] == [123]
+    assert not config.load()["notification_rules"]["devices"]["camera:123"]["enabled"]
+    assert device_names.get_nickname("123") == "Garden"
+    assert live_layouts.load_layouts()[0]["name"] == "Outdoors"

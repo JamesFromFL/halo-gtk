@@ -35,10 +35,10 @@ class FakeResponse:
         yield from self._chunks
 
 
-def test_download_streams_https_to_atomic_destination(monkeypatch, tmp_path):
+def test_download_streams_https_to_atomic_destination(monkeypatch, tmp_path, mp4_bytes):
     response = FakeResponse(
-        [b"abc", b"", b"def"],
-        headers={"Content-Length": "6"},
+        [mp4_bytes[:3], b"", mp4_bytes[3:]],
+        headers={"Content-Length": str(len(mp4_bytes))},
     )
     calls = []
 
@@ -52,7 +52,7 @@ def test_download_streams_https_to_atomic_destination(monkeypatch, tmp_path):
 
     http_download.download_https("https://example.test/clip", destination)
 
-    assert destination.read_bytes() == b"abcdef"
+    assert destination.read_bytes() == mp4_bytes
     assert response.raise_calls == 1
     assert response.closed is True
     assert calls == [
@@ -152,8 +152,10 @@ def test_download_interruption_keeps_existing_destination(monkeypatch, tmp_path)
     assert list(tmp_path.glob(".*.part")) == []
 
 
-def test_download_can_install_with_a_unique_name_without_replacing(monkeypatch, tmp_path):
-    response = FakeResponse([b"new"])
+def test_download_can_install_with_a_unique_name_without_replacing(
+    monkeypatch, tmp_path, mp4_bytes
+):
+    response = FakeResponse([mp4_bytes])
     monkeypatch.setattr(http_download.requests, "get", lambda *_args, **_kwargs: response)
     destination = tmp_path / "clip.mp4"
     destination.write_bytes(b"old")
@@ -166,4 +168,4 @@ def test_download_can_install_with_a_unique_name_without_replacing(monkeypatch, 
 
     assert destination.read_bytes() == b"old"
     assert installed == tmp_path / "clip_2.mp4"
-    assert installed.read_bytes() == b"new"
+    assert installed.read_bytes() == mp4_bytes

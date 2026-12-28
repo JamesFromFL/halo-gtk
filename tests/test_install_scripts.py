@@ -130,7 +130,17 @@ if len(sys.argv) > 1 and sys.argv[1] == "venv":
     preserved.write_text('{"preserved":true}\n', encoding="utf-8")
     autostart = home / ".config/autostart/io.github.JamesFromFL.HaloGtk.desktop"
     autostart.parent.mkdir(parents=True)
-    autostart.write_text("[Desktop Entry]\n", encoding="utf-8")
+    if special_paths:
+        autostart.write_text("[Desktop Entry]\n", encoding="utf-8")
+    else:
+        from halo_gtk import APP_ID
+
+        autostart.write_text(
+            "[Desktop Entry]\nType=Application\nName=Halo\nComment=Start Halo\n"
+            f"Exec={quote_exec_argument(str(launcher))}\nIcon={APP_ID}\n"
+            "Terminal=false\nX-GNOME-Autostart-enabled=true\n",
+            encoding="utf-8",
+        )
     subprocess.run(
         [checkout / "scripts/uninstall.sh"],
         cwd=tmp_path,
@@ -143,7 +153,10 @@ if len(sys.argv) > 1 and sys.argv[1] == "venv":
     assert not desktop_file.exists()
     assert not schema.exists()
     assert not icon.exists()
-    assert not autostart.exists()
+    if special_paths:
+        assert autostart.read_text() == "[Desktop Entry]\n"
+    else:
+        assert not autostart.exists()
     assert preserved.read_text(encoding="utf-8") == '{"preserved":true}\n'
     assert outside.read_text(encoding="utf-8") == "preserve"
 

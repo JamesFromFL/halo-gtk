@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 from pathlib import Path
 
@@ -33,7 +34,7 @@ def clear_debug_logs() -> int:
             continue
 
         path = Path(base_filename)
-        if path.is_symlink() or not _is_halo_log(path):
+        if path.is_symlink() or not is_halo_log(path):
             continue
 
         handler.acquire()
@@ -51,7 +52,12 @@ def clear_debug_logs() -> int:
             handler.release()
 
     for path in STATE_DIR.glob(LOG_GLOB):
-        if path.is_symlink() or not path.is_file() or path.resolve() in active_paths:
+        if (
+            not is_halo_log(path)
+            or path.is_symlink()
+            or not path.is_file()
+            or path.resolve() in active_paths
+        ):
             continue
         path.write_text("")
         touched += 1
@@ -72,5 +78,7 @@ def _remove_path(path: Path) -> int:
     return count
 
 
-def _is_halo_log(path: Path) -> bool:
-    return path.name.startswith("halo-gtk.log") and path.parent == STATE_DIR
+def is_halo_log(path: Path) -> bool:
+    return path.parent == STATE_DIR and bool(
+        re.fullmatch(r"halo-gtk[.]log(?:[.][1-5])?", path.name)
+    )

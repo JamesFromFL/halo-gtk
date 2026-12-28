@@ -44,6 +44,11 @@ _INTERESTING_KEY_PARTS = (
     "event",
 )
 _SENSITIVE_KEY_PARTS = (
+    "id",
+    "name",
+    "time",
+    "created_at",
+    "description",
     "url",
     "token",
     "authorization",
@@ -96,13 +101,8 @@ def main() -> int:
 
 
 def _print_event(index: int, event: dict[str, Any], *, deep: bool) -> None:
-    device = event.get("_device")
-    camera_name = getattr(device, "name", None) or "Unknown camera"
-
     print(f"Event {index}")
-    print(f"  camera: {camera_name}")
-    print(f"  kind: {_scalar(event.get('kind'))}")
-    print(f"  created_at: {_scalar(event.get('created_at'))}")
+    print(f"  kind: {_redacted_scalar(event.get('kind'))}")
     print(f"  top_level_keys: {json.dumps(sorted(_safe_keys(event)))}")
 
     top_level = {
@@ -170,7 +170,7 @@ def _is_sensitive_key(key: str) -> bool:
 
 def _redacted_scalar(value: Any) -> str:
     if isinstance(value, str):
-        if value.startswith(("http://", "https://")):
+        if "://" in value:
             return "<redacted-url>"
         if len(value) > 120:
             return value[:117] + "..."

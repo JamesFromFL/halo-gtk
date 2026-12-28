@@ -410,6 +410,17 @@ class FocusedLivePage(Gtk.Box):
         self._monitoring_status.set_visible(bool(count))
         self._stop_all_btn.set_visible(bool(count))
 
+    def clear_cached_previews(self) -> None:
+        cancel = getattr(self, "_still_cancel_event", None)
+        if cancel is not None:
+            cancel.set()
+        if (
+            self._still_paintable is not None
+            and self._video_view.get_paintable() is self._still_paintable
+        ):
+            self._clear_video_box()
+        self._still_paintable = self._still_privacy_lease = None
+
     def _clear_video_box(self) -> None:
         self._video_view.set_paintable(None)
         self._video_view.reset_pan()
@@ -501,6 +512,10 @@ class FocusedLivePage(Gtk.Box):
     ) -> bool:
         if (
             generation != self._view_generation
+            or (
+                getattr(self, "_still_cancel_event", None) is not None
+                and self._still_cancel_event.is_set()
+            )
             or self._device is None
             or getattr(self._device, "id", None) != device_id
             or not camera_privacy.lease_is_current(lease)
