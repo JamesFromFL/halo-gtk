@@ -100,6 +100,7 @@ def test_bundles_are_tested_and_saved_with_portable_checksums():
     assert "--bundle dist/Halo-x86_64.flatpak" in flatpak
     smoke = (REPO_ROOT / "scripts/ci_flatpak_smoke.sh").read_text()
     assert "scripts/ci_tray_smoke.py --flatpak" in smoke
+    assert "_diagnostics_text().splitlines()" in smoke
 
 
 def test_desktop_categories_match_the_camera_viewer():

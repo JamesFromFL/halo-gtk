@@ -47,7 +47,7 @@ jobs:
             --no-emit-project \
             --output-file /tmp/halo-requirements.txt
       - name: Audit locked production dependencies
-        # Review exact package/version/advisory exceptions without filtering the
+        # Review exact unused-feature exceptions without filtering the
         # raw report. All other findings and incomplete results fail closed.
         run: |
           uv run --frozen --only-group audit python scripts/audit_dependencies.py \

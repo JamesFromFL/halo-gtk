@@ -53,7 +53,7 @@ for module in modules:
     importlib.import_module(module.name)
 assert Path(halo_gtk.__file__).is_relative_to("/app")
 assert importlib.metadata.version("halo-gtk") == halo_gtk.APP_VERSION
-diagnostics = _diagnostics_text([]).splitlines()
+diagnostics = _diagnostics_text().splitlines()
 assert "Install profile: Flatpak" in diagnostics
 assert f"Flatpak deployment commit: {os.environ['HALO_SMOKE_COMMIT']}" in diagnostics
 assert Gio.SettingsSchemaSource.get_default().lookup("io.github.JamesFromFL.HaloGtk", True)

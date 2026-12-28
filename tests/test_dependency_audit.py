@@ -42,6 +42,47 @@ def test_only_reviewed_identifier_families_are_excepted(identifier, aliases):
 
 
 @pytest.mark.parametrize(
+    ("package", "version", "changes", "allowed"),
+    [
+        ("pillow", "13.0.0", {}, True),
+        ("pillow", "13.0.0", {"fix_versions": ["13.0.1"]}, False),
+        ("pillow", "13.0.0", {"fix_versions": None}, False),
+        ("pillow", "13.0.0", {"aliases": ["GHSA-rr9w-vmjp-9cg9", "NEW"]}, False),
+        ("pillow", "13.0.0", {"aliases": []}, False),
+        ("pillow", "13.0.0", {"id": "NEW"}, False),
+        ("pillow", "13.0.1", {}, False),
+        ("other", "13.0.0", {}, False),
+    ],
+)
+def test_image_math_review_is_specific_and_expires_when_fixed(package, version, changes, allowed):
+    entry = {"id": "CVE-2026-137940", "aliases": ["GHSA-rr9w-vmjp-9cg9"], "fix_versions": []}
+    exceptions, findings = audit.review_report(
+        _report(package, version, [entry | changes]), {(package, version)}
+    )
+    assert bool(exceptions) is allowed
+    assert bool(findings) is not allowed
+
+
+@pytest.mark.parametrize(
+    "additional",
+    [
+        "from PIL import ImageMath as math",
+        "import PIL._imagingmath",
+        "from PIL import *",
+        "from PIL import NewModule",
+        "import PIL as images",
+        'importlib.import_module("PIL.ImageMath")',
+    ],
+)
+def test_image_math_review_requires_known_application_imports(tmp_path, additional):
+    assert not audit._reviewed_image_imports(tmp_path)
+    (tmp_path / "preview_worker.py").write_text("from PIL import Image, ImageEnhance, ImageFilter")
+    assert audit._reviewed_image_imports(tmp_path)
+    (tmp_path / "new_module.py").write_text(additional)
+    assert not audit._reviewed_image_imports(tmp_path)
+
+
+@pytest.mark.parametrize(
     ("name", "version", "identifier", "aliases"),
     [
         ("oauthlib", "3.3.2", "CVE-2026-49265", []),

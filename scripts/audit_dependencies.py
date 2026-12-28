@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import subprocess
 import sys
@@ -18,6 +19,31 @@ _OAUTHLIB_ADVISORIES = (
     frozenset({"CVE-2026-49265", "GHSA-xpv3-w29h-x7cv", "PYSEC-2026-4114"}),
     frozenset({"CVE-2026-49272", "GHSA-3jp2-3mrg-2vxc"}),
 )
+
+# The reviewed image paths only use these three Pillow modules. Recheck the
+# boundary before accepting an advisory limited to the ImageMath evaluator.
+_PILLOW_IMAGE_MATH = frozenset({"CVE-2026-137940", "GHSA-rr9w-vmjp-9cg9"})
+
+
+def _reviewed_image_imports(source: Path) -> bool:
+    """Fail closed if the audited application sources or imports change."""
+    files = sorted(source.rglob("*.py"))
+    if not files or not (source / "preview_worker.py").is_file():
+        return False
+    imports = set()
+    for path in files:
+        contents = path.read_text(encoding="utf-8")
+        if "ImageMath" in contents or "_imagingmath" in contents:
+            return False
+        for node in ast.walk(ast.parse(contents, filename=str(path))):
+            if isinstance(node, ast.Import):
+                if any(alias.name.split(".")[0] == "PIL" for alias in node.names):
+                    return False
+            elif isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "PIL":
+                if node.module != "PIL":
+                    return False
+                imports.update(alias.name for alias in node.names)
+    return imports == {"Image", "ImageEnhance", "ImageFilter"}
 
 
 def expected_dependencies(requirements: Path) -> set[tuple[str, str]]:
@@ -90,6 +116,12 @@ def review_report(report: object, expected: set[tuple[str, str]]) -> tuple[list[
                 name == "oauthlib"
                 and version == "3.3.1"
                 and any(identifiers <= family for family in _OAUTHLIB_ADVISORIES)
+            ) or (
+                name == "pillow"
+                and version == "13.0.0"
+                and identifiers == _PILLOW_IMAGE_MATH
+                and vulnerability.get("fix_versions") == []
+                and _reviewed_image_imports(Path(__file__).resolve().parents[1] / "src/halo_gtk")
             )
             (exceptions if reviewed else findings).add(summary)
     if not expected or seen != expected:
@@ -139,7 +171,7 @@ def audit_requirements(requirements: Path, report_path: Path) -> int:
         return 2
     print(f"Raw dependency audit: {report_path}")
     for exception in exceptions:
-        print(f"Reviewed authorization-server exception: {exception}")
+        print(f"Reviewed unused-feature exception: {exception}")
     for finding in findings:
         print(f"Blocking vulnerability: {finding}", file=sys.stderr)
     if findings:

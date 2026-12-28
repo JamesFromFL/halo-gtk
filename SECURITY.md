@@ -24,8 +24,29 @@ limits without connecting to Ring or real devices.
 
 ## Scoped advisory exceptions
 
-The audit policy in `scripts/audit_dependencies.py` permits only the following
-two reviewed advisory families, and only for **oauthlib==3.3.1**:
+CI retains every finding in its raw report. The audit policy in
+`scripts/audit_dependencies.py` checks the package, version and advisory
+identifiers before applying the following reviews.
+
+### Pillow 13.0.0
+
+On December 28, 2026, the [ImageMath advisory](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)
+listed no patched release. Halo uses Pillow for image decoding, resizing,
+cropping, blurring, brightness, PNG output and tray artwork. These paths use
+`Image`, `ImageEnhance` and `ImageFilter`. They do not use ImageMath expressions.
+The installed Pillow 13.0.0 modules used here do not invoke ImageMath.
+
+The exception requires both CVE-2026-137940 and GHSA-rr9w-vmjp-9cg9,
+exactly Pillow 13.0.0, and an explicitly empty list of fixed versions.
+The audit also checks the application's Pillow imports. A changed import
+set, a reference to ImageMath or its native module, another identifier,
+or a reported fix blocks this exception. Recheck indirect uses when
+updating dependencies. Upgrade and remove the exception once a compatible
+fix is available.
+
+### OAuthlib 3.3.1
+
+The two reviewed advisory families are
 
 - [CVE-2026-49265 / GHSA-xpv3-w29h-x7cv / PYSEC-2026-4114](https://github.com/oauthlib/oauthlib/security/advisories/GHSA-xpv3-w29h-x7cv):
   timing comparisons in the authorization-server PKCE grant implementation.
@@ -43,6 +64,8 @@ unavailable on PyPI as of November 16, 2026. The compatible resolver retains
 3.3.1; the published fixes are in 4.0.0 and 4.0.1, outside Ring's declared range.
 Do not override that range merely to silence an audit result.
 
+## Audit coverage
+
 CI retains the raw JSON report, including all findings, as a `dependency-audit`
 artifact for 14 days. The policy requires a complete result for every active
 package/version in the hashed requirements export and rejects
@@ -50,7 +73,7 @@ skipped packages, malformed results, or inconsistent tool exit statuses. A new
 advisory, unreviewed alias, different package, or different version fails CI;
 there is no blanket OAuthlib exclusion.
 
-Recheck and remove these exceptions when a compatible fixed OAuthlib or Ring
+Recheck and remove the OAuthlib exceptions when a compatible fixed OAuthlib or Ring
 release becomes available. Reassess them immediately if Halo gains an OAuth
 server, authorization-code validation, PKCE-verifier handling, or a device-code
 grant. All other advisories continue to fail CI.
