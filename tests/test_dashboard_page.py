@@ -373,6 +373,16 @@ def test_activity_device_names_render_as_literal_text(context):
     assert row.use_markup is False
 
 
+def test_coverage_reports_partial_delivery_while_reconnecting(context, monkeypatch):
+    monkeypatch.setattr(ui, "listener_state", lambda: ui.LISTENER_CONNECTING)
+    context.page.refresh()
+    assert "Connecting" in context.page._coverage.label
+    monkeypatch.setattr(ui, "listener_state", lambda: ui.LISTENER_POLLING)
+    context.page.refresh()
+    assert "Periodic checks" in context.page._coverage.label
+    assert "disconnected" not in context.page._coverage.label
+
+
 def test_camera_alerts_arriving_elsewhere_reappear_with_date_and_gap(context):
     page, client = context.page, context.client
     client.recent_activity.connection(True)

@@ -27,6 +27,10 @@ from halo_gtk import (  # noqa: E402
 )
 from halo_gtk import config as _config  # noqa: E402
 from halo_gtk.ring_client import (  # noqa: E402
+    LISTENER_CONNECTED,
+    LISTENER_CONNECTING,
+    LISTENER_DEGRADED,
+    LISTENER_POLLING,
     get_account_email,
     get_client,
     is_ring_grant_rejected,
@@ -757,15 +761,21 @@ class SettingsPage(Gtk.Box):
         if client is None or not client.is_authenticated:
             push = alarm = "Offline"
         else:
-            push = {
-                "connected": "Connected",
-                "connecting": "Connecting…",
-                "degraded": "Delivery unconfirmed",
-            }.get(listener_state(), "Offline")
+            state = listener_state()
+            if state == LISTENER_POLLING:
+                push = (
+                    "Push notifications are unavailable. Halo checks periodically for active "
+                    "camera alerts. Some alerts may arrive late or be missed."
+                )
+            else:
+                status = {
+                    LISTENER_CONNECTED: "Connected",
+                    LISTENER_CONNECTING: "Connecting…",
+                    LISTENER_DEGRADED: "Delivery unconfirmed",
+                }.get(state, "Offline")
+                push = f"{status} · {account_recovery.last_connection_label()}"
             alarm = client.get_alarm_snapshot().status.value.replace("-", " ").capitalize()
-        self._push_status_row.set_subtitle(
-            GLib.markup_escape_text(f"{push} · {account_recovery.last_connection_label()}")
-        )
+        self._push_status_row.set_subtitle(GLib.markup_escape_text(push))
         self._alarm_status_row.set_subtitle(alarm)
         return GLib.SOURCE_CONTINUE
 

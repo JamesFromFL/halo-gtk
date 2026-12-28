@@ -124,7 +124,7 @@ def test_window_starts_when_packaged_logo_decoder_fails(isolated_native_ui, monk
 
 
 @pytest.mark.parametrize("dpi", [96, 115])
-def test_native_compact_header_fits_all_five_views(isolated_native_ui, dpi):
+def test_native_compact_header_fits_all_five_views(isolated_native_ui, dpi, monkeypatch):
     settings = Gtk.Settings.get_default()
     old_dpi = settings.get_property("gtk-xft-dpi")
     settings.set_property("gtk-xft-dpi", dpi * 1024)
@@ -132,12 +132,24 @@ def test_native_compact_header_fits_all_five_views(isolated_native_ui, dpi):
     try:
         window.set_default_size(360, 800)
         window.present()
+        client = SimpleNamespace(is_authenticated=True)
+        with monkeypatch.context() as patch:
+            patch.setattr("halo_gtk.window.get_client", lambda: client)
+            window._update_events_banner(ring_client.LISTENER_POLLING)
+        assert window._events_status.get_visible()
+        assert not window._events_banner.get_revealed()
         for destination in ("dashboard", "cameras", "history", "devices", "alarm"):
             window._show_page(destination)
             window.allocate(360, 800, -1, None)
             _settle()
             assert window._compact
             assert window._content_header.measure(Gtk.Orientation.HORIZONTAL, -1).minimum <= 360
+        window._events_status.popup()
+        _settle()
+        assert window._events_message.get_mapped()
+        assert window._events_message.get_text() == window._events_status.get_tooltip_text()
+        window._update_events_banner(ring_client.LISTENER_POLLING)
+        assert not window._events_status.get_visible()
     finally:
         window.stop_runtime_streams()
         window.destroy()

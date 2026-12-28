@@ -489,17 +489,35 @@ def test_close_before_restore_does_not_reopen_camera_work(monkeypatch):
 def test_connection_banner_only_describes_camera_alerts(monkeypatch):
     shown, titles = [], []
     banner = SimpleNamespace(set_revealed=shown.append, set_title=titles.append)
-    window = SimpleNamespace(_events_banner=banner)
+    visible, tooltips, messages = [], [], []
+    status = SimpleNamespace(
+        set_visible=visible.append,
+        set_icon_name=lambda _name: None,
+        set_tooltip_text=tooltips.append,
+        popdown=lambda: None,
+    )
+    window = SimpleNamespace(
+        _events_banner=banner,
+        _events_status=status,
+        _events_message=SimpleNamespace(set_text=messages.append),
+    )
     client = SimpleNamespace(is_authenticated=True)
     monkeypatch.setattr(window_module, "get_client", lambda: client)
-    for state in [
-        window_module.LISTENER_CONNECTING,
-        window_module.LISTENER_DEGRADED,
-        "offline",
-        window_module.LISTENER_CONNECTED,
-    ]:
-        RingWindow._update_events_banner(window, state)
-    client.is_authenticated = False
+    RingWindow._update_events_banner(window, window_module.LISTENER_CONNECTING)
+    RingWindow._update_events_banner(window, window_module.LISTENER_POLLING)
+    assert shown == [False, False] and visible == [True, True]
+    assert messages == tooltips
+    assert "Connecting" in messages[0]
+    assert "periodically" in messages[1] and "late or be missed" in messages[1]
+
+    RingWindow._update_events_banner(window, window_module.LISTENER_DEGRADED)
     RingWindow._update_events_banner(window, "offline")
-    assert shown == [True, True, True, False, False]
-    assert all("camera alert" in title.casefold() for title in titles)
+    RingWindow._update_events_banner(window, window_module.LISTENER_CONNECTED)
+    assert shown[-3:] == [True, True, False] and not any(visible[-3:])
+    assert titles == ["Camera alert delivery is unconfirmed", "Camera alerts are offline"]
+
+    RingWindow._update_events_banner(window, window_module.LISTENER_POLLING)
+    client.is_authenticated = False
+    RingWindow._update_events_banner(window, window_module.LISTENER_POLLING)
+    RingWindow._update_events_banner(window, "offline")
+    assert not any(shown[-2:]) and not any(visible[-2:])

@@ -97,8 +97,12 @@ from halo_gtk.push_listener import (
 from halo_gtk.push_listener import (
     LISTENER_OFFLINE as LISTENER_OFFLINE,
 )
+from halo_gtk.push_listener import (
+    LISTENER_POLLING as LISTENER_POLLING,
+)
 from halo_gtk.ring_events import (
     RecentCameraActivity,
+    active_camera_alerts,
     camera_event,
     event_field,
 )
@@ -349,7 +353,8 @@ def _persist_and_publish_candidate(
                 feature = getattr(previous, name, None)
                 if feature is not None:
                     feature.invalidate(generation)
-        return True, previous
+    _set_listener_state(LISTENER_CONNECTING, generation=generation)
+    return True, previous
 
 
 def _stop_client_quietly(client: RingClient | None) -> None:
@@ -1978,16 +1983,13 @@ class RingClient:
             self._ancillary_task = asyncio.create_task(self._refresh_ancillary_data(ring))
 
     async def _refresh_ancillary_data(self, ring) -> None:
-        async def refresh(name):
-            try:
-                async with asyncio.timeout(30):
-                    await getattr(ring, name)()
-            except Exception as exc:
-                _log.debug("Ancillary Ring data refresh failed (%s)", type(exc).__name__)
-
-        async with asyncio.TaskGroup() as group:
-            group.create_task(refresh("async_update_dings"))
-            group.create_task(refresh("async_update_groups"))
+        # Only the alert supervisor should query active dings. Inventory
+        # refreshes must not race its requests or override its backoff.
+        try:
+            async with asyncio.timeout(30):
+                await ring.async_update_groups()
+        except Exception as exc:
+            _log.debug("Ring group refresh failed (%s)", type(exc).__name__)
 
     def _record_camera_privacy_receipt(self, lighting_revision=None, *, ring=None) -> None:
         # Called in the Ring loop immediately after a successful GET. A cached
@@ -2639,6 +2641,25 @@ class RingClient:
     async def _async_listen(self) -> None:
         await push_listener.listen(self, _credential_worker, privacy_time)
 
+    async def _poll_camera_alerts(self):
+        ring = self._ring
+        generation = self._published_generation
+        if not self.is_authenticated or not _is_active_client_generation(self, generation):
+            return None
+        await ring.async_update_dings()
+        if (
+            self._stop_event.is_set()
+            or self._ring is not ring
+            or not _is_active_client_generation(self, generation)
+        ):
+            return None
+        cameras = (
+            device.id
+            for device in self.all_devices
+            if getattr(device, "family", None) in CAMERA_FAMILIES
+        )
+        return active_camera_alerts(ring.dings_data, cameras, time.time())
+
     def _on_listener_event(self, generation, revision, event) -> None:
         if self._event_listener_revision == revision and _is_active_client_generation(
             self, generation
@@ -2851,7 +2872,7 @@ class RingClient:
         return False
 
     def add_event_callback(self, callback) -> None:
-        """Register a callable to be invoked (on the GTK main thread) for every FCM event."""
+        """Register a callable for camera alerts on the GTK main thread."""
         if callback not in self._event_callbacks:
             self._event_callbacks.append(callback)
 

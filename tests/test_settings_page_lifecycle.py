@@ -158,6 +158,33 @@ def test_refreshing_six_stream_switch_does_not_refresh_main_window():
     assert refreshed == []
 
 
+def test_camera_alert_health_distinguishes_periodic_checks_and_sign_out(monkeypatch):
+    alerts, alarm = [], []
+    page = SimpleNamespace(
+        _push_status_row=SimpleNamespace(set_subtitle=alerts.append),
+        _alarm_status_row=SimpleNamespace(set_subtitle=alarm.append),
+    )
+    client = SimpleNamespace(
+        is_authenticated=True,
+        get_alarm_snapshot=lambda: SimpleNamespace(status=SimpleNamespace(value="connected")),
+    )
+    monkeypatch.setattr(settings_page, "get_client", lambda: client)
+    monkeypatch.setattr(settings_page.account_recovery, "last_connection_label", lambda: "Earlier")
+    monkeypatch.setattr(settings_page, "listener_state", lambda: settings_page.LISTENER_POLLING)
+    SettingsPage._update_connection_health(page)
+    assert "periodically" in alerts[-1] and "late or be missed" in alerts[-1]
+    assert "Earlier" not in alerts[-1]
+    assert alarm[-1] == "Connected"
+
+    monkeypatch.setattr(settings_page, "listener_state", lambda: settings_page.LISTENER_CONNECTED)
+    SettingsPage._update_connection_health(page)
+    assert alerts[-1] == "Connected · Earlier"
+
+    client.is_authenticated = False
+    SettingsPage._update_connection_health(page)
+    assert alerts[-1] == alarm[-1] == "Offline"
+
+
 def test_account_switch_discards_previous_account_email_cache(monkeypatch):
     client = SimpleNamespace(is_authenticated=True)
     subtitles = []

@@ -7,6 +7,7 @@ from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from math import isfinite
 from typing import Any
 
 from ring_doorbell.const import (
@@ -100,8 +101,34 @@ def _positive_id(value):
     return None
 
 
+def active_camera_alerts(rows, device_ids, now: float) -> list[CameraEvent]:
+    """Read only unexpired camera events from Ring's active dings response."""
+    if not isinstance(rows, list):
+        raise ValueError("Unexpected active alerts response")
+    cameras = {_positive_id(value) for value in device_ids}
+    alerts = []
+    for row in rows:
+        if not isinstance(row, Mapping) or normalized_event_kind(row) not in {"ding", "motion"}:
+            continue
+        camera = _positive_id(row.get("doorbot_id"))
+        if not camera or camera not in cameras or not _positive_id(row.get("id")):
+            continue
+        if str(row.get("device_kind", "")).startswith("intercom_"):
+            continue
+        start, duration = row.get("now"), row.get("expires_in")
+        if type(start) not in (int, float) or type(duration) not in (int, float):
+            continue
+        try:
+            expiry = start + duration
+            if 0 < start <= now < expiry and isfinite(expiry):
+                alerts.append(camera_event(row))
+        except OverflowError:
+            continue
+    return alerts
+
+
 class RecentCameraActivity:
-    """One client's recent push receipts, without images, device names or URLs."""
+    """One client's recent alert receipts, without images, device names or URLs."""
 
     def __init__(self):
         self._lock = threading.Lock()

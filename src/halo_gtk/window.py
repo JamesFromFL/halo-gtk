@@ -12,7 +12,7 @@ gi.require_version("Adw", "1")
 gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
 
-from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
 
 from halo_gtk import APP_ID, config, device_names  # noqa: E402
 from halo_gtk.alarm_page import AlarmPage  # noqa: E402
@@ -28,6 +28,7 @@ from halo_gtk.ring_client import (  # noqa: E402
     LISTENER_CONNECTED,
     LISTENER_CONNECTING,
     LISTENER_DEGRADED,
+    LISTENER_POLLING,
     add_connection_state_callback,
     get_client,
     listener_state,
@@ -98,7 +99,14 @@ class RingWindow(Adw.ApplicationWindow):
         )
         self._back_btn.connect("clicked", self._on_back_clicked)
         self._content_header.pack_start(self._back_btn)
-        self._header_title = Adw.WindowTitle(title="Overview")
+        # Let the title shrink when Back and alert status share a narrow header.
+        self._header_title = Gtk.Label(
+            label="Overview",
+            css_classes=["title"],
+            accessible_role=Gtk.AccessibleRole.HEADING,
+            ellipsize=Pango.EllipsizeMode.END,
+            single_line_mode=True,
+        )
         self._view_switcher = Adw.ViewSwitcher(
             stack=self._content_stack,
             policy=Adw.ViewSwitcherPolicy.WIDE,
@@ -115,6 +123,19 @@ class RingWindow(Adw.ApplicationWindow):
             )
         )
         self._content_header.pack_end(self._build_appearance_menu())
+        self._events_message = Gtk.Label(
+            wrap=True,
+            max_width_chars=30,
+            margin_top=12,
+            margin_bottom=12,
+            margin_start=12,
+            margin_end=12,
+        )
+        self._events_status = Gtk.MenuButton(
+            visible=False, popover=Gtk.Popover(child=self._events_message)
+        )
+        self._events_status.update_property([Gtk.AccessibleProperty.LABEL], [_("Camera alerts")])
+        self._content_header.pack_start(self._events_status)
         content_toolbar.add_top_bar(self._content_header)
         self._banner = Adw.Banner(title="Not signed in to Ring", button_label="Sign In")
         self._banner.connect("button-clicked", self._on_sign_in)
@@ -392,14 +413,12 @@ class RingWindow(Adw.ApplicationWindow):
     def _update_title(self, page: str, sub: str | None = None) -> None:
         """Update the window title (breadcrumb) and header bar label."""
         page_label = _PAGE_LABELS.get(page, page)
+        self._header_title.set_text(sub if sub is not None else page_label)
         if sub is not None:
-            self._header_title.set_title(sub)
             self.set_title(f"Halo \u2022 {page_label} \u2022 {sub}")
         elif page == "dashboard":
-            self._header_title.set_title(page_label)
             self.set_title("Halo")
         else:
-            self._header_title.set_title(page_label)
             self.set_title(f"Halo \u2022 {page_label}")
 
     def _on_history_title_change(self, name: str | None) -> None:
@@ -665,15 +684,31 @@ class RingWindow(Adw.ApplicationWindow):
     def _update_events_banner(self, state: str) -> None:
         client = get_client()
         signed_in = client is not None and client.is_authenticated
+        if signed_in and state in (LISTENER_CONNECTING, LISTENER_POLLING):
+            if state == LISTENER_POLLING:
+                icon = "appointment-soon-symbolic"
+                message = _(
+                    "Halo checks periodically for active camera alerts. "
+                    "Some alerts may arrive late or be missed."
+                )
+            else:
+                icon = "preferences-system-notifications-symbolic"
+                message = _("Connecting to camera alerts…")
+            self._events_status.set_icon_name(icon)
+            self._events_status.set_tooltip_text(message)
+            self._events_message.set_text(message)
+            self._events_status.set_visible(True)
+            self._events_banner.set_revealed(False)
+            return
+        self._events_status.popdown()
+        self._events_status.set_visible(False)
         if not signed_in or state == LISTENER_CONNECTED:
             self._events_banner.set_revealed(False)
             return
-        if state == LISTENER_CONNECTING:
-            self._events_banner.set_title("Connecting to camera alerts…")
-        elif state == LISTENER_DEGRADED:
-            self._events_banner.set_title("Camera alert delivery is unconfirmed")
+        if state == LISTENER_DEGRADED:
+            self._events_banner.set_title(_("Camera alert delivery is unconfirmed"))
         else:
-            self._events_banner.set_title("Camera alerts are offline")
+            self._events_banner.set_title(_("Camera alerts are offline"))
         self._events_banner.set_revealed(True)
 
     def do_unroot(self) -> None:

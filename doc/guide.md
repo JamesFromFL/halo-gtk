@@ -326,8 +326,13 @@ waits for the previous connection to close.
 
 Opening a camera alert selects its camera and clears filters for that event.
 An unavailable event is identified separately from a failed history request.
-A camera alert warning at the top of Halo concerns push delivery. Check
-**Settings → Account** for the separate connection and Alarm status.
+While instant alerts connect, a small icon in the header shows their status.
+If the connection takes more than five seconds, Halo checks Ring for active
+camera motion and doorbell alerts about every 15 seconds. A clock icon shows
+when these checks are working. Short events can be missed and alerts may
+arrive late. Check **Activity** for gaps. The checks stop automatically when
+instant alerts reconnect. If both routes fail, Halo shows an offline warning.
+**Settings → Account** lists camera alerts and Ring Alarm separately.
 
 When one camera's history is unavailable, Activity keeps the other cameras'
 events. Select **Retry Cameras** to fetch the missing camera

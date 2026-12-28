@@ -14,8 +14,11 @@ from halo_gtk.device_index import client_device_index  # noqa: E402
 from halo_gtk.display_time import clock_label  # noqa: E402
 from halo_gtk.overview_state import security_summary  # noqa: E402
 from halo_gtk.ring_client import (  # noqa: E402
+    LISTENER_CONNECTING,
+    LISTENER_POLLING,
     add_connection_state_callback,
     get_client,
+    listener_state,
     remove_connection_state_callback,
 )
 
@@ -234,7 +237,12 @@ class DashboardPage(Gtk.ScrolledWindow):
         if client is not None:
             alerts, connected, gap = client.recent_activity.snapshot()
             coverage = "Latest camera alerts received this session."
-            if not connected:
+            state = listener_state()
+            if not connected and state == LISTENER_POLLING:
+                coverage += " Periodic checks can miss events. See Activity for history."
+            elif not connected and state == LISTENER_CONNECTING:
+                coverage += " Connecting to live alerts…"
+            elif not connected:
                 coverage += " Live alerts are disconnected. Check Activity for missed events."
             elif gap:
                 coverage += " Delivery was interrupted. Some events may be missing."
