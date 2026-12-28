@@ -16,6 +16,7 @@ from gi.repository import Gdk, GLib, Gst, Gtk, Pango  # noqa: E402
 from halo_gtk.zoom_view import ZOOM_MAX, ZOOM_MIN, ZOOM_STEP, ZoomPaintableView  # noqa: E402
 
 _log = logging.getLogger(__name__)
+_SEEK_DELAY_MS = 90
 
 
 class RecordingPlayer(Gtk.Box):
@@ -39,7 +40,8 @@ class RecordingPlayer(Gtk.Box):
         self._duration_ns: int = -1
         self._playback_generation = 0
         self._poll_id: int | None = None
-        self._seeking = False
+        self._seek_id: int | None = None
+        self._ended = False
         self._muted = False
         self._last_volume = 1.0
         self._fullscreen_window: Gtk.Window | None = None
@@ -87,6 +89,7 @@ class RecordingPlayer(Gtk.Box):
                 self._bus.connect("message::eos", self._on_eos),
                 self._bus.connect("message::error", self._on_bus_error),
                 self._bus.connect("message::duration-changed", self._on_duration_changed),
+                self._bus.connect("message::async-done", self._on_async_done),
             ]
         )
 
@@ -161,13 +164,8 @@ class RecordingPlayer(Gtk.Box):
             [Gtk.AccessibleProperty.LABEL],
             ["Playback position"],
         )
-        # GTK4: use GestureClick instead of the removed button-press/release-event signals.
-        press_gesture = Gtk.GestureClick.new()
-        press_gesture.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
-        press_gesture.connect("pressed", lambda *_: setattr(self, "_seeking", True))
-        press_gesture.connect("released", lambda *_: self._on_scrubber_released())
-        press_gesture.connect("cancel", lambda *_: setattr(self, "_seeking", False))
-        self._scrubber.add_controller(press_gesture)
+        # GtkScale owns the pointer sequence. A second click gesture can lose
+        # its release signal when the scale claims a click or drag.
         self._scrubber.connect("value-changed", self._on_scrubber_changed)
         self._scrubber.set_sensitive(False)
         progress_row.append(self._scrubber)
@@ -286,7 +284,6 @@ class RecordingPlayer(Gtk.Box):
             return
         self._play_btn.set_icon_name("media-playback-pause-symbolic")
         self._play_btn.set_sensitive(True)
-        self._scrubber.set_sensitive(True)
         self._placeholder.set_visible(False)
         self._start_poll()
 
@@ -294,14 +291,16 @@ class RecordingPlayer(Gtk.Box):
         self._loaded_uri = None
         self._playback_generation += 1
         self._stop_poll()
+        self._cancel_seek()
+        self._ended = False
         if self._player is not None:
             self._player.set_state(Gst.State.NULL)
         self._duration_ns = -1
-        self._seeking = False
         self._play_btn.set_icon_name("media-playback-start-symbolic")
         self._play_btn.set_sensitive(False)
         self._scrubber.set_sensitive(False)
-        self._scrubber.set_value(0)
+        self._scrubber.set_tooltip_text(None)
+        self._display_position(0)
         self._update_time_label(0)
         self._retry_btn.set_visible(False)
         self._placeholder.set_label("Select an event to begin playback")
@@ -443,12 +442,19 @@ class RecordingPlayer(Gtk.Box):
     def _on_play_pause(self, *_) -> None:
         if self._player is None:
             return
-        _, state, _ = self._player.get_state(0)
-        if state == Gst.State.PLAYING:
+        # A flushing seek can temporarily put a playing pipeline in PAUSED.
+        _, state, pending = self._player.get_state(0)
+        target = state if pending == Gst.State.VOID_PENDING else pending
+        if target == Gst.State.PLAYING and not self._ended:
             self._player.set_state(Gst.State.PAUSED)
             self._play_btn.set_icon_name("media-playback-start-symbolic")
             self._stop_poll()
         else:
+            if self._ended and self._seek_id is None:
+                if not self._scrubber.get_sensitive() or not self._seek_to_ns(0):
+                    self._retry_recording()
+                    return
+                self._ended = False
             self._player.set_state(Gst.State.PLAYING)
             self._play_btn.set_icon_name("media-playback-pause-symbolic")
             self._start_poll()
@@ -520,9 +526,10 @@ class RecordingPlayer(Gtk.Box):
         )
         self._mute_btn.set_tooltip_text("Unmute" if muted else "Mute")
 
-    def _seek_to_ns(self, ns: int) -> None:
-        if self._player is not None:
-            self._player.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH, ns)
+    def _seek_to_ns(self, ns: int) -> bool:
+        return self._player is not None and self._player.seek_simple(
+            Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.ACCURATE, ns
+        )
 
     def _get_position_ns(self) -> int:
         if self._player is None:
@@ -531,8 +538,30 @@ class RecordingPlayer(Gtk.Box):
         return pos if ok else 0
 
     def _on_scrubber_changed(self, scale) -> None:
-        if not self._updating_position and not self._seeking and self._duration_ns > 0:
-            self._seek_to_ns(int(scale.get_value() * self._duration_ns))
+        if self._updating_position or not scale.get_sensitive() or self._duration_ns <= 0:
+            return
+        # Show the requested time immediately, but send only the latest
+        # position after a burst of pointer, touch or keyboard input.
+        self._cancel_seek()
+        target = int(scale.get_value() * self._duration_ns)
+        self._update_time_label(target)
+        self._seek_id = GLib.timeout_add(_SEEK_DELAY_MS, self._commit_seek, target)
+
+    def _cancel_seek(self) -> None:
+        if self._seek_id is not None:
+            GLib.source_remove(self._seek_id)
+            self._seek_id = None
+
+    def _commit_seek(self, target: int) -> bool:
+        self._seek_id = None
+        if self._seek_to_ns(target):
+            self._ended = False
+        else:
+            self._poll_position()
+            root = self.get_root()
+            if hasattr(root, "show_toast"):
+                root.show_toast("Could not seek in this recording.")
+        return GLib.SOURCE_REMOVE
 
     def _display_position(self, fraction) -> None:
         self._updating_position = True
@@ -540,12 +569,6 @@ class RecordingPlayer(Gtk.Box):
             self._scrubber.set_value(fraction)
         finally:
             self._updating_position = False
-
-    def _on_scrubber_released(self) -> None:
-        self._seeking = False
-        if self._duration_ns > 0:
-            frac = self._scrubber.get_value()
-            self._seek_to_ns(int(frac * self._duration_ns))
 
     # ------------------------------------------------------------------
     # GStreamer bus messages
@@ -555,9 +578,11 @@ class RecordingPlayer(Gtk.Box):
         GLib.idle_add(self._handle_eos, self._playback_generation)
 
     def _handle_eos(self, generation: int) -> bool:
-        if generation != self._playback_generation:
+        if generation != self._playback_generation or self._seek_id is not None:
             return GLib.SOURCE_REMOVE
         self._stop_poll()
+        self._ended = True
+        self._player.set_state(Gst.State.PAUSED)
         self._display_position(1.0)
         self._update_time_label(self._duration_ns if self._duration_ns > 0 else 0)
         self._play_btn.set_icon_name("media-playback-start-symbolic")
@@ -575,9 +600,26 @@ class RecordingPlayer(Gtk.Box):
         if self._player is None:
             return
         ok, dur = self._player.query_duration(Gst.Format.TIME)
-        if ok and dur > 0:
+        if ok and 0 < dur < Gst.CLOCK_TIME_NONE:
             self._duration_ns = dur
-            self._update_time_label(self._get_position_ns())
+            # Some servers only support sequential reads. playbin can accept
+            # a seek on those streams without actually moving the playhead.
+            query = Gst.Query.new_seeking(Gst.Format.TIME)
+            supported = not self._player.query(query) or query.parse_seeking()[1]
+            self._scrubber.set_sensitive(supported)
+            self._scrubber.set_tooltip_text(
+                None if supported else "This recording does not support seeking."
+            )
+            if self._seek_id is None:
+                self._update_time_label(self._get_position_ns())
+
+    def _on_async_done(self, *_) -> None:
+        # Preroll and seeks can complete while playback is paused and the
+        # periodic position timer is stopped.
+        if self._loaded_uri is not None and not self._ended:
+            if self._duration_ns > 0 and not self._scrubber.get_sensitive():
+                self._on_duration_changed()
+            self._poll_position()
 
     # ------------------------------------------------------------------
     # Position polling — drives the scrubber during playback
@@ -596,18 +638,16 @@ class RecordingPlayer(Gtk.Box):
         """Query pipeline position every 500 ms and advance the scrubber."""
         if self._player is None:
             return GLib.SOURCE_REMOVE
-        if self._seeking:
+        if self._seek_id is not None:
             return GLib.SOURCE_CONTINUE
 
         # Try to learn duration if it wasn't available at load time
         # (common for HTTP streams where Content-Length is returned after buffering).
         if self._duration_ns <= 0:
-            ok, dur = self._player.query_duration(Gst.Format.TIME)
-            if ok and dur > 0:
-                self._duration_ns = dur
+            self._on_duration_changed()
 
         ok, pos = self._player.query_position(Gst.Format.TIME)
-        if ok and self._duration_ns > 0:
+        if ok and pos >= 0 and self._duration_ns > 0:
             self._display_position(pos / self._duration_ns)
             self._update_time_label(pos)
 

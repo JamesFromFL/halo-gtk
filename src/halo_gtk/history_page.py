@@ -467,7 +467,7 @@ class HistoryPage(Gtk.Box):
         self._timeline = TimelineModel()
         factory = Gtk.SignalListItemFactory()
         factory.connect("bind", self._bind_event_item)
-        factory.connect("unbind", lambda _, item: item.set_child(None))
+        factory.connect("unbind", self._unbind_event_item)
         self._event_list = Gtk.ListView(
             model=self._timeline.selection,
             factory=factory,
@@ -754,6 +754,8 @@ class HistoryPage(Gtk.Box):
         """Stop playback and reject delayed history work after page exit."""
         _dismiss_removal(self)
         self._selection = None
+        self._current_event = None
+        self._timeline.clear_current()
         self._save_ui_generation = getattr(self, "_save_ui_generation", 0) + 1
         _cancel_history_fetch(self)
         self._history_request_generation += 1
@@ -996,10 +998,7 @@ class HistoryPage(Gtk.Box):
             else:
                 self._list_placeholder.set_title("No events")
                 self._list_placeholder.set_description("No recorded events found.")
-            self._player.stop()
-            self._current_event = None
-            self._clear_event_details()
-            self._update_favorite_button()
+            self._reset_current_event()
             if (
                 not self._history_exhausted
                 and self._selected_device_index != len(self._device_options) + 1
@@ -1009,14 +1008,14 @@ class HistoryPage(Gtk.Box):
 
         pending_row = None
         current_row = None
-        current_id = (
-            favorites.favorite_id_for_event(self._current_event)
-            if self._current_event is not None
-            else None
-        )
+        current = self._current_event or {}
+        current_id = favorites.favorite_id_for_event(current)
+        current_path = current.get("_local_video_path")
         for row, ev in enumerate(visible_events):
-            if ev is self._current_event or (
-                current_id is not None and favorites.favorite_id_for_event(ev) == current_id
+            if (
+                ev is self._current_event
+                or (current_id is not None and favorites.favorite_id_for_event(ev) == current_id)
+                or (current_path and ev.get("_local_video_path") == current_path)
             ):
                 current_row = row
             if self._pending_event_id is not None and _matches_history_target(
@@ -1038,8 +1037,13 @@ class HistoryPage(Gtk.Box):
             self._timeline.select(current_row)
 
     def _activate_index(self, view, index):
-        if (item := self._timeline.select(index)) is not None:
-            self._on_event_selected(view, item)
+        if index < 0:
+            return
+        item = self._timeline.store.get_item(index)
+        if item is not None and self._on_event_selected(view, item):
+            self._timeline.select(index)
+            if view.get_mapped():
+                view.scroll_to(index, Gtk.ListScrollFlags(0), None)
 
     def _bind_event_item(self, _factory, item):
         position = item.get_position()
@@ -1048,8 +1052,28 @@ class HistoryPage(Gtk.Box):
         header = self._event_date_header(item.get_item(), before)
         if header is not None:
             box.append(header)
-        box.append(self._make_event_row(item.get_item()._event_data))
+        event = item.get_item()
+        row = self._make_event_row(event._event_data)
+        box.append(row)
         item.set_child(box)
+
+        def show_current(event, *_args):
+            if event.current:
+                row.add_css_class("halo-current-recording")
+                row._status_icon.set_from_icon_name("media-playback-start-symbolic")
+                item.set_accessible_description("Current recording")
+            else:
+                row.remove_css_class("halo-current-recording")
+                row._status_icon.set_from_icon_name("go-next-symbolic")
+                item.set_accessible_description("")
+
+        item._current_handler = event.connect("notify::current", show_current)
+        show_current(event)
+
+    @staticmethod
+    def _unbind_event_item(_factory, item):
+        item.get_item().disconnect(item._current_handler)
+        item.set_child(None)
 
     def _make_event_row(self, event: dict) -> Gtk.Box:
         device = event.get("_device")
@@ -1070,7 +1094,7 @@ class HistoryPage(Gtk.Box):
             )
             title = activity_icons.activity_label(event)
 
-        row = Gtk.Box(spacing=10, margin_start=10, margin_end=10, margin_top=8, margin_bottom=8)
+        row = Gtk.Box(spacing=10, css_classes=["halo-timeline-entry"])
         row.set_tooltip_text(_event_datetime_label(created_at) or "Event time unavailable")
         icon = Gtk.Image(pixel_size=20, css_classes=["event-symbol", "halo-event-icon"])
         _set_activity_image(icon, event)
@@ -1089,7 +1113,8 @@ class HistoryPage(Gtk.Box):
         if created_at is not None:
             _, time_text = _event_list_time_parts(created_at)
             row.append(Gtk.Label(label=time_text, xalign=1, css_classes=["dim-label", "caption"]))
-        row.append(Gtk.Image(icon_name="go-next-symbolic"))
+        row._status_icon = Gtk.Image(icon_name="go-next-symbolic")
+        row.append(row._status_icon)
         return row
 
     @staticmethod
@@ -1173,14 +1198,14 @@ class HistoryPage(Gtk.Box):
     # Event selection → playback
     # ------------------------------------------------------------------
 
-    def _on_event_selected(self, list_box: Gtk.ListView, row) -> None:
+    def _on_event_selected(self, list_box: Gtk.ListView, row) -> bool:
         if getattr(self, "_alarm_history_active", False):
-            return
+            return False
         if row is None:
-            return
+            return False
         event = getattr(row, "_event_data", None)
         if event is None:
-            return
+            return False
         selection = RecordingSelection(
             self._history_client,
             self._history_account_generation,
@@ -1190,7 +1215,7 @@ class HistoryPage(Gtk.Box):
         )
         if not selection.current():
             self._show_save_toast("Camera or account changed. Refresh Activity.")
-            return
+            return False
         _dismiss_removal(self)
         self._player.stop()
         self._selection = selection
@@ -1212,6 +1237,7 @@ class HistoryPage(Gtk.Box):
             self._on_title_change(camera_name)
 
         self._retry_current_recording()
+        return True
 
     def _selected_recording(self) -> RecordingSelection | None:
         selection = self._selection
@@ -1574,9 +1600,9 @@ class HistoryPage(Gtk.Box):
         self._select_adjacent_event(1)
 
     def _select_adjacent_event(self, offset: int) -> None:
-        selected = self._timeline.selection.get_selected()
-        if selected != Gtk.INVALID_LIST_POSITION:
-            self._activate_index(self._event_list, selected + offset)
+        current = self._timeline.current_index()
+        if current is not None:
+            self._activate_index(self._event_list, current + offset)
 
     # ------------------------------------------------------------------
     # Sidebar filters
@@ -1705,6 +1731,7 @@ class HistoryPage(Gtk.Box):
         _dismiss_removal(self)
         self._selection = None
         self._current_event = None
+        self._timeline.clear_current()
         self._player.stop()
         self._clear_event_details()
         self._update_favorite_button()

@@ -587,6 +587,70 @@ def test_long_timeline_builds_visible_rows_only(isolated_native_ui, monkeypatch)
         _settle()
 
 
+def test_current_recording_highlight_survives_focus_and_row_recycling(
+    isolated_native_ui, monkeypatch
+):
+    from halo_gtk.history_page import RecordingSelection
+
+    window = RingWindow()
+    try:
+        window.set_default_size(1360, 880)
+        window.present()
+        window._show_page("history")
+        _settle()
+        page = window._history_page
+        entries = {}
+        opened = []
+        make_row = page._make_event_row
+
+        def build(event):
+            row = make_row(event)
+            entries[event["device_id"]] = row
+            return row
+
+        monkeypatch.setattr(page, "_make_event_row", build)
+        monkeypatch.setattr(RecordingSelection, "current", lambda _: True)
+        monkeypatch.setattr(
+            page, "_retry_current_recording", lambda: opened.append(page._current_event)
+        )
+        # Event IDs are only unique within one camera.
+        page._events = [dict(id=1, device_id=i, kind="motion") for i in (10, 20, 30)]
+        page._history_exhausted = True
+        page._fill_event_rows()
+        _settle()
+        view = page._event_list
+        view.emit("activate", 1)
+        page._timeline.selection.set_selected(2)
+        assert page._download_btn.grab_focus()
+        _settle()
+        first = entries[20]
+        assert first.get_mapped()
+        assert first.has_css_class("halo-current-recording")
+        assert first.get_last_child().get_icon_name() == "media-playback-start-symbolic"
+        assert not entries[30].has_css_class("halo-current-recording")
+
+        page._events = [dict(event) for event in page._events]
+        page._fill_event_rows()
+        _settle()
+        assert entries[20] is not first
+        assert entries[20].has_css_class("halo-current-recording")
+        assert len(opened) == 1
+        page._on_next_event()
+        _settle()
+        assert entries[20].get_last_child().get_icon_name() == "go-next-symbolic"
+        marked = [
+            key for key, row in entries.items() if row.has_css_class("halo-current-recording")
+        ]
+        assert marked == [30]
+        assert len(opened) == 2
+        page._reset_current_event()
+        assert not entries[30].has_css_class("halo-current-recording")
+    finally:
+        window.stop_runtime_streams()
+        window.destroy()
+        _settle()
+
+
 def test_activity_controls_reflow_and_reflect_recording_source(isolated_native_ui):
     from halo_gtk.history_page import HistoryPage
 

@@ -4,6 +4,8 @@ from gi.repository import Gio, GObject, Gtk
 
 
 class TimelineItem(GObject.Object):
+    current = GObject.Property(type=bool, default=False)
+
     def __init__(self, event):
         super().__init__()
         self._event_data = event
@@ -16,6 +18,8 @@ class TimelineModel:
         self.selection.set_autoselect(False)
         self.selection.set_can_unselect(True)
         self._items = []
+        # Keyboard navigation can change GTK selection without opening a recording.
+        self._current = None
 
     def update(self, events):
         # Events in a page are immutable after admission. Preserve identical
@@ -30,9 +34,30 @@ class TimelineModel:
         tail = [retained.get(id(event)) or TimelineItem(event) for event in events[prefix:]]
         self._items = old[:prefix] + tail
         self.store.splice(prefix, len(old) - prefix, tail)
+        if self._current is not None and self.current_index() is None:
+            self.clear_current()
+
+    def current_index(self):
+        if self._current is not None:
+            found, index = self.store.find(self._current)
+            if found:
+                return index
+        return None
+
+    def clear_current(self):
+        if self._current is not None:
+            self._current.current = False
+            self._current = None
+        self.selection.unselect_all()
 
     def select(self, index):
         if 0 <= index < len(self._items):
+            item = self._items[index]
+            if item is not self._current:
+                if self._current is not None:
+                    self._current.current = False
+                self._current = item
+                item.current = True
             self.selection.set_selected(index)
-            return self._items[index]
+            return item
         return None

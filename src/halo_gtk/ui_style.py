@@ -196,6 +196,17 @@ _CSS = """
 .halo-focus-controls { padding: 10px; border-radius: 20px; background: @card_bg_color; }
 .halo-focus-health { padding: 12px 16px; }
 .halo-timeline-list { background: @card_bg_color; }
+.halo-timeline-list > row:selected { background-color: transparent; color: inherit; }
+.halo-timeline-list > row:selected:focus-visible .halo-timeline-entry {
+  outline: 2px solid @accent_color;
+  outline-offset: -2px;
+}
+.halo-timeline-entry { padding: 8px 10px; border-radius: 10px; }
+.halo-timeline-entry.halo-current-recording {
+  background-color: alpha(@accent_bg_color, 0.18);
+  box-shadow: inset 0 0 0 1px alpha(@accent_bg_color, 0.5);
+}
+.halo-current-recording > image:last-child { color: @accent_color; }
 .halo-timeline-date { padding: 14px 8px 8px; font-weight: 700; }
 .halo-device-group { margin-top: 6px; }
 .halo-event-icon {

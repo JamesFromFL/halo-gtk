@@ -15,6 +15,7 @@ from halo_gtk.history_page import (
     _merge_favorite_events,
     _VideoPlayer,
 )
+from halo_gtk.timeline import TimelineModel
 
 
 class _Device:
@@ -176,7 +177,11 @@ def test_page_hidden_stops_playback_and_invalidates_pending_load():
         deactivate=lambda: stopped.append(True),
         load_url=lambda url: loaded.append(url),
     )
+    timeline = TimelineModel()
+    timeline.update([{"id": 42}])
+    item = timeline.select(0)
     page = SimpleNamespace(
+        _timeline=timeline,
         _history_request_generation=3,
         _playback_request_generation=7,
         _history_loading=True,
@@ -195,6 +200,7 @@ def test_page_hidden_stops_playback_and_invalidates_pending_load():
     assert page._playback_request_generation == 8
     assert page._history_loading is False
     assert page._pending_event_id is None
+    assert not item.current and timeline.current_index() is None
 
 
 def test_video_player_deactivate_stops_and_closes_fullscreen():
@@ -298,10 +304,8 @@ def test_favorites_rebuild_keeps_navigation_without_restarting_current_clip(monk
     following = {"id": 9, "device_id": 42}
     activated = []
 
-    from halo_gtk.timeline import TimelineModel
-
     timeline = TimelineModel()
-    event_list = object()
+    event_list = SimpleNamespace(get_mapped=lambda: False)
 
     page = SimpleNamespace(
         _events=[playing, following],
@@ -312,7 +316,7 @@ def test_favorites_rebuild_keeps_navigation_without_restarting_current_clip(monk
         _timeline=timeline,
         _list_stack=SimpleNamespace(set_visible_child_name=lambda _: None),
         _paging_actions=SimpleNamespace(remove_all=lambda: None),
-        _on_event_selected=lambda _list, row: activated.append(row._event_data),
+        _on_event_selected=lambda _list, row: activated.append(row._event_data) or True,
         _reset_current_event=lambda: activated.append("unexpected playback reset"),
     )
     page._visible_events = lambda: page._events
@@ -324,12 +328,34 @@ def test_favorites_rebuild_keeps_navigation_without_restarting_current_clip(monk
     page._fill_event_rows()
 
     assert timeline.selection.get_selected_item()._event_data is playing
+    assert timeline.store.get_item(0).current
     assert activated == []
+    # Moving keyboard selection must not change the player or autoplay origin.
+    timeline.selection.set_selected(1)
+    assert timeline.current_index() == 0 and not timeline.store.get_item(1).current
     HistoryPage._on_playback_finished(page)
     assert timeline.selection.get_selected_item()._event_data is following
+    assert timeline.store.get_item(1).current and not timeline.store.get_item(0).current
+    timeline.selection.set_selected(0)
     HistoryPage._select_adjacent_event(page, -1)
     assert timeline.selection.get_selected_item()._event_data is playing
+    assert timeline.store.get_item(0).current and not timeline.store.get_item(1).current
     assert activated == [following, playing]
+
+
+def test_timeline_tracks_current_item_through_reordering_and_rejected_selection():
+    timeline = TimelineModel()
+    first, second = {"id": 1}, {"id": 2}
+    timeline.update([first, second])
+    current = timeline.select(0)
+    timeline.update([second, first])
+    assert current.current and timeline.current_index() == 1
+    page = SimpleNamespace(_timeline=timeline, _on_event_selected=lambda *_: False)
+    timeline.selection.set_selected(0)
+    HistoryPage._activate_index(page, None, 0)
+    assert timeline.current_index() == 1
+    timeline.update([second])
+    assert not current.current and timeline.current_index() is None
 
 
 def test_queued_end_of_stream_does_not_restart_autoplay_after_stop(monkeypatch):

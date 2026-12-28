@@ -119,7 +119,8 @@ def test_native_history_decodes_advances_pauses_and_cleans_up(tmp_path, monkeypa
     try:
         window.present()
         view.load_file(clip)
-        assert view._play_btn.get_sensitive() and view._scrubber.get_sensitive()
+        assert view._play_btn.get_sensitive()
+        _wait_until(view._scrubber.get_sensitive)
         _wait_until(lambda: view._get_position_ns() >= 200_000_000 and bool(audio_buffers))
         assert view._player.get_property("current-uri") == clip.as_uri()
         _wait_until(lambda: view._paintable.get_intrinsic_width() == 320)
@@ -147,6 +148,10 @@ def test_native_history_decodes_advances_pauses_and_cleans_up(tmp_path, monkeypa
         assert view._poll_id is None
         assert view._scrubber.get_value() == 1.0
         assert not errors
+        view._play_btn.emit("clicked")
+        _wait_until(lambda: 0 < view._get_position_ns() < Gst.SECOND)
+        assert view._poll_id is not None
+        assert ended == [True]
 
         # Reusing the same native player must still stop cleanly mid-clip.
         view.load_file(clip)
@@ -211,11 +216,13 @@ def test_native_activity_video_survives_compact_layout_and_stops_on_back(tmp_pat
         player._on_play_pause()
         _wait_until(lambda: player._player.get_state(0)[1] == Gst.State.PAUSED)
         position = player._get_position_ns()
+        handler_count = len(player._bus_handlers)
+        assert handler_count > 0
         for compact in (False, True, False):
             split.set_collapsed(compact)
             _wait_until(lambda: video.get_mapped() and video.get_width() > 0)
             assert video.get_paintable() is player._paintable
-            assert len(player._bus_handlers) == 3
+            assert len(player._bus_handlers) == handler_count
             assert len(video._paintable_handlers) == 2
         assert player._get_position_ns() == position
         player._on_play_pause()
@@ -242,6 +249,78 @@ def test_native_activity_video_survives_compact_layout_and_stops_on_back(tmp_pat
     assert video.get_paintable() is None
 
 
+def test_native_recording_seeks_change_frames_and_do_not_leak_to_next_clip(tmp_path, monkeypatch):
+    Adw.init()
+    Gst.init(None)
+    clip = tmp_path / "seek.mp4"
+    _write_synthetic_clip(clip)
+    view = _VideoPlayer()
+    window = Adw.Window(content=view, default_width=640, default_height=480)
+    audio = Gst.ElementFactory.make("fakesink")
+    audio.set_property("sync", True)
+    view._player.set_property("audio-sink", audio)
+    seeks = []
+    original = view._seek_to_ns
+
+    def seek(target):
+        seeks.append(target)
+        return original(target)
+
+    monkeypatch.setattr(view, "_seek_to_ns", seek)
+    try:
+        window.present()
+        view.load_file(clip)
+        bar = view._scrubber
+        _wait_until(lambda: bar.get_sensitive() and view._get_position_ns() > 100_000_000)
+        view._on_play_pause()
+        _wait_until(lambda: view._player.get_state(0)[1] == Gst.State.PAUSED)
+        red, _, blue = _displayed_pixel(view._video_view)
+        assert red > blue
+
+        # GTK can claim the drag after press without delivering a release to
+        # a competing capture gesture. The scale's changes must be sufficient.
+        for controller in bar.observe_controllers():
+            if (
+                isinstance(controller, Gtk.GestureClick)
+                and controller.get_propagation_phase() == Gtk.PropagationPhase.CAPTURE
+            ):
+                controller.emit("pressed", 1, 30.0, 4.0)
+        for fraction in (0.30, 0.45, 0.75):
+            bar.emit("change-value", Gtk.ScrollType.JUMP, fraction)
+        view._poll_position()
+        assert bar.get_value() == pytest.approx(0.75)
+        _wait_until(lambda: abs(view._get_position_ns() - 1_500_000_000) < 50_000_000)
+        _wait_until(lambda: _displayed_pixel(view._video_view)[2] > 150)
+        assert view._player.get_state(0)[1] == Gst.State.PAUSED
+        assert seeks == [int(view._duration_ns * 0.75)]
+
+        view._on_fullscreen_clicked()
+        _wait_until(lambda: view._fullscreen_window.get_mapped())
+        picture = view._fullscreen_window.get_child()
+        _wait_until(lambda: picture.get_width() > 0 and _displayed_pixel(picture)[2] > 150)
+        bar.set_value(0.15)
+        _wait_until(lambda: _displayed_pixel(picture)[0] > 150)
+        assert abs(view._get_position_ns() - 300_000_000) < 50_000_000
+        view._on_fullscreen_clicked()
+        _wait_until(lambda: view._fullscreen_window is None)
+        view._on_play_pause()
+        bar.set_value(0.6)
+        _wait_until(lambda: view._get_position_ns() > 1_200_000_000)
+        _wait_until(lambda: view._get_position_ns() > 1_350_000_000)
+        assert view._player.get_state(0)[1] == Gst.State.PLAYING
+        assert len(seeks) == 3
+
+        bar.set_value(0.85)
+        view.load_file(clip)
+        _wait_until(lambda: view._get_position_ns() >= 200_000_000)
+        assert view._get_position_ns() < Gst.SECOND
+        assert len(seeks) == 3
+    finally:
+        view.deactivate()
+        window.set_content(None)
+        window.destroy()
+
+
 def test_native_recording_error_stops_and_retry_reopens_selected_recording(tmp_path):
     Adw.init()
     Gst.init(None)
@@ -264,13 +343,17 @@ def test_native_recording_error_stops_and_retry_reopens_selected_recording(tmp_p
         view._on_play_pause()
         sought = []
         seek = view._seek_to_ns
-        view._seek_to_ns = lambda value: (sought.append(value), seek(value))
-        from gi.repository import Gtk
 
+        def record_seek(value):
+            sought.append(value)
+            return seek(value)
+
+        view._seek_to_ns = record_seek
         view._scrubber.emit("move-slider", Gtk.ScrollType.STEP_FORWARD)
+        _wait_until(lambda: bool(sought))
         assert len(sought) == 1 and sought[0] > 0
         view._display_position(0.3)
-        assert len(sought) == 1
+        assert view._seek_id is None and len(sought) == 1
     finally:
         view.deactivate()
         window.destroy()
