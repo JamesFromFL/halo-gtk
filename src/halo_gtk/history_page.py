@@ -356,7 +356,7 @@ class HistoryPage(Gtk.Box):
         self._history_request_generation += 1
         _invalidate_playback(self)
         self._history_loading = False
-        self._player.stop()
+        self._player.deactivate()
         Gtk.Box.do_unroot(self)
 
     # ------------------------------------------------------------------
@@ -535,6 +535,7 @@ class HistoryPage(Gtk.Box):
         )
         self._player.set_vexpand(False)
         content_box.append(self._player)
+        self._nav_split.connect("notify::show-content", self._on_content_changed)
 
         self._details_row = Gtk.FlowBox(
             selection_mode=Gtk.SelectionMode.NONE,
@@ -662,6 +663,13 @@ class HistoryPage(Gtk.Box):
 
     def _sync_content_header(self, split_view: Adw.NavigationSplitView, _pspec) -> None:
         self._content_header.set_visible(split_view.get_collapsed())
+
+    def _on_content_changed(self, split_view: Adw.NavigationSplitView, _pspec) -> None:
+        if split_view.get_collapsed() and not split_view.get_show_content():
+            # Compact Back hides the player without leaving Activity. Retire
+            # pending links too, so a delayed response cannot restart sound.
+            _invalidate_playback(self)
+            self._player.deactivate()
 
     def _build_filter_sidebar(self) -> Gtk.Box:
         sidebar = Gtk.Box(

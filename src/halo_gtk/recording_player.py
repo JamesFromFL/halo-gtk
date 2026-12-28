@@ -76,6 +76,11 @@ class RecordingPlayer(Gtk.Box):
         self._player.set_property("video-sink", video_sink)
 
         self._bus = self._player.get_bus()
+        self._attach_bus_watch()
+
+    def _attach_bus_watch(self) -> None:
+        if self._bus is None or self._bus_handlers:
+            return
         self._bus.add_signal_watch()
         self._bus_handlers.extend(
             [
@@ -326,12 +331,28 @@ class RecordingPlayer(Gtk.Box):
             fullscreen_window.close()
             self.set_fullscreened(False)
 
+    def do_root(self) -> None:
+        Gtk.Box.do_root(self)
+        # Adw.NavigationSplitView reparents its content when crossing the
+        # compact breakpoint. The zoom view drops its paintable on unroot.
+        if self._video_view is not None and self._video_view.get_paintable() is not self._paintable:
+            self._video_view.set_paintable(self._paintable)
+        self._attach_bus_watch()
+
     def do_unroot(self) -> None:
-        self.deactivate()
+        # A synchronous move keeps the clock and the selected clip. An actual
+        # page exit stops immediately in HistoryPage, even during shutdown.
+        if self._loaded_uri is not None or self._fullscreen_window is not None:
+            GLib.idle_add(self._stop_if_detached, self._playback_generation)
         if self._video_view is not None:
             self._video_view.set_paintable(None)
         self._detach_bus_watch()
         Gtk.Box.do_unroot(self)
+
+    def _stop_if_detached(self, generation: int) -> bool:
+        if self.get_root() is None and self._playback_generation == generation:
+            self.deactivate()
+        return GLib.SOURCE_REMOVE
 
     def _detach_bus_watch(self) -> None:
         if self._bus is None:

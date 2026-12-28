@@ -20,10 +20,10 @@ gi.require_version("Adw", "1")
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gst", "1.0")
 
-from gi.repository import Adw, Gdk, GLib, Gst  # noqa: E402
+from gi.repository import Adw, Gdk, GLib, Gst, Gtk  # noqa: E402
 
 from halo_gtk import ring_client  # noqa: E402
-from halo_gtk.history_page import _VideoPlayer  # noqa: E402
+from halo_gtk.history_page import HistoryPage, _VideoPlayer  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("HALO_NATIVE_MEDIA_TESTS") != "1",
@@ -164,6 +164,82 @@ def test_native_history_decodes_advances_pauses_and_cleans_up(tmp_path, monkeypa
         window.destroy()
     assert not view._bus_handlers
     assert ring_client.get_client() is None
+
+
+def _displayed_pixel(view):
+    """Read the middle of the actual embedded widget, independent of playbin."""
+    snapshot = Gtk.Snapshot.new()
+    view.get_parent().snapshot_child(view, snapshot)
+    node = snapshot.to_node()
+    assert node is not None, "The embedded player painted no video"
+    renderer = view.get_native().get_renderer()
+    texture = renderer.render_texture(node, None)
+    with Image.open(io.BytesIO(texture.save_to_png_bytes().get_data())) as frame:
+        return frame.convert("RGB").getpixel((frame.width // 2, frame.height // 2))
+
+
+def test_native_activity_video_survives_compact_layout_and_stops_on_back(tmp_path):
+    Adw.init()
+    Gst.init(None)
+    assert ring_client.get_client() is None
+    clip = tmp_path / "activity.mp4"
+    _write_synthetic_clip(clip)
+    page = HistoryPage()
+    player = page._player
+    video = player._video_view
+    split = page.split_view
+    window = Adw.Window(content=page, default_width=900, default_height=680)
+    audio = Gst.ElementFactory.make("fakesink")
+    audio.set_property("sync", True)
+    player._player.set_property("audio-sink", audio)
+    ended = []
+    player._on_finished = lambda: ended.append(True)
+    try:
+        window.present()
+        _wait_until(video.get_mapped)
+        split.set_collapsed(True)
+        split.set_show_content(True)
+        _wait_until(lambda: video.get_mapped() and video.get_width() > 0)
+        player.load_file(clip)
+        _wait_until(lambda: player._get_position_ns() >= 200_000_000)
+        assert player._paintable.get_intrinsic_width() == 320
+        red, _, blue = _displayed_pixel(video)
+        assert red > blue
+
+        # Reparent while paused, then verify that playback continues on the
+        # same pipeline and only one completion callback is delivered.
+        player._on_play_pause()
+        _wait_until(lambda: player._player.get_state(0)[1] == Gst.State.PAUSED)
+        position = player._get_position_ns()
+        for compact in (False, True, False):
+            split.set_collapsed(compact)
+            _wait_until(lambda: video.get_mapped() and video.get_width() > 0)
+            assert video.get_paintable() is player._paintable
+            assert len(player._bus_handlers) == 3
+            assert len(video._paintable_handlers) == 2
+        assert player._get_position_ns() == position
+        player._on_play_pause()
+        _wait_until(lambda: player._get_position_ns() >= 1_250_000_000)
+        red, _, blue = _displayed_pixel(video)
+        assert blue > red
+        _wait_until(lambda: bool(ended))
+        assert ended == [True]
+
+        player.load_file(clip)
+        _wait_until(lambda: player._get_position_ns() >= 100_000_000)
+        split.set_collapsed(True)
+        _wait_until(lambda: player._get_position_ns() >= 300_000_000)
+        generation = page._playback_request_generation
+        split.set_show_content(False)
+        _wait_until(lambda: player._player.get_state(0)[1] == Gst.State.NULL)
+        assert page._playback_request_generation > generation
+        assert player._poll_id is None
+    finally:
+        page.on_page_hidden()
+        window.set_content(None)
+        window.destroy()
+    assert not player._bus_handlers
+    assert video.get_paintable() is None
 
 
 def test_native_recording_error_stops_and_retry_reopens_selected_recording(tmp_path):
