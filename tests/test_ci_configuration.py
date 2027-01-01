@@ -33,7 +33,7 @@ def test_release_toolchain_and_private_patch_dependencies_are_pinned():
         config = tomllib.load(file)
 
     assert config["project"]["requires-python"] == ">=3.11,<3.15"
-    assert config["tool"]["uv"]["required-version"] == "==0.11.24"
+    assert config["tool"]["uv"]["required-version"] == ">=0.11.24,<1"
     assert config["build-system"]["requires"] == ["hatchling==1.31.0"]
     assert [
         dependency
@@ -134,3 +134,14 @@ def test_build_toolchain_is_locked_to_hashed_wheels_before_any_source_build():
     workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
     assert "uv sync --frozen --only-group build --no-build" in workflow
     assert "uv build --out-dir dist --no-build-isolation" in workflow
+
+
+def test_weekly_ci_audit_covers_runtime_and_build_dependencies():
+    workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+    dependabot = (REPO_ROOT / ".github/dependabot.yml").read_text()
+    assert "interval: weekly" in dependabot.split("package-ecosystem: uv")[1]
+    assert "schedule:" in workflow and re.search(r'cron: "[0-9]+ [0-9]+ \* \* [0-6]"', workflow)
+    audit = workflow.split("  dependency-audit:")[1].split("\n  test:")[0]
+    assert "--group build" in audit
+    assert "github.event_name != 'schedule'" not in audit
+    assert workflow.count("github.event_name != 'schedule'") == 5

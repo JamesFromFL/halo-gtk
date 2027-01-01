@@ -33,7 +33,7 @@ monitoring service.
 | --- | --- |
 | Platform | Linux; current native qualification uses Arch Linux |
 | Python | 3.11 through 3.14 |
-| Dependency manager | Exactly `uv 0.11.24` |
+| Dependency manager | `uv >=0.11.24,<1` for checkout installs. Managed installs use `0.11.24`. |
 | Interface | GTK 4 and libadwaita 1.5 or newer |
 | GObject bindings | Distribution-provided PyGObject, GdkPixbuf, GioUnix, Graphene, libnotify, and libsecret |
 | Media | GStreamer 1.20 or newer, common codecs, and `gtk4paintablesink` |
@@ -88,8 +88,9 @@ export PATH="$HOME/.local/bin:$PATH"
 uv --version
 ```
 
-The reported version must be `0.11.24`. The project pin keeps dependency and
-artifact behavior consistent with the lockfile.
+Managed installs, CI builds and Flatpak source generation use `0.11.24`.
+Development checkouts and automated dependency updates can use newer
+pre-1.0 uv releases.
 
 Run native installers as your normal user. For either native profile, start
 with a local checkout. Skip this step if you already have one.
@@ -662,7 +663,7 @@ Run the normal source checks:
 .venv/bin/python scripts/flatpak_dependencies.py --check
 glib-compile-schemas --strict --dry-run data
 desktop-file-validate data/io.github.JamesFromFL.HaloGtk.desktop
-uv build --out-dir dist
+uv build --out-dir dist --no-build-isolation --offline --python "$PWD/.venv/bin/python"
 ```
 
 Native layout and generated-media tests are opt-in with

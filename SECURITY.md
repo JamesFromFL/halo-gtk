@@ -7,9 +7,19 @@ security workflows.
 
 ## Dependency checks
 
-CI audits the hash-locked production requirements with `pip-audit`. Install with
-the committed lockfile (`uv sync --frozen`), and run the test and installed-wheel
-checks after dependency updates. Dependencies patched through private SDK APIs
+CI audits the hash-locked production and build requirements with `pip-audit`
+on pushes to main, pull requests and a weekly schedule. Use the
+[frozen build steps](doc/guide.md#development) to install from the committed
+lockfile. Run the test and installed-wheel checks after dependency updates.
+
+Dependabot checks Python dependencies weekly. For every change to `uv.lock`,
+including automated updates, run `.venv/bin/python scripts/flatpak_dependencies.py`
+with uv 0.11.24. Review and commit `packaging/flatpak/dependency-lock.json`
+and any changes to `packaging/flatpak/python-dependencies.json` alongside
+the lockfile. Run the same command with `--check` to confirm they match.
+See the [Flatpak guide](doc/flatpak-packaging.md) for runtime qualification.
+
+Dependencies patched through private SDK APIs
 require a separate compatibility review before their pins change.
 
 The November 16, 2026 review raised the dnspython minimum to **2.9.2** and updated
