@@ -296,6 +296,11 @@ continue to show available snapshots according to Ring privacy settings. Stop
 monitoring to change the live group. Saved layouts restore the live selection
 along with camera order and density.
 
+Automatic preview requests pause while the page is hidden or the window is
+minimized. Visible pages check again about every 30 seconds, or every five
+minutes for cameras running on battery. A motion or doorbell event can refresh
+a visible tile sooner.
+
 The camera wall offers Small, Medium, and Large densities, with Balanced
 `4 / 2 / 1` or Dense `5 / 3 / 2` grid behavior. These describe layout columns,
 not additional streaming capacity. Halo allows four simultaneous streams by

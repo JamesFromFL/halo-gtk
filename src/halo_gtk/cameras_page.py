@@ -12,8 +12,9 @@ from halo_gtk import camera_privacy
 
 gi.require_version("Adw", "1")
 gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
 
-from gi.repository import Adw, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Adw, Gdk, GLib, Gtk, Pango  # noqa: E402
 
 from halo_gtk import camera_lighting, device_commands, device_names, live_layouts  # noqa: E402
 from halo_gtk import config as _cfg  # noqa: E402
@@ -32,7 +33,7 @@ from halo_gtk.live_sessions import (  # noqa: E402
 )
 from halo_gtk.log_redaction import redact_text  # noqa: E402
 from halo_gtk.network_status import camera_network_status  # noqa: E402
-from halo_gtk.power_status import camera_power_status  # noqa: E402
+from halo_gtk.power_status import camera_on_battery, camera_power_status  # noqa: E402
 from halo_gtk.preview import CachedSnapshot  # noqa: E402
 from halo_gtk.ring_client import get_client  # noqa: E402
 from halo_gtk.ring_events import normalized_event_kind  # noqa: E402
@@ -1667,6 +1668,10 @@ class CamerasPage(Gtk.Box):
     ) -> None:
         if not self._snapshot_updates_active:
             return
+        if not self._preview_visible():
+            if restart_timer:
+                self._start_refresh_timer(int(device.id), deferred=True)
+            return
         if camera_privacy.acquire_current(device, "preview") is None:
             self._refresh_camera_privacy()
             if restart_timer:
@@ -2148,11 +2153,21 @@ class CamerasPage(Gtk.Box):
     # Fallback refresh timers
     # ------------------------------------------------------------------
 
-    def _start_refresh_timer(self, device_id: int) -> None:
-        if not self._snapshot_updates_active:
+    def _preview_visible(self) -> bool:
+        if not self.get_mapped():
+            return False
+        root = self.get_root()
+        surface = root.get_surface() if root else None
+        return surface is not None and not (surface.get_state() & Gdk.ToplevelState.MINIMIZED)
+
+    def _start_refresh_timer(self, device_id: int, *, deferred: bool = False) -> None:
+        tile = self._cards.get(device_id)
+        if not self._snapshot_updates_active or tile is None:
             return
         self._cancel_refresh_timer(device_id)
-        source_id = GLib.timeout_add_seconds(30, self._fallback_refresh, device_id)
+        # Deferred timers check visibility only until the page returns.
+        seconds = 5 if deferred else 300 if camera_on_battery(tile.device) else 30
+        source_id = GLib.timeout_add_seconds(seconds, self._fallback_refresh, device_id)
         self._refresh_timers[device_id] = source_id
 
     def _cancel_refresh_timer(self, device_id: int) -> None:

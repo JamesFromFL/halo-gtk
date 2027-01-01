@@ -53,6 +53,16 @@ def camera_power_status(device: Any) -> PowerStatus:
     return PowerStatus("dialog-question-symbolic", "Unknown / Error")
 
 
+def camera_on_battery(device: Any) -> bool:
+    """Use positive battery evidence unless Ring reports a power supply."""
+    if _has_external_power(device) or _is_hardwired(device):
+        return False
+    present = _battery_present(device)
+    if present is not None:
+        return present
+    return _battery_capability(device) is True or _battery_percent(device) is not None
+
+
 def _is_hardwired(device: Any) -> bool:
     attrs = _device_attrs(device) or {}
     settings = _dict_value(attrs, "settings")

@@ -780,3 +780,63 @@ def test_return_from_focus_restarts_cancelled_first_inventory_only(monkeypatch):
     client._published_generation = 4
     CamerasPage.resume_after_focused(page)
     assert calls == ["refresh", client, "refresh"]
+
+
+@pytest.mark.parametrize(
+    ("attrs", "seconds"),
+    [
+        ({"battery_present": True}, 300),
+        ({"settings": {"power_mode": "wired"}}, 30),
+        ({"battery_present": True, "health": {"ac_power": True}}, 30),
+    ],
+)
+def test_fallback_uses_longer_interval_for_battery(monkeypatch, attrs, seconds):
+    from halo_gtk import cameras_page
+
+    delays = []
+    monkeypatch.setattr(
+        cameras_page.GLib, "timeout_add_seconds", lambda delay, *_: delays.append(delay)
+    )
+    page = CamerasPage.__new__(CamerasPage)
+    page._cards = {1: SimpleNamespace(device=SimpleNamespace(_attrs=attrs))}
+    page._snapshot_updates_active = True
+    page._refresh_timers = {}
+    page._start_refresh_timer(1)
+    assert delays == [seconds]
+
+
+@pytest.mark.parametrize(("mapped", "minimized"), [(False, False), (True, True)])
+def test_hidden_snapshot_refresh_defers_without_request(monkeypatch, mapped, minimized):
+    from gi.repository import Gdk
+
+    from halo_gtk import cameras_page
+
+    delays = []
+    monkeypatch.setattr(
+        cameras_page.GLib, "timeout_add_seconds", lambda delay, *_: delays.append(delay)
+    )
+    dev = SimpleNamespace(id=1)
+    grant_current(monkeypatch, dev)
+    page = CamerasPage.__new__(CamerasPage)
+    page.get_mapped = lambda: mapped
+    surface = SimpleNamespace(get_state=lambda: Gdk.ToplevelState.MINIMIZED if minimized else 0)
+    page.get_root = lambda: SimpleNamespace(get_surface=lambda: surface)
+    page._cards = {1: SimpleNamespace(device=dev)}
+    page._snapshot_updates_active = True
+    page._refresh_timers = {}
+    page._snapshot_inflight_generations = {}
+    page._snapshot_restart_timer_ids = set()
+    page._snapshot_generation = 1
+    starts = []
+    monkeypatch.setattr(
+        cameras_page.threading,
+        "Thread",
+        lambda **kw: SimpleNamespace(start=lambda: starts.append(True)),
+    )
+    page._queue_snapshot_load(dev, restart_timer=True)
+    assert not starts and delays
+    mapped = True
+    minimized = False
+    dev.name = "Camera"
+    page._fallback_refresh(1)
+    assert starts == [True]
