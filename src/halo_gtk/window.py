@@ -286,9 +286,9 @@ class RingWindow(Adw.ApplicationWindow):
         self._save_rows.remove(row)
         self._save_area.set_visible(self._save_rows.get_first_child() is not None)
 
-    def show_toast(self, message: str, *, button_label=None, callback=None):
+    def show_toast(self, message: str, *, button_label=None, callback=None, timeout: int = 6):
         """Show a bounded operation result without interrupting the current view."""
-        toast = Adw.Toast(title=message, timeout=6, use_markup=False)
+        toast = Adw.Toast(title=message, timeout=timeout, use_markup=False)
         if button_label and callback is not None:
             toast.set_button_label(button_label)
             toast.connect("button-clicked", lambda *_args: callback())

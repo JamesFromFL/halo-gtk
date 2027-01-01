@@ -14,6 +14,7 @@ import asyncio
 import concurrent.futures
 import contextlib
 import logging
+import math
 import time
 import uuid
 import weakref
@@ -1053,8 +1054,8 @@ class LiveStreamView(Gtk.Box):
                 f"Still watching {name}? Battery stream ends soon.",
                 button_label="Keep watching",
                 callback=keep_watching,
+                timeout=max(1, math.ceil(deadline - privacy_time())),
             )
-            self._battery_toast.set_timeout(15)
         return GLib.SOURCE_REMOVE
 
     async def _renew_heartbeat(self, resources, now):

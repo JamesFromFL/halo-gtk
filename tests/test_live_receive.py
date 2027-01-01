@@ -286,15 +286,20 @@ async def test_battery_stream_requires_current_keep_watching(monkeypatch, action
     view._on_stream_terminal = lambda *_: False
     view._media_authority = None
     view._battery_toast = None
-    root = SimpleNamespace(
-        show_toast=lambda title, *, button_label, callback: (
-            actions.append(callback)
-            or SimpleNamespace(set_timeout=lambda *_: None, dismiss=lambda: None)
+    timeouts = []
+
+    def show_toast(title, *, button_label, callback, timeout=6):
+        actions.append(callback)
+        timeouts.append(timeout)
+        return SimpleNamespace(
+            set_timeout=lambda value: timeouts.append(value), dismiss=lambda: None
         )
-    )
+
+    root = SimpleNamespace(show_toast=show_toast)
     view.get_root = lambda: root
     view._begin_battery_watch(resources)
-    now[0] += 550
+    # Simulate both an on-time reminder and a delayed GTK callback.
+    now[0] += 510 if action == "ignore" else 550.25
     await view._check_battery_watch(resources)
     await view._check_battery_watch(resources)
     if action == "wired":
@@ -304,12 +309,13 @@ async def test_battery_stream_requires_current_keep_watching(monkeypatch, action
         assert not resources.cleanup_started
         return
     assert len(actions) == 1 and not resources.cleanup_started
+    assert timeouts == [90 if action == "ignore" else 50]
     if action == "continue":
         actions[0]()
     if action == "revoked":
         resources.client.camera_privacy.invalidate()
         actions[0]()
-    now[0] += 50
+    now[0] = 700.0
     await view._check_battery_watch(resources)
     if action == "continue":
         assert not resources.cleanup_started
