@@ -526,7 +526,8 @@ class _FlappingTransport:
 
 
 class _RetryAfterTransport:
-    def __init__(self, stop):
+    def __init__(self, stop, *, retry_after=0.03):
+        self.retry_after = retry_after
         self.stop = stop
         self.calls = []
         self.connected = False
@@ -535,7 +536,7 @@ class _RetryAfterTransport:
     async def connect_once(self, **_kwargs):
         self.calls.append(asyncio.get_running_loop().time())
         if len(self.calls) == 1:
-            raise AlarmTransportError("rate-limited", retry_after=0.03)
+            raise AlarmTransportError("rate-limited", retry_after=self.retry_after)
         self.stop.set()
 
     async def close(self):
@@ -643,25 +644,28 @@ async def test_retained_state_overflow_reconnects_and_marks_location_stale(monke
 
 
 @pytest.mark.asyncio
-async def test_retry_after_is_honored_without_using_exponential_backoff():
+@pytest.mark.parametrize("retry_after,expected", [(0, 1), (0.03, 1), (60, 60)])
+async def test_retry_after_never_shortens_local_backoff(retry_after, expected):
     stop = asyncio.Event()
-    transport = _RetryAfterTransport(stop)
-    jitter_calls = []
+    transport = _RetryAfterTransport(stop, retry_after=retry_after)
+    observed = []
     service = RingAlarmService(
         _Gateway(),
         (AlarmLocationSeed("location-1"),),
         lambda _snapshot: None,
         transport_factory=lambda _request, _seed: transport,
         reconnect_min=1,
-        jitter=lambda delay: jitter_calls.append(delay) or 0,
+        jitter=lambda delay: delay,
         poll_interval=0.001,
     )
 
-    await asyncio.wait_for(service.run(stop), timeout=1)
+    async def wait_for_retry(delay, revision):
+        observed.append((delay, revision))
 
+    service._wait_for_retry = wait_for_retry
+    await asyncio.wait_for(service.run(stop), timeout=1)
     assert len(transport.calls) == 2
-    assert transport.calls[1] - transport.calls[0] >= 0.025
-    assert jitter_calls == []
+    assert observed == [(expected, None)]
 
 
 @pytest.mark.asyncio
@@ -675,6 +679,7 @@ async def test_reconciliation_never_shortens_server_retry_after():
         lambda _: None,
         transport_factory=lambda *_: transport,
         poll_interval=0.001,
+        jitter=lambda _: 0.01,
     )
     task = asyncio.create_task(service.run(stop))
     try:

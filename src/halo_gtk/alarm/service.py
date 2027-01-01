@@ -805,11 +805,7 @@ class RingAlarmService:
             self._store.mark_location_stale(runtime.seed.location_id, runtime.epoch)
             self._fail_pending(runtime.seed.location_id)
             self._publish()
-            delay = (
-                error.retry_after
-                if error.retry_after is not None
-                else max(0.0, float(self._jitter(runtime.backoff)))
-            )
+            delay = max(0.0, float(self._jitter(runtime.backoff)), error.retry_after or 0.0)
             runtime.backoff = min(
                 max(self._reconnect_min, runtime.backoff * 2),
                 self._reconnect_max,
