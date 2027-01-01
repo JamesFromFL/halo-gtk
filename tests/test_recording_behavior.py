@@ -8,6 +8,7 @@ import pytest
 from halo_gtk import recording_player
 from halo_gtk.recording_player import Gst, RecordingPlayer
 from halo_gtk.ring_client import RingClient
+from halo_gtk.volume import VolumeMemory
 
 
 def test_playback_unmute_restores_volume_on_first_click_after_slider_drag():
@@ -20,9 +21,16 @@ def test_playback_unmute_restores_volume_on_first_click_after_slider_drag():
         view._vol_scale.get_value.return_value = level
 
     view._vol_scale.set_value.side_effect = set_level
-    for level in (0.8, 0.08, 0.01, 0):
+    view._volume_memory = VolumeMemory(view._vol_scale)
+    view._vol_scale.get_value.return_value = 0.8
+    view._on_volume_changed(view._vol_scale)
+    gesture = Mock()
+    gesture.get_widget.return_value = view._vol_scale
+    view._volume_memory._pressed(gesture)
+    for level in (0.6, 0.1, 0.08, 0.01, 0):
         view._vol_scale.set_value(level)
         view._on_volume_changed(view._vol_scale)
+    view._volume_memory._released(gesture)
     view._mute_btn.set_tooltip_text.assert_called_with("Unmute")
     view._on_mute_clicked()
     view._mute_btn.set_tooltip_text.assert_called_with("Mute")

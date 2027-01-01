@@ -27,6 +27,7 @@ from halo_gtk.log_redaction import redact_text  # noqa: E402
 from halo_gtk.network_status import camera_network_status  # noqa: E402
 from halo_gtk.power_status import camera_power_status  # noqa: E402
 from halo_gtk.ring_media import supports_ring_camera_intercom  # noqa: E402
+from halo_gtk.volume import VolumeMemory  # noqa: E402
 from halo_gtk.zoom_view import (  # noqa: E402
     ZOOM_MAX,
     ZOOM_MIN,
@@ -68,7 +69,6 @@ class FocusedLivePage(Gtk.Box):
         self._intercom_supported = False
         self._volume = 0.0
         self._screenshot_pending = False
-        self._previous_volume = 1.0
         self._zoom = 1.0
         self._drag_start_x = 0.0
         self._drag_start_y = 0.0
@@ -207,6 +207,7 @@ class FocusedLivePage(Gtk.Box):
             [Gtk.AccessibleProperty.LABEL],
             ["Incoming camera audio volume"],
         )
+        self._volume_memory = VolumeMemory(self._volume_scale)
         self._volume_scale.connect("value-changed", self._on_volume_changed)
         transport_controls.append(self._volume_scale)
 
@@ -654,9 +655,7 @@ class FocusedLivePage(Gtk.Box):
     def _set_volume_state(self, value: float) -> None:
         volume = max(0.0, min(1.0, value))
         self._volume = volume
-        # Apply quiet levels, but skip near-zero drag steps when remembering unmute.
-        if volume >= 0.10:
-            self._previous_volume = volume
+        self._volume_memory.changed(volume)
         self._volume_btn.handler_block_by_func(self._on_volume_toggled)
         self._volume_btn.set_active(volume > 0)
         self._volume_btn.handler_unblock_by_func(self._on_volume_toggled)
@@ -672,7 +671,9 @@ class FocusedLivePage(Gtk.Box):
             self._refresh_monitoring_status()
 
     def _on_volume_toggled(self, btn: Gtk.ToggleButton) -> None:
-        self._set_volume_state(self._previous_volume if btn.get_active() else 0.0)
+        if not btn.get_active():
+            self._volume_memory.finish(self._volume_scale)
+        self._set_volume_state(self._volume_memory.level if btn.get_active() else 0.0)
 
     def _on_volume_changed(self, scale: Gtk.Scale) -> None:
         self._set_volume_state(scale.get_value())

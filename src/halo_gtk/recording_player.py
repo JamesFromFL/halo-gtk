@@ -15,6 +15,7 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Gdk, GLib, Gst, Gtk, Pango  # noqa: E402
 
 from halo_gtk.http_download import DownloadError, _validated_https_url  # noqa: E402
+from halo_gtk.volume import VolumeMemory  # noqa: E402
 from halo_gtk.zoom_view import ZOOM_MAX, ZOOM_MIN, ZOOM_STEP, ZoomPaintableView  # noqa: E402
 
 _log = logging.getLogger(__name__)
@@ -46,7 +47,6 @@ class RecordingPlayer(Gtk.Box):
         self._ended = False
         self._buffering = self._wants_playback = False
         self._muted = False
-        self._last_volume = 1.0
         self._fullscreen_window: Gtk.Window | None = None
         self._zoom = 1.0
         self._drag_start_x = 0.0
@@ -256,6 +256,7 @@ class RecordingPlayer(Gtk.Box):
             [Gtk.AccessibleProperty.LABEL],
             ["Playback volume"],
         )
+        self._volume_memory = VolumeMemory(self._vol_scale)
         self._vol_scale.connect("value-changed", self._on_volume_changed)
         vol_box.append(self._vol_scale)
 
@@ -444,8 +445,7 @@ class RecordingPlayer(Gtk.Box):
     def _on_volume_changed(self, scale: Gtk.Scale) -> None:
         value = scale.get_value()
         self._muted = value <= 0
-        if value >= 0.10:
-            self._last_volume = value
+        self._volume_memory.changed(value)
         if self._player is not None:
             # playbin exposes a native `volume` property (0.0 = muted, 1.0 = 100%).
             self._player.set_property("volume", value)
@@ -546,8 +546,10 @@ class RecordingPlayer(Gtk.Box):
 
     def _on_mute_clicked(self, *_) -> None:
         self._muted = not self._muted
-        if not self._muted and self._vol_scale.get_value() <= 0:
-            self._vol_scale.set_value(self._last_volume or 1.0)
+        if self._muted:
+            self._volume_memory.finish(self._vol_scale)
+        elif self._vol_scale.get_value() <= 0:
+            self._vol_scale.set_value(self._volume_memory.level)
         if self._player is not None:
             self._player.set_property("mute", self._muted)
             self._player.set_property("volume", self._vol_scale.get_value())

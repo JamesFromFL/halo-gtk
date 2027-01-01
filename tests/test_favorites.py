@@ -844,3 +844,81 @@ def test_failed_thumbnail_reservation_preserves_other_file(monkeypatch, tmp_path
     assert not favorites.index_entries()
     [image] = (root / "thumbnails").glob("*.png")
     assert image.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("state", ["partial", "complete", "link", "conflict", "legacy"])
+def test_pending_clip_survives_changed_file_numbers(monkeypatch, tmp_path, state):
+    root = _redirect_favorites(monkeypatch, tmp_path)
+    _staged_download(monkeypatch)
+    video = _crash_during_publish(root, after_copy=state in {"complete", "link"})
+    journal = root / ".pending-add.json"
+    pending = json.loads(journal.read_text())
+    # A remount can renumber both files. Copying a hard-linked pair can
+    # also leave two separate files with identical contents.
+    pending["source"][1] += 100
+    pending["copy"][1] += 100
+    if state == "link":
+        pending.pop("copy")
+    elif state == "conflict":
+        video.write_bytes(b"another clip")
+    elif state == "legacy":
+        pending.pop("sha256", None)
+    journal.write_text(json.dumps(pending))
+
+    assert favorites.rebuild_index(root) == 0
+    [row] = favorites.index_entries()
+    saved = Path(row["video_path"])
+    assert saved.read_bytes() == b"complete video"
+    if state == "conflict":
+        assert saved.name.startswith("recovered-")
+        assert video.read_bytes() == b"another clip"
+    else:
+        assert saved == video
+    assert not journal.exists()
+    assert not list(video.parent.glob("*.part"))
+    add_favorite({**_event(), "id": 203}, "synthetic")
+    assert len(favorites.index_entries()) == 2
+
+
+@pytest.mark.parametrize("change", ["device", "same-size-edit", "truncated"])
+def test_pending_clip_without_staging_requires_original_content(monkeypatch, tmp_path, change):
+    root = _redirect_favorites(monkeypatch, tmp_path)
+    _staged_download(monkeypatch)
+    with monkeypatch.context() as patch:
+
+        def fail(*args):
+            raise OSError("interrupted")
+
+        patch.setattr(favorites, "_write_index", fail)
+        with pytest.raises(OSError, match="interrupted"):
+            add_favorite(_event(), "synthetic")
+
+    journal = root / ".pending-add.json"
+    pending = json.loads(journal.read_text())
+    video = root / "videos" / pending["video"]
+    assert not (video.parent / pending["staged"]).exists()
+    if change == "device":
+        pending["source"][0] += 1
+        journal.write_text(json.dumps(pending))
+    else:
+        video.write_bytes(b"edit" if change == "same-size-edit" else b"cl")
+    expected = video.read_bytes()
+    rows = favorites.index_entries()
+    assert [row["favorite_id"] for row in rows] == (["101-202"] if change == "device" else [])
+    assert video.read_bytes() == expected
+    assert not journal.exists()
+
+
+def test_changed_staging_file_cannot_block_an_already_complete_clip(monkeypatch, tmp_path):
+    root = _redirect_favorites(monkeypatch, tmp_path)
+    video = _crash_during_publish(root, after_copy=True)
+    journal = root / ".pending-add.json"
+    staged = video.parent / json.loads(journal.read_text())["staged"]
+    other = tmp_path / "other"
+    other.write_bytes(b"unrelated data")
+    other.replace(staged)
+    [row] = favorites.index_entries()
+    assert Path(row["video_path"]) == video
+    assert video.read_bytes() == b"complete video"
+    assert staged.read_bytes() == b"unrelated data"
+    assert not journal.exists()

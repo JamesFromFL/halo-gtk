@@ -13,6 +13,7 @@ import pytest
 from halo_gtk import device_commands
 from halo_gtk.cameras_page import CamerasPage, CameraTile
 from halo_gtk.focused_live_page import FocusedLivePage
+from halo_gtk.volume import VolumeMemory
 
 
 class _Client:
@@ -283,15 +284,22 @@ def test_focused_siren_second_click_stops_after_success(monkeypatch):
 
 
 @pytest.mark.parametrize("control", [CameraTile, FocusedLivePage])
-def test_live_unmute_ignores_near_zero_steps_during_slider_drag(control):
+def test_live_unmute_restores_the_level_before_dragging_to_zero(control):
     view = control.__new__(control)
     view._session = view._live_session = None
     view._volume_btn = Mock()
     view._volume_scale = Mock()
-    for level in (0.8, 0.08, 0.01, 0):
+    view._volume_memory = VolumeMemory(view._volume_scale)
+    view._volume_scale.get_value.return_value = 0.8
+    view._on_volume_changed(view._volume_scale)
+    gesture = Mock()
+    gesture.get_widget.return_value = view._volume_scale
+    view._volume_memory._pressed(gesture)
+    for level in (0.6, 0.1, 0.08, 0.01, 0):
         view._volume_scale.get_value.return_value = level
         view._on_volume_changed(view._volume_scale)
         assert view._volume == level
+    view._volume_memory._released(gesture)
     view._volume_btn.set_active.assert_called_with(False)
     view._volume_btn.get_active.return_value = True
     view._on_volume_toggled(view._volume_btn)

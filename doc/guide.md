@@ -343,6 +343,10 @@ from 100% to 250%. Available light and siren controls depend on the device's
 reported capabilities. Listening and talkback also require current Ring audio
 permission. The wall and focused view reuse compatible sessions where possible.
 
+In live view and recordings, **Unmute** restores the volume you set before
+muting. If you drag the slider to zero, it restores the level where you
+started the drag.
+
 **Back** leaves the focused view. A camera selected for monitoring can keep
 running on the wall. **Stop** ends that camera in both views and releases
 talkback. **Stop All** ends the other monitored streams too.
@@ -595,7 +599,10 @@ profiles' clips never appear in Activity automatically.
 
 When moving or restoring Favorites, keep each archive folder together with
 its index, videos and thumbnails. Halo resolves earlier paths inside that
-archive and saves portable file names on the next change.
+archive and saves portable file names on the next change. After an interrupted
+save, Halo checks the recording on the next scan or repair. If another file
+occupies its place, Halo preserves that file and saves the staged recording
+with a `recovered-` filename.
 
 If one entry is damaged, Halo still shows readable entries and local clips
 without metadata. Editing pauses until you choose **Settings → Storage →

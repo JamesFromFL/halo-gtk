@@ -1052,3 +1052,62 @@ def test_native_battery_reminders_yield_to_window_messages(isolated_native_ui):
         window.stop_runtime_streams()
         window.destroy()
         _settle()
+
+
+@pytest.mark.parametrize("surface", ["tile", "focused", "recording"])
+@pytest.mark.parametrize("action", ["mute", "drag", "quiet-drag"])
+def test_native_volume_restores_listening_level(isolated_native_ui, monkeypatch, surface, action):
+    from halo_gtk.focused_live_page import FocusedLivePage
+    from halo_gtk.recording_player import RecordingPlayer
+
+    if surface == "recording":
+        monkeypatch.setattr(RecordingPlayer, "_build_pipeline", lambda *_: None)
+        view = RecordingPlayer()
+        scale, button = view._vol_scale, view._mute_btn
+    else:
+        if surface == "tile":
+            camera = SimpleNamespace(id=1, name="Camera", family="doorbots")
+            view = CameraTile(camera, None, None, None, lambda: False, live_monitoring=True)
+        else:
+            view = FocusedLivePage()
+        scale, button = view._volume_scale, view._volume_btn
+
+    try:
+        if action == "mute":
+            scale.set_value(0.05)
+            button.emit("clicked")
+            expected = 0.05
+        else:
+            scale.set_value(0.8)
+            pointers = [
+                c
+                for c in scale.observe_controllers()
+                if isinstance(c, Gtk.GestureClick)
+                and c.get_propagation_phase() == Gtk.PropagationPhase.CAPTURE
+            ]
+            for controller in pointers:
+                controller.emit("pressed", 1, 40.0, 4.0)
+            for value in (0.6, 0.3, 0.1, 0.05, 0.01, 0):
+                scale.set_value(value)
+            if action == "quiet-drag":
+                scale.set_value(0.05)
+                for controller in pointers:
+                    controller.emit("released", 1, 5.0, 4.0)
+                scale.set_value(0)
+                expected = 0.05
+            else:
+                # GtkRange can claim the sequence after the capture-phase press.
+                for controller in pointers:
+                    controller.emit("unpaired-release", 0.0, 4.0, 1, None)
+                expected = 0.8
+        assert button.get_tooltip_text() == "Unmute"
+        button.emit("clicked")
+        assert scale.get_value() == pytest.approx(expected)
+        assert button.get_tooltip_text() == "Mute"
+        scale.set_value(0.01)
+        scale.set_value(0)
+        button.emit("clicked")
+        assert scale.get_value() == pytest.approx(0.01)
+    finally:
+        if surface == "focused":
+            view._privacy_watch.close()
