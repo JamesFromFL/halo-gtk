@@ -238,3 +238,34 @@ async def test_retired_receiver_does_not_republish_converted_frame(monkeypatch):
     assert view._last_frame_rgb is None and not resources.tasks
     assert view._video_appsrc is None
     source.emit.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [0, "0", 401])
+async def test_explicit_ring_close_code_retires_view_without_stall_timeout(monkeypatch, code):
+    messages, idle = [], []
+    device = FakeDevice()
+    device.name = "Camera"
+    device.get_ice_servers = lambda: []
+
+    async def start(_sdp, _session, on_message, **_kw):
+        messages.append(on_message)
+
+    device.generate_async_webrtc_stream = start
+    resources = _StreamResources(1, device, LoopClient(), "session")
+    view = make_bare_view(resources)
+    monkeypatch.setattr(aiortc, "RTCPeerConnection", FakeStartPeerConnection)
+    monkeypatch.setattr(live_stream, "MicrophoneTrack", FakeMicrophoneTrack)
+    monkeypatch.setattr(live_stream.GLib, "idle_add", lambda *args: idle.append(args))
+    await view._async_start(resources)
+    try:
+        messages[0](webrtcstream.RingWebRtcMessage())
+        await asyncio.sleep(0)
+        assert not resources.cleanup_started
+        messages[0](webrtcstream.RingWebRtcMessage(error_code=code, error_message="closed"))
+        await asyncio.wait_for(resources.cleanup_complete.wait(), 0.25)
+        assert view._resources is None and resources.recovery_at is None
+        assert len(idle) == 1 and idle[0][1:3] == (1, "failed")
+        assert device.closed_sessions == ["session"]
+    finally:
+        await resources.cleanup()

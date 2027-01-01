@@ -757,7 +757,7 @@ class LiveStreamView(Gtk.Box):
                         )
                     except Exception as exc:
                         _log.debug("ICE candidate parse error: %s", exc)
-                elif getattr(msg, "error_code", None):
+                elif getattr(msg, "error_code", None) is not None:
                     self._spawn_resource_task(
                         resources,
                         self._terminate_resources(
