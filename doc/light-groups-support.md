@@ -51,7 +51,8 @@ old intent. Private addresses, coordinates, owner emails, MACs and raw payloads
 are not needed in the interface or logs, and no command journal is persisted.
 
 Details refresh at most every 15 seconds while visible, with no overlap or poll
-backlog. Hidden pages/windows stop their read consumers and timers. Permission
+backlog. Each visible poll can renew the location and group inventory before
+the 30-second command deadline. Hidden pages/windows stop their read consumers and timers. Permission
 and authentication failures pause automatic polling; transient failures back
 off and server rate-limit delays are honored. Cached Devices refresh never
 starts network work. Manual refresh has a five-second local admission limit;

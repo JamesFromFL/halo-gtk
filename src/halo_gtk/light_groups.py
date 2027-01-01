@@ -30,7 +30,7 @@ from halo_gtk.light_group_models import (
 from halo_gtk.light_groups_rest import LightGroupsRestError
 
 INVENTORY_FRESH_SECONDS = 30.0
-INVENTORY_CACHE_SECONDS = 60.0
+INVENTORY_CACHE_SECONDS = INVENTORY_FRESH_SECONDS / 2
 READ_COOLDOWN_SECONDS = 5.0
 REPORT_CACHE_SECONDS = 5.0
 

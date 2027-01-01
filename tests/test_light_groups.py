@@ -1066,3 +1066,14 @@ async def test_whole_deadline_is_captured_before_preparing_publication():
     assert result.status == Status.REJECTED and result.code == "timeout"
     assert not gateway.writes and actions.token is None
     await service.close()
+
+
+@pytest.mark.asyncio
+async def test_visible_group_polls_renew_inventory_before_command_expiry():
+    service, gateway, clock, _ = await ready()
+    for _ in range(5):
+        clock.now += 15.25
+        await service.refresh_details("home", "garden")
+        assert service.snapshot.find_group("home", "garden").can_write
+    assert not gateway.writes
+    await service.close()
