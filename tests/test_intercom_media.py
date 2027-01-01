@@ -280,7 +280,7 @@ async def test_startup_cancellation_closes_stream_and_releases_only_after_resour
 
 
 @pytest.mark.asyncio
-async def test_resource_cleanup_stops_microphone_then_peer_before_remote_close(streams):
+async def test_resource_cleanup_stops_microphone_then_remote_before_peer_close(streams):
     client, _, _, policy = authority()
     policy.set_enabled(True)
     lease = policy.acquire(policy.adapter, "live")
@@ -309,7 +309,7 @@ async def test_resource_cleanup_stops_microphone_then_peer_before_remote_close(s
         pc=SimpleNamespace(close=peer),
     )
     await resources.cleanup()
-    assert order == ["mic", "peer", "stream"] and policy._lease is None
+    assert order == ["mic", "stream", "peer"] and policy._lease is None
 
 
 @pytest.mark.asyncio

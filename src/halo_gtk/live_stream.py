@@ -106,13 +106,14 @@ class _StreamResources:
         async def run_step(awaitable, label: str) -> None:
             nonlocal cancellation_requested
             try:
-                await awaitable
+                async with asyncio.timeout(_RING_CLOSE_TIMEOUT):
+                    await awaitable
             except asyncio.CancelledError:
                 cancellation_requested = True
                 self.cleanup_failed = True
             except Exception as exc:
                 self.cleanup_failed = True
-                _log.debug("%s cleanup failed: %s", label, exc)
+                _log.debug("%s cleanup failed (%s)", label, type(exc).__name__)
 
         if self.mic_track is not None:
             self.talkback_generation += 1
@@ -127,6 +128,11 @@ class _StreamResources:
         pending = [task for task in self.tasks if task is not current and not task.done()]
         for task in pending:
             task.cancel()
+        # Retire the remote session before waiting for local receivers.
+        # The slot and any intercom reservation are still held throughout.
+        if self.ring_session_started:
+            await run_step(self._close_ring_session(), "Ring WebRTC session")
+        self.sdk_stream = None
         if pending:
             await run_step(
                 asyncio.gather(*pending, return_exceptions=True),
@@ -136,9 +142,6 @@ class _StreamResources:
 
         if self.pc is not None:
             await run_step(self.pc.close(), "RTCPeerConnection")
-        if self.ring_session_started:
-            await run_step(self._close_ring_session(), "Ring WebRTC session")
-        self.sdk_stream = None
 
         if self.privacy_lease is not None:
             release_policy = getattr(self.privacy_lease.policy, "release", None)
@@ -161,8 +164,7 @@ class _StreamResources:
             return
         transport = getattr(getattr(stream, "websocket", None), "transport", None)
         try:
-            async with asyncio.timeout(_RING_CLOSE_TIMEOUT):
-                await self.device.close_webrtc_stream(self.session_id)
+            await self.device.close_webrtc_stream(self.session_id)
         except (Exception, asyncio.CancelledError):
             if transport is not None:
                 transport.abort()

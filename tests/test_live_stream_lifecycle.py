@@ -657,3 +657,50 @@ async def test_video_watchdog_requests_one_keyframe_then_releases_transport(monk
     assert calls[-1][2] == "failed" and "timed out" in calls[-1][3]
     assert resources.closed.done() and peer.close_calls == 1
     assert device.closed_sessions == ["fixture"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", ["child", "peer"])
+async def test_stalled_cleanup_closes_ring_first_and_releases_slot(monkeypatch, blocked):
+    from halo_gtk import live_stream
+
+    monkeypatch.setattr(live_stream, "_RING_CLOSE_TIMEOUT", 0.03)
+    events = []
+
+    async def mic():
+        events.append("mic")
+
+    async def close(_session):
+        events.append("remote")
+
+    async def peer():
+        events.append("peer")
+        if blocked == "peer":
+            await asyncio.Event().wait()
+
+    async def child():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await asyncio.Event().wait()
+
+    resources = _StreamResources(
+        token=1,
+        device=SimpleNamespace(close_webrtc_stream=close),
+        client=object(),
+        session_id="fixture",
+        ring_session_started=True,
+        mic_track=SimpleNamespace(stop_capture=mic),
+        pc=SimpleNamespace(close=peer),
+    )
+    if blocked == "child":
+        pending = asyncio.create_task(child())
+        resources.tasks.add(pending)
+        await asyncio.sleep(0)
+    await asyncio.wait_for(resources.cleanup(), 0.5)
+    assert events == ["mic", "remote", "peer"]
+    assert (
+        resources.cleanup_failed and resources.closed.done() and resources.cleanup_complete.is_set()
+    )
+    if blocked == "child":
+        assert pending.cancelled()

@@ -313,7 +313,7 @@ async def test_pending_switch_waits_for_cleanup_and_cancels_superseded_camera(
     first = manager.acquire(a, owner="focused")
     manager.release(1, owner="focused")
     await entered.wait()
-    assert not open_peers and manager.active_count() == 1
+    assert open_peers == [first.view] and manager.active_count() == 1
     assert manager.preview_session_for(a) is first
     pending_b = manager.acquire(b, owner="focused")
     assert pending_b.state == live_sessions.StreamState.WAITING and pending_b.view.starts == 0
