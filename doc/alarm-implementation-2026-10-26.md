@@ -65,6 +65,13 @@ hub every five seconds. A complete list cancels any deferred read for that
 hub. Halo never infers an alarm from a rejected frame. An unambiguous live
 report can still raise an alert while inventory is stale.
 
+Damage to the panel hub retires arming and bypass approvals. An existing
+Disarm confirmation can wait for the outstanding panel read within the
+original approval deadline. If the automatic read is deferred, confirmation
+can request one fresh list immediately. Further damage before the reply
+does not cancel the wait. Only a complete, current report consistent with
+the original review can allow the command. A failed read never sends it.
+
 An unrecognised, nonempty panel alarm state raises a critical warning. It
 neither establishes an active emergency nor clears an earlier alarm.
 

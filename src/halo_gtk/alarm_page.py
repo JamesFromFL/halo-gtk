@@ -30,7 +30,7 @@ from halo_gtk.alarm import (  # noqa: E402
     TriState,
     empty_alarm_snapshot,
 )
-from halo_gtk.alarm.policy import phase_allows_target  # noqa: E402
+from halo_gtk.alarm.policy import matches_mode_confirmation, phase_allows_target  # noqa: E402
 from halo_gtk.overview_state import last_alarm_title, signal_label  # noqa: E402
 from halo_gtk.ring_client import get_client  # noqa: E402
 
@@ -1219,10 +1219,8 @@ class AlarmPage(Gtk.Box):
             location is None
             or not preparation.approval_id
             or current is None
-            or current.mode_review(target) != location.mode_review(target)
-            or not current.can_set_mode
-            or target is current.mode
-            or not phase_allows_target(current.phase, target)
+            or target is location.mode
+            or not matches_mode_confirmation(current, target, location.mode_review(target))
         ):
             reason = preparation.code or (current.command_unavailable_reason if current else None)
             self._add_toast(
@@ -1297,9 +1295,7 @@ class AlarmPage(Gtk.Box):
         if (
             location_id != self._selected_location_id
             or location is None
-            or location.mode_review(target) != review
-            or not location.can_set_mode
-            or not phase_allows_target(location.phase, target)
+            or not matches_mode_confirmation(location, target, review)
         ):
             self._add_toast("Alarm status changed. Review it before trying again.")
             return

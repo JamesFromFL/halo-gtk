@@ -1418,3 +1418,152 @@ async def test_entry_delay_bounds_panel_wait_and_rechecks_live_state(monkeypatch
             assert service.snapshot.locations[0].assets[0].inventory_revision == 2
     finally:
         await _stop(stop, task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change", ["none", "mode", "phase", "alarm", "expired", "discovery", "after-list"]
+)
+async def test_disarm_joins_panel_repair_and_rechecks_the_original_review(change):
+    now = [100.0]
+    panel = _panel("all", alarm_state="entry-delay")
+    service, transport, stop, task = await _start_service((panel,), monotonic_clock=lambda: now[0])
+    try:
+        prepared = await service.prepare_mode("location-1")
+        await transport.on_message(RejectedFrame(None))
+        assert not service.snapshot.locations[0].can_set_mode
+        confirmation = asyncio.create_task(
+            service.request_mode(
+                "location-1",
+                AlarmMode.DISARMED,
+                expected_revision=prepared.location.revision,
+                approval_id=prepared.approval_id,
+            )
+        )
+        await asyncio.sleep(0)
+        # Neither a second rejection nor a live update can substitute for the list.
+        await transport.on_message(RejectedFrame("asset-1"))
+        await transport.on_message(DeviceInfoDocUpdate("asset-1", (panel,)))
+        await asyncio.sleep(0)
+        assert not confirmation.done()
+        assert not transport.send_calls
+        assert len(transport.inventory_requests) == 2  # Preflight and one repair.
+        if change == "mode":
+            panel = _panel("some", alarm_state="entry-delay")
+        elif change == "phase":
+            panel = _panel("all", alarm_state="none")
+        elif change == "alarm":
+            panel = _panel("all", alarm_state="burglar-alarm")
+        elif change == "expired":
+            now[0] += 61
+        elif change == "discovery":
+            await service.reconcile(None)
+        await transport.on_message(DeviceInfoDocList("asset-1", (panel,)))
+        if change == "after-list":
+            # Damage queued behind the reply makes it unusable before the
+            # waiting task resumes. Require another fresh read in that case.
+            await transport.on_message(RejectedFrame("asset-1"))
+        result = await asyncio.wait_for(confirmation, timeout=1)
+        expected = change in {"none", "after-list"}
+        assert result.confirmed is expected
+        assert len(transport.send_calls) == int(expected)
+        assert len(transport.inventory_requests) == (3 if change == "after-list" else 2)
+    finally:
+        await _stop(stop, task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [AlarmMode.DISARMED, AlarmMode.HOME])
+async def test_repaired_inventory_preserves_only_disarm_approval(target):
+    service, transport, stop, task = await _start_service((_panel("all"),))
+    try:
+        prepared = await service.prepare_mode("location-1")
+        await transport.on_message(RejectedFrame("asset-1"))
+        await transport.on_message(DeviceInfoDocList("asset-1", transport.documents))
+        result = await service.request_mode(
+            "location-1",
+            target,
+            expected_revision=prepared.location.revision,
+            approval_id=prepared.approval_id,
+        )
+        assert result.confirmed is (target is AlarmMode.DISARMED)
+        assert len(transport.send_calls) == int(target is AlarmMode.DISARMED)
+        assert len(transport.inventory_requests) == 2
+    finally:
+        await _stop(stop, task)
+
+
+@pytest.mark.asyncio
+async def test_disarm_can_request_a_list_when_automatic_repair_is_deferred():
+    service, transport, stop, task = await _start_service(
+        (_panel("all"),), monotonic_clock=lambda: 100.0
+    )
+    try:
+        await transport.on_message(RejectedFrame("asset-1"))
+        await transport.on_message(DeviceInfoDocList("asset-1", transport.documents))
+        prepared = await service.prepare_mode("location-1")
+        await transport.on_message(RejectedFrame("asset-1"))
+        assert len(transport.inventory_requests) == 2
+        result = await asyncio.wait_for(
+            service.request_mode(
+                "location-1",
+                AlarmMode.DISARMED,
+                expected_revision=prepared.location.revision,
+                approval_id=prepared.approval_id,
+            ),
+            timeout=1,
+        )
+        assert result.confirmed
+        assert len(transport.inventory_requests) == 3
+        assert len(transport.send_calls) == 1
+    finally:
+        await _stop(stop, task)
+
+
+@pytest.mark.asyncio
+async def test_pending_repair_cannot_extend_disarm_approval():
+    now = [100.0]
+    service, transport, stop, task = await _start_service(
+        (_panel("all"),), monotonic_clock=lambda: now[0]
+    )
+    try:
+        prepared = await service.prepare_mode("location-1")
+        await transport.on_message(RejectedFrame("asset-1"))
+        now[0] += 59.95
+        result = await asyncio.wait_for(
+            service.request_mode(
+                "location-1",
+                AlarmMode.DISARMED,
+                expected_revision=prepared.location.revision,
+                approval_id=prepared.approval_id,
+            ),
+            timeout=1,
+        )
+        assert result.code == "approval-expired"
+        await transport.on_message(DeviceInfoDocList("asset-1", transport.documents))
+        assert not transport.send_calls
+    finally:
+        await _stop(stop, task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [AlarmMode.HOME, AlarmMode.DISARMED])
+async def test_damaged_panel_retires_bypass_consent_instead_of_retargeting_it(target):
+    service, transport, stop, task = await _start_service((_panel("all"), _contact(faulted=True)))
+    try:
+        prepared = await service.prepare_mode("location-1")
+        args = dict(expected_revision=prepared.location.revision, approval_id=prepared.approval_id)
+        first = await service.request_mode("location-1", AlarmMode.HOME, **args)
+        assert first.status is AlarmCommandStatus.NEEDS_BYPASS
+        await transport.on_message(RejectedFrame("asset-1"))
+        await transport.on_message(DeviceInfoDocList("asset-1", transport.documents))
+        result = await service.request_mode(
+            "location-1",
+            target,
+            **args,
+            bypass_zids=first.bypass_ids if target is AlarmMode.HOME else (),
+        )
+        assert not result.confirmed
+        assert not transport.send_calls
+    finally:
+        await _stop(stop, task)

@@ -33,6 +33,7 @@ from halo_gtk.alarm.models import (
 from halo_gtk.alarm.policy import (
     asset_reason,
     authorization_reason,
+    matches_mode_confirmation,
     panel_reason,
     phase_allows_target,
 )
@@ -83,6 +84,12 @@ class _LocationRuntime:
     maintenance_task: asyncio.Task[None] | None = None
     repair_after: dict[str, float] = field(default_factory=dict)
     pending_repairs: set[str] = field(default_factory=set)
+    repair_reads: dict[str, asyncio.Event] = field(default_factory=dict)
+
+    def end_repairs(self) -> None:
+        for read in self.repair_reads.values():
+            read.set()
+        self.repair_reads.clear()
 
 
 @dataclass(slots=True)
@@ -280,6 +287,7 @@ class RingAlarmService:
         self._refresh_tasks.clear()
         transports: list[RingAlarmTransport] = []
         for runtime in self._runtimes.values():
+            runtime.end_repairs()
             if runtime.maintenance_task is not None:
                 runtime.maintenance_task.cancel()
                 tasks.append(runtime.maintenance_task)
@@ -503,6 +511,9 @@ class RingAlarmService:
             or asset.inventory is not AlarmInventoryStatus.COMPLETE
         ):
             return
+        repair = runtime.repair_reads.pop(message.asset_id, None)
+        if repair is not None:
+            repair.set()
         # Preflight can overlap a full inventory refresh awaiting other assets.
         for panel_only in (True, False):
             waiter = self._inventory_waiters.get((*key, panel_only))
@@ -676,6 +687,10 @@ class RingAlarmService:
                 approval.disarm_review if target is AlarmMode.DISARMED else approval.arm_review
             )
             if reviewed != location.mode_review(target):
+                if approval.target is target and matches_mode_confirmation(
+                    location, target, reviewed
+                ):
+                    return "state-too-old"
                 return "approval-stale"
             if approval.target is not None and approval.target is not target:
                 return "approval-stale"
@@ -786,6 +801,7 @@ class RingAlarmService:
         return expired
 
     async def _stop_runtime(self, runtime: _LocationRuntime) -> None:
+        runtime.end_repairs()
         if runtime.maintenance_task is not None:
             runtime.maintenance_task.cancel()
         refreshes = [
@@ -850,6 +866,7 @@ class RingAlarmService:
             runtime.phase = (
                 "authentication-required" if error.code == "authentication-required" else "offline"
             )
+            runtime.end_repairs()
             self._store.mark_location_stale(runtime.seed.location_id, runtime.epoch)
             self._fail_pending(runtime.seed.location_id)
             self._publish()
@@ -930,6 +947,7 @@ class RingAlarmService:
                 continue
             runtime.pending_repairs.discard(asset_id)
             runtime.repair_after[asset_id] = now + _REPAIR_INTERVAL
+            runtime.repair_reads.setdefault(asset_id, asyncio.Event())
             await runtime.transport.request_inventory(asset_id, epoch=epoch)
 
     async def _location_message(
@@ -952,7 +970,14 @@ class RingAlarmService:
             affected = {message.asset_id} if message.asset_id in trusted else trusted
             panel = previous.security_panel
             if panel is not None and panel.asset_id in affected:
-                self._approvals.pop(previous.location_id, None)
+                approval = self._approvals.get(previous.location_id)
+                if approval is not None:
+                    # Preflight is target-neutral. Never preserve arming or
+                    # convert a pending bypass confirmation into a Disarm.
+                    if approval.target in (None, AlarmMode.DISARMED):
+                        approval.target = AlarmMode.DISARMED
+                    else:
+                        self._approvals.pop(previous.location_id)
             for asset in previous.assets:
                 if asset.asset_id in affected and not asset.stale:
                     self._store.mark_asset_stale(
@@ -1102,6 +1127,46 @@ class RingAlarmService:
                 return
             await asyncio.sleep(min(self._poll_interval, remaining))
 
+    async def _renew_approved_panel(
+        self, location: AlarmLocationSnapshot, runtime: _LocationRuntime
+    ) -> str | None:
+        """Join the repair or make at most one explicit read before rechecking approval."""
+        location_id = location.location_id
+        approval = self._approvals[location_id]
+        remaining = self._approval_lifetime - (self._monotonic_clock() - approval.issued_at)
+        panel = location.security_panel
+        if panel is None:
+            return "panel-unavailable"
+        repair = runtime.repair_reads.get(panel.asset_id)
+        if panel.stale and repair is None and panel.asset_id not in runtime.pending_repairs:
+            return "state-stale"
+        try:
+            async with asyncio.timeout(min(remaining, self._refresh_timeout)):
+                if repair is not None and approval.target is AlarmMode.DISARMED:
+                    await repair.wait()
+                    current = self.snapshot.find_location(location_id)
+                    if (
+                        self._closed
+                        or self._runtimes.get(location_id) is not runtime
+                        or not runtime.transport.connected
+                        or current is None
+                    ):
+                        return "connection-unavailable"
+                    # Damage queued just after the reply can make it stale
+                    # before this task resumes. Never send on that report.
+                    if panel.asset_id not in runtime.pending_repairs:
+                        return None
+                    error = self._approval_error(current, AlarmMode.DISARMED, approval.token)
+                    if error != "state-too-old":
+                        return error
+                # A deferred automatic read need not delay a confirmed request.
+                refreshed = await self.refresh(location_id, force=True, panel_only=True)
+                if refreshed.status is not AlarmRefreshStatus.REFRESHED:
+                    return refreshed.code or "inventory-incomplete"
+                return None
+        except TimeoutError:
+            return "approval-expired" if remaining <= self._refresh_timeout else "refresh-timeout"
+
     async def _request_mode_locked(
         self,
         location_id: str,
@@ -1135,14 +1200,14 @@ class RingAlarmService:
             approval_id is not None
             and self._approval_error(location, target, approval_id) == "state-too-old"
         ):
-            refreshed = await self.refresh(location_id, force=True, panel_only=True)
+            error = await self._renew_approved_panel(location, runtime)
             location = self.snapshot.find_location(location_id)
-            if refreshed.status is not AlarmRefreshStatus.REFRESHED or location is None:
+            if error or location is None:
                 return self._command_result(
                     AlarmCommandStatus.UNAVAILABLE,
                     location_id,
                     target,
-                    code=refreshed.code or "inventory-incomplete",
+                    code=error or "location-unavailable",
                 )
         panel = location.security_panel
         if not location.can_set_mode or panel is None:

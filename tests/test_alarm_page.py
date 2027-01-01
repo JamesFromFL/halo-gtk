@@ -957,3 +957,61 @@ def test_unexpected_alarm_address_is_visible_and_recovery_clears_it(has_location
         )
     AlarmPage._render_snapshot(page, _snapshot(_location()))
     page._service_banner.set_revealed.assert_called_with(False)
+
+
+@pytest.mark.parametrize("change", ["none", "arm", "offline", "epoch", "phase"])
+def test_only_matching_prepared_disarm_can_reach_service_during_panel_repair(change):
+    from halo_gtk.alarm.provider import AlarmModePreparation
+
+    target = AlarmMode.HOME if change == "arm" else AlarmMode.DISARMED
+    reviewed = _location(mode=AlarmMode.AWAY)
+    panel = replace(
+        reviewed.security_panel,
+        stale=True,
+        phase=AlarmPhase.ENTRY_DELAY if change == "phase" else reviewed.phase,
+    )
+    hub = replace(
+        reviewed.assets[0],
+        stale=True,
+        inventory=AlarmInventoryStatus.STALE,
+        devices=(panel,),
+        connection=AlarmConnectionStatus.OFFLINE
+        if change == "offline"
+        else AlarmConnectionStatus.ONLINE,
+        epoch=1 if change == "epoch" else reviewed.assets[0].epoch,
+    )
+    current = replace(
+        reviewed,
+        mode=AlarmMode.UNKNOWN,
+        phase=AlarmPhase.UNKNOWN,
+        assets=(hub,),
+        can_set_mode=False,
+        command_unavailable_reason="state-stale",
+    )
+    client = _Client(_snapshot(current))
+    shown, submitted = [], []
+    page = SimpleNamespace(
+        _closed=False,
+        _view_active=True,
+        _alarm_client=client,
+        _command_nonce=1,
+        _selected_location_id="home",
+        _clear_command_pending=lambda: None,
+        _selected_location=lambda: current,
+        _approval_ids={},
+        refresh=lambda: None,
+        _snapshot=_snapshot(current),
+        _add_toast=lambda *_: None,
+        _present_mode_confirmation=lambda *args: shown.append(args),
+        _submit_mode=lambda *args: submitted.append(args),
+    )
+    AlarmPage._finish_prepare_mode(
+        page, client, "home", target, 1, _Future(AlarmModePreparation(reviewed, "approved"))
+    )
+    # Also cover a frame arriving after the confirmation was already shown.
+    page._approval_ids["home"] = "approved"
+    AlarmPage._on_mode_confirmed(
+        page, None, "confirm", client, "home", reviewed.mode_review(target), target, "approved"
+    )
+    assert bool(shown) is (change == "none")
+    assert bool(submitted) is (change == "none")

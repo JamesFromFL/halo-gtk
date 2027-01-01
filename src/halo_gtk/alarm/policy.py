@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from halo_gtk.alarm.models import (
     AlarmConnectionStatus,
     AlarmInventoryStatus,
+    AlarmLocationSnapshot,
     AlarmMode,
     AlarmPhase,
     AlarmSignal,
@@ -17,6 +20,31 @@ def phase_allows_target(phase: AlarmPhase, target: AlarmMode) -> bool:
     """Only Disarm can interrupt an entry or exit delay."""
     return phase is AlarmPhase.IDLE or (
         target is AlarmMode.DISARMED and phase in {AlarmPhase.ENTRY_DELAY, AlarmPhase.EXIT_DELAY}
+    )
+
+
+def matches_mode_confirmation(
+    location: AlarmLocationSnapshot, target: AlarmMode, review: tuple
+) -> bool:
+    """Allow an existing dialog to reach the service, never authorize a write."""
+    if location.can_set_mode:
+        return (
+            phase_allows_target(location.phase, target) and location.mode_review(target) == review
+        )
+    if target is not AlarmMode.DISARMED or location.command_unavailable_reason != "state-stale":
+        return False
+    panel = location.security_panel
+    hub = location.find_asset(panel.asset_id) if panel else None
+    # The location masks stale mode and phase. Retained panel fields can only
+    # tell us whether it is still worth waiting for a complete inventory.
+    return bool(
+        panel
+        and panel.stale
+        and hub
+        and hub.stale
+        and hub.connection is AlarmConnectionStatus.ONLINE
+        and phase_allows_target(panel.phase, target)
+        and replace(location, mode=panel.mode, phase=panel.phase).mode_review(target) == review
     )
 
 
