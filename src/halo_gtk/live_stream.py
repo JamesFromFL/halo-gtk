@@ -806,6 +806,10 @@ class LiveStreamView(Gtk.Box):
                 resources.sdk_stream = resources.device._webrtc_streams.get(resources.session_id)
                 if resources.sdk_stream is not None:
                     resources.renew_at = time.monotonic() + _RING_RENEW_INTERVAL
+            if hasattr(pc, "getStats"):
+                from halo_gtk.receive_video import monitor_video_rtt
+
+                self._spawn_resource_task(resources, monitor_video_rtt(pc), "Video RTT")
             started = True
             _log.debug(
                 "WebRTC stream initiated for %s (session %s)",

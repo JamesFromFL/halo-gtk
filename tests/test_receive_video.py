@@ -64,12 +64,13 @@ def test_missing_fragment_recovers_with_pli_and_gates_dependents(limit):
     assert jitter.add(packet(3, 100, b"\x7c\x45c"))[1] is None
     if limit == "time":
         now[0] = 0.101
-    assert jitter.add(packet(4, 200, b"\x61\x80p"))[1] is None
-    assert jitter.add(packet(5, 300, b"\x61\x80q"))[1] is None
+    # The default horizon accommodates a full 100 ms gap even at 60 fps.
+    for seq in range(4, 11):
+        assert jitter.add(packet(seq, seq * 100, b"\x61\x80p"))[1] is None
     assert jitter.snapshot()["recovery_requests"] == 1
     assert jitter.waiting_for_idr
-    assert jitter.add(packet(6, 400))[1].timestamp == 400
-    assert jitter.add(packet(7, 500, b"\x61\x80p"))[1].timestamp == 500
+    assert jitter.add(packet(11, 1100))[1].timestamp == 1100
+    assert jitter.add(packet(12, 1200, b"\x61\x80p"))[1].timestamp == 1200
     assert not jitter.waiting_for_idr
 
 
@@ -412,3 +413,43 @@ def test_receiver_hook_rejects_changed_private_contract(monkeypatch, boundary):
     before = RTCRtpReceiver.__init__
     assert not install_video_receiver_patch()
     assert RTCRtpReceiver.__init__ is before
+
+
+@pytest.mark.parametrize("fps", [30, 60])
+def test_eighty_ms_repair_survives_timestamp_progress_without_rtt_report(fps):
+    now = [0.0]
+    jitter = H264JitterBuffer(clock=lambda: now[0])
+    assert jitter.add(packet(1, 100))[1]
+    assert jitter.add(packet(3, 300, b"\x61\x80p"))[1] is None
+    for index in range(1, int(0.080 * fps) + 1):
+        now[0] = index / fps
+        jitter.add(packet(3 + index, 300 + 100 * index, b"\x61\x80p"))
+    now[0] = 0.080
+    pli, frame = jitter.add(packet(2, 200, b"\x61\x80p"))
+    assert not pli and frame is not None and frame.timestamp == 200
+    assert jitter.snapshot()["loss_events"] == 0
+
+
+@pytest.mark.parametrize(
+    ("rtt", "expected"), [(0.12, 0.18), (0.03, 0.1), (None, 0.1), (float("inf"), 0.1), (8.0, 0.25)]
+)
+async def test_connection_rtt_adapts_bounded_repair_time(rtt, expected):
+    from halo_gtk.receive_video import monitor_video_rtt
+
+    receiver = RTCRtpReceiver("video", SimpleNamespace(state="new"))
+    pc = SimpleNamespace(connectionState="connected", getReceivers=lambda: [receiver])
+
+    async def sample():
+        pc.connectionState = "closed"
+        return {"report": SimpleNamespace(type="remote-inbound-rtp", roundTripTime=rtt)}
+
+    pc.getStats = sample
+    await monitor_video_rtt(pc)
+    jitter = receiver._RTCRtpReceiver__jitter_buffer._h264
+    assert jitter.grace == pytest.approx(expected)
+    now = [0.0]
+    jitter.clock = lambda: now[0]
+    assert jitter.add(packet(1, 100))[1]
+    jitter.add(packet(3, 300, b"\x61\x80p"))
+    now[0] = 0.12
+    assert bool(jitter.add(packet(2, 200, b"\x61\x80p"))[1]) == (expected > 0.12)

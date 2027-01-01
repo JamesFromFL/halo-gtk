@@ -8,8 +8,10 @@ decoded media, playout timer or transport policy lives here.
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import inspect
+import math
 import time
 from collections import deque
 
@@ -21,7 +23,7 @@ from halo_gtk.sdk_compat import VALIDATED, Adapter, checked_adapter
 
 PACKET_CAPACITY = 512
 MAX_BUFFER_BYTES = 1024 * 1024  # payload plus aiortc's depayloaded copy
-MAX_PENDING_TIMESTAMPS = 3
+MAX_REORDER_GRACE_SECONDS = 0.250
 REORDER_GRACE_SECONDS = 0.100
 MAX_ASSEMBLY_SECONDS = 1.0
 PLI_RETRY_SECONDS = 1.0
@@ -245,8 +247,11 @@ class H264JitterBuffer:
             self._drop_oldest()
 
     def _window_exceeded(self):
+        # Leave a full repair interval even at 60 fps, including both
+        # the damaged picture and the one which revealed the gap.
+        horizon = 2 + math.ceil(60 * self.grace)
         return (
-            len({v[0].timestamp for v in self._packets.values()}) >= MAX_PENDING_TIMESTAMPS
+            len({v[0].timestamp for v in self._packets.values()}) >= horizon
             or max(self._packets) - self._next >= self.capacity
         )
 
@@ -410,6 +415,31 @@ class VideoJitterBuffer:
 
     def snapshot(self):
         return self._h264.snapshot() if self._kind == "video/h264" else None
+
+
+async def monitor_video_rtt(pc):
+    """Use the connection's available RTCP reports, without probing the network."""
+    while pc.connectionState != "closed":
+        reports = await pc.getStats()
+        samples = [
+            report.roundTripTime
+            for report in reports.values()
+            if report.type == "remote-inbound-rtp"
+            and type(getattr(report, "roundTripTime", None)) in (float, int)
+            and math.isfinite(report.roundTripTime)
+            and report.roundTripTime > 0
+        ]
+        # Receiving video alone may yield no RTT. Keep a 100 ms fallback,
+        # allowing 50% extra for jitter when a report is available.
+        grace = min(
+            MAX_REORDER_GRACE_SECONDS, max(REORDER_GRACE_SECONDS, 1.5 * max(samples, default=0))
+        )
+        for receiver in pc.getReceivers():
+            buffer = getattr(receiver, "_RTCRtpReceiver__jitter_buffer", None)
+            if isinstance(buffer, VideoJitterBuffer):
+                buffer._h264.grace = grace
+        if pc.connectionState != "closed":
+            await asyncio.sleep(5)
 
 
 @checked_adapter(Adapter.ASSEMBLY, "aiortc")

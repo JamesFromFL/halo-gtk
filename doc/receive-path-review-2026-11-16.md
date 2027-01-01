@@ -37,9 +37,11 @@ uses a complete IDR to recover after loss. The existing aiortc packet handler
 continues to own NACKs, RTX unwrapping, RTCP PLI transmission and timestamp
 mapping. Other video codecs retain the generic buffer; audio is unchanged.
 
-Limits are 512 packets, 1 MiB of payload plus depayloaded copies, a three-
-timestamp recovery horizon, 100 ms for an observed reorder gap and one second
-for an incomplete picture. Gap time starts when the gap is observed, so a
+Limits are 512 packets, 1 MiB of payload plus depayloaded copies, and one
+second for an incomplete picture. The reorder window starts at 100 ms. Halo
+samples available RTCP round trips every five seconds and allows 1.5 times
+the longest reported RTT, bounded to 100–250 ms. The timestamp limit scales
+with that interval at 60 fps, including two boundary pictures. Gap time starts when the gap is observed, so a
 large intact keyframe arriving over half a second remains acceptable. Recovery
 PLI signals are rate limited to one per second. Limits advance on packet
 arrival; idle sources allocate no additional timer or growing queue. Healthy
