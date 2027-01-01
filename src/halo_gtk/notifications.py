@@ -679,6 +679,13 @@ def _ring_notification_text(
     cfg = cfg or _config.load()
     kind = _event_kind(event)
     device_name = _event_device_name(event)
+    if kind in {"ding", "motion"}:
+        started = event_field(event, "now")
+        if type(started) in (float, int, str):
+            with suppress(TypeError, ValueError, OverflowError, OSError):
+                timestamp = float(started)
+                if 0 < timestamp <= time.time() - 60:
+                    device_name += time.strftime(" · %Y-%m-%d %H:%M", time.localtime(timestamp))
     body = _custom_notification_body(kind, cfg) or context.get("description")
 
     if kind == "ding":

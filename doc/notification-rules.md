@@ -24,7 +24,8 @@ before enrichment and again before delivery. Saving a snooze also withdraws
 camera banners it suppresses. Halo requests a text alert immediately. Optional
 images and summaries update that same banner while it is visible and allowed.
 If a missed privacy refresh expires the preview grant, only the basic alert
-remains. Updates sharing the same camera, event ID and kind are coalesced
+remains. Late camera alerts show their original local date and time when they
+are at least a minute old. Updates sharing the same camera, event ID and kind are coalesced
 for five minutes, up to 512 recent events per sign-in. Desktop notification
 service policies may further suppress
 alerts, so Halo is not a substitute for Ring's emergency notifications.

@@ -734,3 +734,21 @@ def test_blocking_desktop_show_runs_outside_command_lock_and_gtk(monkeypatch, ca
     finally:
         release.set()
         notifications.withdraw_camera_notifications()
+
+
+@pytest.mark.parametrize("kind", ["ding", "motion"])
+def test_late_camera_alerts_show_local_event_time_not_delivery_time(monkeypatch, kind):
+    from datetime import datetime
+
+    now = 1700000000
+    monkeypatch.setattr(notifications.time, "time", lambda: now)
+    event = dict(kind=kind, now=now - 21600, device_name="Camera")
+    stamp = datetime.fromtimestamp(event["now"]).strftime("%Y-%m-%d %H:%M")
+    title, body, _ = notifications._ring_notification_text(
+        event, {"description": "Visitor"}, DEFAULT_CFG
+    )
+    assert stamp in title
+    assert body == "Visitor"
+    for value in (now - 10, now + 90, None, "bad", float("nan"), float("inf"), 10**500):
+        title, _, _ = notifications._ring_notification_text(dict(event, now=value), {}, DEFAULT_CFG)
+        assert title.endswith("Camera")
