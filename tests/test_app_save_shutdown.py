@@ -19,7 +19,9 @@ def test_app_shutdown_drains_saves_before_stopping_ring_client(monkeypatch):
             Application=SimpleNamespace(do_shutdown=lambda _app: calls.append("application"))
         ),
     )
+    monkeypatch.setattr(app.GLib, "source_remove", lambda source: calls.append(source))
     instance = SimpleNamespace(
+        _termination_source=32,
         _quitting=False,
         _restore_thread=None,
         get_main_window=lambda: SimpleNamespace(
@@ -29,4 +31,25 @@ def test_app_shutdown_drains_saves_before_stopping_ring_client(monkeypatch):
     )
     app.RingApplication.do_shutdown(instance)
     assert instance._quitting
-    assert calls == ["save-cleanup", "streams", "client", "drain", "tray", "application"]
+    assert instance._termination_source == 0
+    assert calls == [32, "save-cleanup", "streams", "client", "drain", "tray", "application"]
+
+
+def test_sigterm_quits_through_application_shutdown(monkeypatch):
+    import signal
+
+    calls = []
+    instance = SimpleNamespace(_quitting=False, quit=lambda: calls.append("quit"))
+    monkeypatch.setattr(
+        app,
+        "_signal_add",
+        lambda priority, sig, callback: calls.append((priority, sig, callback)) or 32,
+    )
+    app.RingApplication._watch_termination(instance)
+    assert instance._termination_source == 32
+    priority, sig, callback = calls.pop()
+    assert (priority, sig) == (app.GLib.PRIORITY_DEFAULT, signal.SIGTERM)
+    assert callback() == app.GLib.SOURCE_REMOVE
+    assert instance._quitting
+    assert instance._termination_source == 0
+    assert calls == ["quit"]

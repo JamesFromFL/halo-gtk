@@ -529,6 +529,12 @@ new credentials. If clearing a saved sign-in fails, unlock the desktop keyring
 and select **Retry cleanup** in Settings. Automatic sign-in pauses until cleanup
 finishes.
 
+If the keyring is locked when Ring renews your sign-in, unlock it and keep
+Halo running. Halo retries saving the latest sign-in after two seconds, then
+at increasing intervals up to five minutes. Normal quit and SIGTERM give
+Halo a final chance to save. A forced shutdown can still require signing in
+again.
+
 If preferences become unreadable, Halo uses the last readable copy in memory.
 Halo warns once at startup, including in background mode. Without a known
 copy, only critical alarm alerts remain enabled. Settings writes pause

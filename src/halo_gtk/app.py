@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import signal
 import threading
 
 import gi
@@ -22,6 +23,11 @@ from halo_gtk import config as _config  # noqa: E402
 from halo_gtk.settings_window import SettingsWindow  # noqa: E402
 from halo_gtk.systray import SystemTray  # noqa: E402
 from halo_gtk.window import RingWindow  # noqa: E402
+
+try:
+    from gi.repository.GLibUnix import signal_add as _signal_add
+except ImportError:
+    _signal_add = GLib.unix_signal_add
 
 _log = logging.getLogger(__name__)
 
@@ -63,14 +69,25 @@ class RingApplication(Adw.Application):
         self._restore_retry_attempt = 0
         self._restore_retry_generation: int | None = None
         self._network_handler = 0
+        self._termination_source = 0
         self._setup_actions()
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
 
+    def _watch_termination(self) -> None:
+        def terminate():
+            self._termination_source = 0
+            self._quitting = True
+            self.quit()
+            return GLib.SOURCE_REMOVE
+
+        self._termination_source = _signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, terminate)
+
     def do_startup(self) -> None:
         Adw.Application.do_startup(self)
+        self._watch_termination()
         from halo_gtk.local_alarm_history import prune_expired_profiles
         from halo_gtk.media_paths import clean_stale_media
 
@@ -307,6 +324,9 @@ class RingApplication(Adw.Application):
         from halo_gtk.save_jobs import shutdown as shutdown_saves
 
         self._quitting = True
+        if self._termination_source:
+            GLib.source_remove(self._termination_source)
+            self._termination_source = 0
         if getattr(self, "_restore_retry_id", 0):
             self._cancel_restore_retry()
         if getattr(self, "_network_handler", 0):

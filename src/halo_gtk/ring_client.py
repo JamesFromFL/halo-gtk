@@ -292,6 +292,39 @@ def _prepare_ring(auth):
     return ring
 
 
+def _discard_rotation(client):
+    with _session_lock:
+        timer = getattr(client, "_rotation_retry", None)
+        if timer is not None:
+            timer.cancel()
+            client._rotation_retry = None
+        client._unsaved_rotation = None
+
+
+def _schedule_rotation_retry(client, generation, delay=2):
+    """Retry local storage only, serialized with newer rotations and logout."""
+
+    def retry():
+        with _session_lock:
+            if client._rotation_retry is not timer:
+                return
+            client._rotation_retry = None
+        try:
+            _flush_rotation(client, generation)
+        except SessionSupersededError:
+            return
+        except Exception:
+            _schedule_rotation_retry(client, generation, min(delay * 2, 300))
+
+    with _session_lock:
+        if client._unsaved_rotation is None or not _is_active_client_generation(client, generation):
+            return
+        timer = threading.Timer(delay, _credential_worker.submit, args=(retry,))
+        timer.daemon = True
+        client._rotation_retry = timer
+        timer.start()
+
+
 def _flush_rotation(client, generation):
     if not _is_active_client_generation(client, generation):
         raise SessionSupersededError("Ring session was superseded")
@@ -305,13 +338,21 @@ def _save_token_for_client(client: RingClient, generation: int, token: dict) -> 
     def persist():
         # This worker serializes all keyring access. A newer rotation replaces
         # any pending write, never the other way around.
-        client._unsaved_rotation = dict(token)
-        try:
-            _flush_rotation(client, generation)
-        except SessionSupersededError:
-            raise
-        except Exception:
-            _flush_rotation(client, generation)
+        with _session_lock:
+            if not _is_active_client_generation(client, generation):
+                raise SessionSupersededError("Ring session was superseded")
+            _discard_rotation(client)
+            client._unsaved_rotation = dict(token)
+        for attempt in range(2):
+            try:
+                _flush_rotation(client, generation)
+                return
+            except SessionSupersededError:
+                raise
+            except Exception:
+                if attempt:
+                    _schedule_rotation_retry(client, generation)
+                    raise
 
     write = _credential_worker.submit(persist)
     writes = _REFRESH_WRITES.get()
@@ -715,6 +756,7 @@ class RingClient:
         self._token_updater = token_updater or _save_token
         self._pending_auth_token: dict | None = None
         self._unsaved_rotation: dict | None = None
+        self._rotation_retry: threading.Timer | None = None
         self._history_profile: str | None = None
         self._history_username: str | None = None
         self._local_alarm_history = None
@@ -1008,6 +1050,7 @@ class RingClient:
         if not _is_active_client_generation(self, generation):
             return
         self._authenticated = False
+        _discard_rotation(self)
         self.camera_privacy.invalidate()
         self._stop_event.set()
         self._signal_alarm_stop()
@@ -2644,6 +2687,7 @@ class RingClient:
         """Stop the listener, close the ring auth session, shut down the loop."""
         with self._loop_lock:
             self._stopped = True
+        _discard_rotation(self)
         self.recent_activity.clear()
         self.camera_privacy.invalidate()
         privacy_future = self._privacy_future

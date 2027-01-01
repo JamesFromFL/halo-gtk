@@ -304,3 +304,83 @@ def test_background_restore_failure_raises_one_notice_and_marks_tray(signed_out)
     harness._show_restore_error()
     harness.send_notification.assert_called_once()
     assert harness._tray.set_attention.call_args.args[0]
+
+
+@pytest.fixture
+def failed_rotation(signed_out, monkeypatch):
+    client = rc.RingClient()
+    client._published_generation = 0
+    monkeypatch.setattr(rc, "_client", client)
+    timers = []
+    monkeypatch.setattr(threading.Timer, "start", lambda timer: timers.append(timer))
+    save = Mock(side_effect=OSError("locked"))
+    monkeypatch.setattr(rc, "_save_token", save)
+    with pytest.raises(OSError):
+        rc._save_token_for_client(client, 0, {"value": "first"})
+    return client, save, timers
+
+
+def _fire_rotation_timer(timer):
+    # Simulate a callback that has already started, even after cancellation.
+    timer.function(*timer.args, **timer.kwargs)
+    rc._credential_worker.submit(lambda: None).result(timeout=2)
+
+
+def test_rotation_recovers_while_running_with_bounded_backoff(failed_rotation):
+    client, save, timers = failed_rotation
+    delays = (2, 4, 8, 16, 32, 64, 128, 256, 300, 300)
+    for index, delay in enumerate(delays):
+        assert len(timers) == 1
+        timer = timers.pop()
+        assert timer.interval == delay
+        assert timer.daemon
+        before = save.call_count
+        if index == len(delays) - 1:
+            save.side_effect = None
+        _fire_rotation_timer(timer)
+        assert save.call_count == before + 1
+        assert save.call_args.args == ({"value": "first"},)
+    assert timers == []
+    assert client._unsaved_rotation is None
+
+
+def test_new_rotation_supersedes_pending_retry(failed_rotation):
+    client, save, timers = failed_rotation
+    first = timers.pop()
+    with pytest.raises(OSError):
+        rc._save_token_for_client(client, 0, {"value": "second"})
+    assert first.finished.is_set()
+    save.side_effect = None
+    _fire_rotation_timer(first)
+    assert save.call_count == 4
+    _fire_rotation_timer(timers.pop())
+    assert save.call_count == 5
+    assert save.call_args.args == ({"value": "second"},)
+    assert client._unsaved_rotation is None
+
+
+@pytest.mark.parametrize("retire", ["logout", "generation", "shutdown", "revoked"])
+def test_retired_rotation_cannot_write_again(failed_rotation, retire, monkeypatch):
+    client, save, timers = failed_rotation
+    timer = timers.pop()
+    if retire == "generation":
+        monkeypatch.setattr(rc, "_active_client_generation", 1)
+    elif retire == "logout":
+        assert rc.logout_client(expected_client=client)
+    elif retire == "revoked":
+        from gi.repository import GLib
+
+        monkeypatch.setattr(GLib, "idle_add", Mock())
+        monkeypatch.setattr(rc, "is_ring_grant_rejected", lambda _: True)
+        client._authenticated = True
+        client._ring = Mock()
+        client._on_refresh_failure(RuntimeError())
+    else:
+        rc.shutdown_client()
+    if retire != "generation":
+        assert timer.finished.is_set()
+        assert client._unsaved_rotation is None
+    save.reset_mock()
+    _fire_rotation_timer(timer)
+    save.assert_not_called()
+    assert timers == []
