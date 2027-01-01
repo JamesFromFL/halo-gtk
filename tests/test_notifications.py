@@ -593,6 +593,7 @@ def test_notification_text_first_and_late_details_only_on_the_original_banner(
     from gi.repository import GLib, Notify
 
     client, device, event, _ = camera_event
+    event.device_name = "East & West"
     target = notifications.camera_notification_target(event, client, 7)
     cfg = dict(DEFAULT_CFG)
     work = queue.Queue()
@@ -610,6 +611,7 @@ def test_notification_text_first_and_late_details_only_on_the_original_banner(
     try:
         notifications.send_ring_notification(event, target)
         handle.show.assert_called_once()
+        assert new.call_args.args[0].startswith("Motion detected: East & West")
         assert new.call_args.args[1] == ""
 
         def enrich(*args, **kwargs):
@@ -626,6 +628,7 @@ def test_notification_text_first_and_late_details_only_on_the_original_banner(
         new.assert_called_once()
         if retire == "visible":
             assert handle.show.call_count == 2
+            assert handle.update.call_args.args[0] == new.call_args.args[0]
             assert handle.update.call_args.args[1] == "A visitor"
         else:
             handle.update.assert_not_called()
@@ -754,13 +757,13 @@ def test_late_camera_alerts_show_local_event_time_not_delivery_time(monkeypatch,
         assert title.endswith("Camera")
 
 
-def test_camera_notification_treats_descriptions_and_names_as_literal_text():
+def test_camera_notification_escapes_only_the_body():
     title, body, _ = notifications._ring_notification_text(
-        {"kind": "motion", "device_name": "<b>Gate</b>"},
+        {"kind": "ding", "device_name": "<b>Gate</b> & Porch"},
         {"description": "It's <a>here</a> & there"},
         DEFAULT_CFG,
     )
-    assert "&lt;b&gt;Gate&lt;/b&gt;" in title
+    assert title == "Doorbell: <b>Gate</b> & Porch"
     assert body == "It's &lt;a&gt;here&lt;/a&gt; &amp; there"
 
 

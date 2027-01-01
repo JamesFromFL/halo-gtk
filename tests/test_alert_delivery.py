@@ -246,7 +246,7 @@ def test_push_registration_clear_cannot_remove_newer_credentials(client, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_receiver_skips_notifications_without_a_ding_and_keeps_listening():
+async def test_receiver_skips_unknown_categories_and_keeps_listening():
     from halo_gtk import fcm_compat
 
     auth = SimpleNamespace(get_device_model=lambda: "synthetic")
@@ -254,13 +254,44 @@ async def test_receiver_skips_notifications_without_a_ding_and_keeps_listening()
     fcm_compat.guard_event_parser(listener)
     received = []
     listener.add_notification_callback(received.append)
-    base = {"android_config": '{"category":"motion"}', "data": '{"device":{"id":42},"event":{}}'}
+    base = {
+        "android_config": '{"category":"unrecognized"}',
+        "data": '{"device":{"id":42},"event":{}}',
+    }
     for _ in range(3):
         listener._on_notification({"data": base}, "")
     assert not received
     valid = dict(
         base,
+        android_config='{"category":"motion"}',
         data='{"device":{"id":42},"event":{"ding":{"id":"8","created_at":"2025-02-01T00:00:00Z","subtype":"motion"}}}',
     )
     listener._on_notification({"data": valid}, "")
     assert len(received) == 1 and received[0].id == 8
+
+
+def test_camera_push_without_recording_id_reaches_gtk_without_collapsing_presses(
+    client, monkeypatch
+):
+    from halo_gtk import fcm_compat, notifications
+
+    listener = ring_doorbell.RingEventListener(
+        SimpleNamespace(auth=SimpleNamespace(get_device_model=lambda: "fixture"))
+    )
+    assert fcm_compat.guard_event_parser(listener)
+    listener.add_notification_callback(lambda event: client._on_listener_event(3, 0, event))
+    alerts = []
+    monkeypatch.setattr(GLib, "idle_add", lambda cb, *args: cb(*args))
+    monkeypatch.setattr(notifications, "send_ring_notification", lambda e, t: alerts.append(t))
+    payload = {
+        "data": {
+            "android_config": '{"category":"com.ring.pn.live-event.ding"}',
+            "data": '{"device":{"id":7},"event":{}}',
+        }
+    }
+    listener._on_notification(payload, "one")
+    listener._on_notification(payload, "two")
+    client._retire_event_listener_revision()
+    listener._on_notification(payload, "retired")
+    assert [(t.kind, t.device_id, t.event_id) for t in alerts] == [("ding", 7, None)] * 2
+    assert all(t.preview_lease is None for t in alerts)

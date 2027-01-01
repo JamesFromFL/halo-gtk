@@ -205,15 +205,22 @@ environment and checkout revision. A branch switch or new edits prevent
 automatic revision recovery. This development profile has no persistent
 rollback history. Use managed releases for that.
 
+Running Halo can generate Python bytecode in the checkout environment.
+Those cache files alone no longer cause a backup on each reinstall. If
+the installer cannot verify an older or edited environment, it keeps the
+backup and prints its location.
+
 To remove its desktop integration:
 
 ```sh
 ./scripts/uninstall.sh
 ```
 
-Removal checks that this checkout owns the launcher and menu entry and
-stops if another checkout or an edit changed them. It removes matching
-launcher, desktop, icon, autostart and settings schema files. It preserves the checkout, `.venv`, Ring session, settings,
+Removal checks that the launcher runs this checkout and the menu entry
+points to that launcher. It skips missing files and accepts changes to menu
+labels and icons. If either command points elsewhere, removal stops. It
+removes matching launcher, desktop, icon, autostart and settings schema
+files. It preserves the checkout, `.venv`, Ring session, settings,
 cache, logs, Favorites, local history, and saved media. It is not a data-erasure
 command.
 
@@ -362,6 +369,10 @@ when these checks are working. Short events can be missed and alerts may
 arrive late. Check **Activity** for gaps. The checks stop automatically when
 instant alerts reconnect. If both routes fail, Halo shows an offline warning.
 **Settings → Account** lists camera alerts and Ring Alarm separately.
+
+For recognized motion and doorbell alerts, Halo uses the arrival time if
+Ring omits the event time. An alert can arrive without a recording ID.
+In that case, Halo cannot select a specific recording for you.
 
 Select **Refresh Activity** or press **F5** in Activity for the latest events
 with the current filters. A failed initial load offers **Retry**.

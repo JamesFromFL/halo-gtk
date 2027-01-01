@@ -1127,3 +1127,59 @@ def test_interrupted_automatic_cleanup_preserves_later_user_changes(
     with manager.lock():
         manager.recover()
     assert not manager.cleanup.exists() and user_file.read_text() == "retain"
+
+
+def test_checkout_reinstalls_discard_only_generated_bytecode(tmp_path):
+    import py_compile
+
+    checkout = tmp_path / "checkout"
+    for version in range(3):
+        stage_dir = checkout / f".halo-install.phase00{version}"
+        candidate = stage_dir / "candidate"
+        package = candidate / "lib" / "fixture"
+        package.mkdir(parents=True)
+        (candidate / "pyvenv.cfg").write_text("installer")
+        (package / "module.py").write_text(f"VERSION = {version}\n")
+        if version:
+            py_compile.compile(str(package / "module.py"), doraise=True)
+        managed.checkout_swap(checkout, stage_dir)
+        managed.clean_stages(checkout, checkout=True, finished=stage_dir)
+        assert not list(checkout.glob(".halo-install.*"))
+        # A run can create a new directory or replace an existing .pyc file.
+        live_module = checkout / ".venv/lib/fixture/module.py"
+        assert Path(py_compile.compile(str(live_module), doraise=True)).is_file()
+
+
+@pytest.mark.parametrize("edit", ["source", "notes", "link", "directory-mode", "managed"])
+def test_checkout_cache_exception_does_not_hide_edits(tmp_path, edit):
+    root = tmp_path / "tree"
+    package = root / "lib/fixture"
+    package.mkdir(parents=True)
+    module = package / "module.py"
+    module.write_text("initial")
+    purpose = "activated" if edit == "managed" else "environment"
+    managed.mark_tree(root, purpose)
+    cache = package / "__pycache__"
+    cache.mkdir()
+    (cache / "module.pyc").write_bytes(b"generated")
+    if edit == "source":
+        module.write_text("changed")
+    elif edit == "notes":
+        (cache / "notes").write_text("keep")
+    elif edit == "link":
+        (cache / "link.pyc").symlink_to(module)
+    elif edit == "directory-mode":
+        package.chmod(package.stat().st_mode ^ 0o040)
+    assert not managed._unchanged(root, purpose)
+
+
+def test_unchanged_checkout_still_accepts_original_environment_stamp(tmp_path):
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib/module.py").write_text("original")
+    managed.json_write(
+        tmp_path / managed._RECEIPT,
+        {"created": time.time(), "purpose": "environment", "stamp": managed._tree_stamp(tmp_path)},
+    )
+    assert managed._unchanged(tmp_path, "environment")
+    (tmp_path / "lib/module.py").write_text("edit")
+    assert not managed._unchanged(tmp_path, "environment")

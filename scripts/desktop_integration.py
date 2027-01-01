@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import configparser
 import importlib.util
 import os
 import re
 import shlex
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -133,22 +135,26 @@ def stop_app(executable: str) -> None:
         time.sleep(0.25)
 
 
-def _launcher(executable: str) -> str:
-    return "#!/usr/bin/env bash\nexec " + shlex.quote(executable) + ' "$@"\n'
+def _launcher_command(executable: str) -> str:
+    return "exec " + shlex.quote(executable) + ' "$@"'
 
 
 def install_launcher(path: Path, executable: str) -> None:
-    _write_atomic(path, _launcher(executable), 0o755)
+    _write_atomic(path, f"#!/usr/bin/env bash\n{_launcher_command(executable)}\n", 0o755)
 
 
-def _desktop(source: Path, launcher: str) -> str:
+def _desktop_command(launcher: str) -> str:
     module_path = Path(__file__).resolve().parents[1] / "src/halo_gtk/desktop_entry.py"
     spec = importlib.util.spec_from_file_location("halo_desktop_entry", module_path)
     if spec is None or spec.loader is None:
         raise RuntimeError("Desktop Entry escaping helper is unavailable")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    command = module.quote_exec_argument(launcher)
+    return module.quote_exec_argument(launcher)
+
+
+def _desktop(source: Path, launcher: str) -> str:
+    command = _desktop_command(launcher)
     return (
         "\n".join(
             f"Exec={command}" if line.startswith("Exec=") else line
@@ -162,23 +168,45 @@ def install_desktop(path: Path, source: Path, launcher: str) -> None:
     _write_atomic(path, _desktop(source, launcher), 0o644)
 
 
-def require_owned_checkout(launcher: Path, desktop: Path, source: Path) -> None:
-    executable = source.parents[1] / ".venv/bin/halo-gtk"
-    expected = {
-        launcher: _launcher(str(executable)),
-        desktop: _desktop(source, str(launcher)),
-    }
-    for path, contents in expected.items():
-        if path == desktop and not os.path.lexists(path):
+def _owns_launcher(contents: str, executable: Path) -> bool:
+    commands = [
+        line.strip()
+        for line in contents.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    return commands == [_launcher_command(str(executable))]
+
+
+def _owns_menu(contents: str, launcher: Path) -> bool:
+    # Menu labels and icons may have changed since installation. Only the
+    # primary entry can identify our launcher, never a secondary action.
+    menu = configparser.ConfigParser(interpolation=None, delimiters=("=",))
+    menu.optionxform = str
+    try:
+        menu.read_string(contents)
+    except configparser.Error:
+        return False
+    command = menu.get("Desktop Entry", "Exec", fallback=None)
+    return not menu.defaults() and command == _desktop_command(str(launcher))
+
+
+def require_owned_checkout(launcher: Path, desktop: Path, executable: Path) -> None:
+    for path, check, target in (
+        (launcher, _owns_launcher, executable),
+        (desktop, _owns_menu, launcher),
+    ):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
             continue
         if (
-            path.is_symlink()
-            or not path.is_file()
-            or path.stat().st_uid != os.getuid()
-            or path.stat().st_size != len(contents.encode())
-            or path.read_bytes() != contents.encode()
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == os.getuid()
+            and info.st_size <= 256 * 1024
+            and check(path.read_text(encoding="utf-8", errors="surrogateescape"), target)
         ):
-            raise SystemExit(f"Preserving unrecognized desktop integration. Check {path}.")
+            continue
+        raise SystemExit(f"Preserving unrecognized desktop integration. Check {path}.")
 
 
 def main() -> None:
@@ -192,7 +220,7 @@ def main() -> None:
         stop_app(str(args.path))
     elif args.action == "check-owner":
         if args.target is None or args.source is None:
-            parser.error("check-owner requires a launcher, desktop and template")
+            parser.error("check-owner requires a launcher, desktop and executable")
         require_owned_checkout(args.path, Path(args.target), args.source)
     elif args.action == "launcher":
         if args.target is None:

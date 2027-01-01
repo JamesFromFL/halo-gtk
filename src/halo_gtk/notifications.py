@@ -681,7 +681,8 @@ def _ring_notification_text(
     context = context or {}
     cfg = cfg or _config.load()
     kind = _event_kind(event)
-    device_name = escape(_event_device_name(event), quote=False)
+    # libnotify treats the summary as plain text and the body as markup.
+    device_name = _event_device_name(event)
     if kind in {"ding", "motion"}:
         started = event_field(event, "now")
         if type(started) in (float, int, str):

@@ -427,3 +427,73 @@ def test_checkout_cleanup_preserves_unknown_previous_environment(tmp_path):
         assert (current / "pyvenv.cfg").read_text() == str(index)
         assert stage.exists() == (index == 0)
     assert (checkout / ".halo-install.phase000/candidate/keep").read_text() == "local data"
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "new-template",
+        "launcher-comment",
+        "missing-launcher",
+        "both-missing",
+        "wrong-menu",
+        "duplicate-command",
+        "action-only",
+        "other-launcher",
+        "dangling-launcher",
+    ],
+)
+def test_checkout_uninstall_checks_the_installed_commands(tmp_path, scenario):
+    from halo_gtk.desktop_entry import quote_exec_argument
+
+    checkout = tmp_path / "checkout folder"
+    home = tmp_path / "home % $"
+    shutil.copytree(REPO_ROOT / "scripts", checkout / "scripts")
+    helper = checkout / "src/halo_gtk/desktop_entry.py"
+    helper.parent.mkdir(parents=True)
+    shutil.copyfile(REPO_ROOT / "src/halo_gtk/desktop_entry.py", helper)
+    launcher = home / ".local/bin/halo-gtk"
+    menu = home / "data/applications/io.github.JamesFromFL.HaloGtk.desktop"
+    template = checkout / "data" / menu.name
+    for path in (launcher, menu, template):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    template.write_text("[Desktop Entry]\nName=Halo\nExec=halo-gtk\n")
+    command = f"Exec={quote_exec_argument(str(launcher))}\n"
+    launcher.write_text(
+        "#!/usr/bin/env bash\nexec " + shlex.quote(str(checkout / ".venv/bin/halo-gtk")) + ' "$@"\n'
+    )
+    menu.write_text("[Desktop Entry]\nName=Halo\n" + command)
+    if scenario == "new-template":
+        template.write_text("[Desktop Entry]\nName=New Title\nExec=halo-gtk\n")
+    elif scenario == "launcher-comment":
+        launcher.write_text(launcher.read_text() + "# Older launcher\n")
+    elif scenario in {"missing-launcher", "both-missing", "wrong-menu"}:
+        launcher.unlink()
+        if scenario == "both-missing":
+            menu.unlink()
+        elif scenario == "wrong-menu":
+            menu.write_text("[Desktop Entry]\nName=Halo\nExec=/other\n")
+    elif scenario == "duplicate-command":
+        menu.write_text(menu.read_text() + "Exec=/other\n")
+    elif scenario == "action-only":
+        menu.write_text("[Desktop Entry]\nExec=/other\n[Desktop Action Special]\n" + command)
+    elif scenario == "other-launcher":
+        launcher.write_text("exec /other\n" + launcher.read_text())
+    elif scenario == "dangling-launcher":
+        launcher.unlink()
+        launcher.symlink_to(tmp_path / "missing")
+
+    result = subprocess.run(
+        [checkout / "scripts/uninstall.sh"],
+        env={**os.environ, "HOME": str(home), "XDG_DATA_HOME": str(home / "data")},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if scenario in {"new-template", "launcher-comment", "missing-launcher", "both-missing"}:
+        assert result.returncode == 0, result.stderr
+        assert not launcher.exists() and not menu.exists()
+    else:
+        assert result.returncode and "preserv" in result.stderr.lower()
+        assert menu.is_file()
+        assert os.path.lexists(launcher) == (scenario != "wrong-menu")

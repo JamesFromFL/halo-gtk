@@ -43,7 +43,7 @@ main() {
   fi
 
   python3 -I "$REPO_ROOT/scripts/desktop_integration.py" check-owner \
-    "$BIN_DIR/$APP_NAME" "$DESKTOP_DIR/$APP_ID.desktop" "$REPO_ROOT/data/$APP_ID.desktop"
+    "$BIN_DIR/$APP_NAME" "$DESKTOP_DIR/$APP_ID.desktop" "$REPO_ROOT/.venv/bin/$APP_NAME"
 
   log "Removing launcher"
   rm -f "$BIN_DIR/$APP_NAME"

@@ -1,10 +1,14 @@
-"""Web Push header compatibility for the locked firebase-messaging receiver."""
+"""Web Push headers and Ring event compatibility for the locked receivers."""
 
 from __future__ import annotations
 
 import base64
 import inspect
+import json
 import logging
+import re
+import time
+from datetime import UTC, datetime
 from functools import wraps
 
 from halo_gtk.sdk_compat import Adapter, checked_adapter
@@ -102,22 +106,107 @@ def install_fcm_header_compatibility() -> bool:
     return True
 
 
+def _alert_time(value):
+    if isinstance(value, str):
+        try:
+            created = datetime.fromisoformat(value)
+            if created.tzinfo is not None:
+                return created.timestamp()
+            return created.replace(tzinfo=UTC).timestamp()
+        except (OverflowError, ValueError, OSError):
+            pass
+    return time.time()
+
+
+def _camera_push(kind, payload, *, legacy):
+    from ring_doorbell import RingEvent
+    from ring_doorbell.const import DEFAULT_LISTEN_EVENT_EXPIRES_IN
+
+    from halo_gtk.ring_events import _positive_id
+
+    if legacy:
+        ding = payload["ding"]
+        device_id = _positive_id(ding.get("doorbot_id"))
+        name, model = ding.get("device_name"), ding.get("device_kind")
+        subtype = payload.get("subtype")
+    else:
+        device = payload["device"]
+        device_id = _positive_id(device.get("id"))
+        name, model = device.get("name"), device.get("kind")
+        event = payload.get("event")
+        ding = event.get("ding") if isinstance(event, dict) else None
+        if not isinstance(ding, dict):
+            ding = {}
+        subtype = ding.get("subtype")
+    if device_id is None:
+        return None
+    # An absent recording ID still permits an alert. A made-up ID would
+    # merge unrelated presses or select the wrong recording in Activity.
+    return RingEvent(
+        id=_positive_id(ding.get("id")),
+        doorbot_id=device_id,
+        device_name=name if isinstance(name, str) else "Ring device",
+        device_kind=model if isinstance(model, str) else "",
+        kind=kind,
+        state=subtype if isinstance(subtype, str) and subtype else "unknown",
+        now=_alert_time(ding.get("created_at")),
+        expires_in=DEFAULT_LISTEN_EVENT_EXPIRES_IN,
+    )
+
+
 @checked_adapter(Adapter.PUSH_EVENTS, "ring-doorbell")
 def guard_event_parser(listener):
-    """Isolate unrecognised payloads without swallowing application callback errors."""
-    parse = getattr(listener, "_get_ring_event", None)
-    if not callable(parse) or inspect.iscoroutinefunction(parse):
-        return False
-    if getattr(parse, "_halo_guarded", False):
-        return True
-    inspect.signature(parse).bind({})
+    """Guard both JSON envelopes before the SDK dispatches a notification."""
+    from ring_doorbell.const import (
+        PUSH_ACTION_INTERCOM_UNLOCK,
+        PUSH_NOTIFICATION_INTERCOM,
+        PUSH_NOTIFICATION_KINDS,
+    )
 
-    @wraps(parse)
-    def guarded(data):
-        if not isinstance(data, dict):
-            return None
+    from halo_gtk.ring_events import normalized_event_kind
+
+    notify = getattr(listener, "_on_notification", None)
+    if getattr(notify, "_halo_guarded", False):
+        return True
+    if not isinstance(getattr(listener, "_callbacks", None), dict):
+        return False
+    for name, args in (
+        ("_on_notification", ({}, "", None)),
+        ("_get_ring_event", ({},)),
+        ("_get_legacy_ring_event", ({},)),
+        ("_check_is_update", (None,)),
+    ):
+        method = getattr(listener, name, None)
+        if not callable(method) or inspect.iscoroutinefunction(method):
+            return False
         try:
-            return parse(data)
+            inspect.signature(method).bind(*args)
+        except (TypeError, ValueError):
+            return False
+
+    next_warning = 0.0
+
+    @wraps(notify)
+    def guarded(notification, persistent_id, obj=None):
+        nonlocal next_warning
+        category = event = None
+        try:
+            data = notification["data"]
+            legacy = "gcmData" in data
+            header = json.loads(data["gcmData" if legacy else "android_config"])
+            category = header.get("action" if legacy else "category")
+            if not isinstance(category, str):
+                raise ValueError("Missing push category")
+            kind = normalized_event_kind(category)
+            if kind in ("ding", "motion") and category.casefold() != PUSH_NOTIFICATION_INTERCOM:
+                payload = header if legacy else json.loads(data["data"])
+                event = _camera_push(kind, payload, legacy=legacy)
+            elif legacy and category == PUSH_ACTION_INTERCOM_UNLOCK and "ding" not in header:
+                event = listener._get_legacy_ring_event(header)
+            elif not legacy and category in PUSH_NOTIFICATION_KINDS and data.get("data"):
+                event = listener._get_ring_event(data)
+            if event is not None:
+                listener._check_is_update(event)
         except (
             KeyError,
             IndexError,
@@ -126,10 +215,25 @@ def guard_event_parser(listener):
             AttributeError,
             OverflowError,
             OSError,
+            RecursionError,
         ):
-            _log.debug("Skipped a push message without a usable camera event")
-            return None
+            event = None
+        if event is None:
+            now = time.monotonic()
+            if now >= next_warning:
+                next_warning = now + 60
+                if not isinstance(category, str) or not re.fullmatch(
+                    r"com\.ring\.(?:pn|push)\.[a-zA-Z0-9._-]{1,80}", category
+                ):
+                    category = "unknown"
+                _log.warning("Skipped an unusable Ring push (category=%s)", category)
+            return
+
+        # Match the pinned receiver's update and subscription order, without
+        # logging the envelope or treating callback failures as bad input.
+        for callback in listener._callbacks.values():
+            callback(event)
 
     guarded._halo_guarded = True
-    listener._get_ring_event = guarded
+    listener._on_notification = guarded
     return True

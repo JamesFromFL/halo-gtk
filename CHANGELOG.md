@@ -124,6 +124,12 @@ the remaining hardware checks.
   compatibility contracts.
 
 ### Fixed
+- Keep doorbell and motion alerts when Ring omits event details. An
+  unreadable push no longer interrupts delivery of the next alert.
+  Camera names with ampersands display correctly in notification titles.
+- Checkout reinstalls ignore generated Python bytecode when checking for
+  local edits. Uninstall recognizes an older menu template and handles
+  an already removed launcher.
 - Recover interrupted Favorites saves and local imports on drives without
   hard links. If Halo cannot verify the destination, it keeps that file
   and saves the recovered clip under a separate name.

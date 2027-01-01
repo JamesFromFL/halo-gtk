@@ -152,7 +152,7 @@ def json_read(path: Path):
 _RECEIPT = ".halo-cleanup.json"
 
 
-def _tree_stamp(root: Path) -> str:
+def _tree_stamp(root: Path, *, checkout_env: bool = False) -> str:
     """Notice replacements and edits without following environment symlinks."""
     safe_directory(root, create=False)
     info = root.lstat()
@@ -175,6 +175,17 @@ def _tree_stamp(root: Path) -> str:
                 )
             ):
                 raise InstallError("Unexpected entry in installer tree")
+            if checkout_env:
+                # Still walk cache directories to notice unrelated files or links.
+                if stat.S_ISDIR(info.st_mode) and name == "__pycache__":
+                    continue
+                if (
+                    path.parent.name == "__pycache__"
+                    and name.endswith(".pyc")
+                    and stat.S_ISREG(info.st_mode)
+                    and info.st_nlink == 1
+                ):
+                    continue
             # uv can hard-link dependency files to its cache. Adding another
             # release changes their ctime, but leaves their contents untouched.
             stamp = info.st_ctime_ns
@@ -190,6 +201,10 @@ def _tree_stamp(root: Path) -> str:
                 info.st_mtime_ns,
                 stamp,
             )
+            if checkout_env and stat.S_ISDIR(info.st_mode):
+                # Creating a cache also changes its parent's size and times.
+                # Keep directory identity and mode. Entries are checked individually.
+                details = details[:4]
             checksum.update(json.dumps(details).encode())
     return checksum.hexdigest()
 
@@ -205,7 +220,7 @@ def mark_tree(path: Path, purpose: str) -> None:
             path / _RECEIPT,
             {
                 "purpose": purpose,
-                "stamp": _tree_stamp(path),
+                "stamp": _tree_stamp(path, checkout_env=purpose == "environment"),
                 "created": time.time(),
             },
         )
@@ -221,7 +236,11 @@ def _unchanged(path: Path, purpose: str, *, min_age=0) -> bool:
             and receipt.get("purpose") == purpose
             and type(receipt.get("created")) in (int, float)
             and time.time() - receipt["created"] >= min_age
-            and receipt.get("stamp") == _tree_stamp(path)
+            and (
+                receipt["stamp"] == _tree_stamp(path, checkout_env=purpose == "environment")
+                # An older checkout receipt covered the entire environment.
+                or (purpose == "environment" and receipt["stamp"] == _tree_stamp(path))
+            )
         )
     except (OSError, InstallError, OverflowError, RecursionError):
         return False
