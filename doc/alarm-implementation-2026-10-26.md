@@ -55,6 +55,13 @@ camera SDK's device objects. Location names are optional. An incomplete hub read
 blocks new commands and revokes pending approvals while existing connections
 continue monitoring until a complete read confirms membership.
 
+A rejected socket frame immediately makes the affected hub's inventory stale.
+If the source cannot be established, Halo marks every hub at that location
+stale. It requests a new list and limits damage-triggered reads to one per
+hub every five seconds. A complete list cancels any deferred read for that
+hub. Halo never infers an alarm from a rejected frame. An unambiguous live
+report can still raise an alert while inventory is stale.
+
 An unrecognised, nonempty panel alarm state raises a critical warning. It
 neither establishes an active emergency nor clears an earlier alarm.
 

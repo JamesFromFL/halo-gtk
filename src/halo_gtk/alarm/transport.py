@@ -41,7 +41,15 @@ _MAX_HOST_LENGTH = 512
 _MAX_ASSETS = 128
 _HOST_RE = re.compile(r"^[A-Za-z0-9.-]+(?::[0-9]{1,5})?$")
 
-MessageCallback: TypeAlias = Callable[[ClapMessage], Awaitable[None] | None]
+
+@dataclass(frozen=True, slots=True)
+class RejectedFrame:
+    """Inventory may have changed. The rejected payload is never delivered."""
+
+    asset_id: str | None
+
+
+MessageCallback: TypeAlias = Callable[[ClapMessage | RejectedFrame], Awaitable[None] | None]
 OpenCallback: TypeAlias = Callable[[tuple["AlarmTicketAsset", ...]], Awaitable[None] | None]
 
 
@@ -224,8 +232,9 @@ class RingAlarmTransport:
                         frame,
                         max_frame_bytes=self._max_frame_bytes,
                     )
-                except AlarmProtocolError:
+                except AlarmProtocolError as exc:
                     invalid_frames += 1
+                    await _invoke(on_message, RejectedFrame(exc.asset_id))
                     if invalid_frames >= self._max_invalid_frames:
                         raise AlarmTransportError("invalid-frame-limit") from None
                     continue

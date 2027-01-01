@@ -10,7 +10,7 @@ import secrets
 import time
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from halo_gtk.alarm.beams import BeamsController
@@ -59,10 +59,12 @@ from halo_gtk.alarm.transport import (
     AlarmTicketAsset,
     AlarmTransportClosedError,
     AlarmTransportError,
+    RejectedFrame,
     RingAlarmTransport,
 )
 
 _log = logging.getLogger(__name__)
+_REPAIR_INTERVAL = 5.0
 
 
 @dataclass(slots=True)
@@ -78,6 +80,8 @@ class _LocationRuntime:
     stable_task: asyncio.Task[None] | None = None
     connected_at: float | None = None
     maintenance_task: asyncio.Task[None] | None = None
+    repair_after: dict[str, float] = field(default_factory=dict)
+    pending_repairs: set[str] = field(default_factory=set)
 
 
 @dataclass(slots=True)
@@ -702,6 +706,10 @@ class RingAlarmService:
         loop = asyncio.get_running_loop()
         clock_offset = self._monotonic_clock() - loop.time()
         while not self._should_stop() and self._runtimes.get(runtime.seed.location_id) is runtime:
+            if runtime.pending_repairs and runtime.transport.connected:
+                # A send failure retires the socket. Its supervisor owns reconnect.
+                with contextlib.suppress(AlarmTransportError):
+                    await self._request_repairs(runtime)
             current_offset = self._monotonic_clock() - loop.time()
             resumed = current_offset - clock_offset > 1.0
             clock_offset = current_offset
@@ -776,6 +784,8 @@ class RingAlarmService:
         attempts = 0
         while not self._should_stop():
             runtime.phase = "connecting" if attempts == 0 else "reconnecting"
+            runtime.repair_after.clear()
+            runtime.pending_repairs.clear()
             runtime.epoch = self._store.begin_epoch(runtime.seed.location_id)
             self._publish()
             observed_reconcile = (runtime, runtime.refresh_revision)
@@ -872,28 +882,59 @@ class RingAlarmService:
         )
         self._publish()
 
+    async def _request_repairs(self, runtime: _LocationRuntime) -> None:
+        """Coalesce damage across reports, including interleaved successful lists."""
+        epoch = runtime.epoch
+        for asset_id in tuple(runtime.pending_repairs):
+            if self._should_stop() or runtime.epoch != epoch:
+                return
+            now = self._monotonic_clock()
+            if asset_id not in runtime.pending_repairs or now < runtime.repair_after.get(
+                asset_id, 0
+            ):
+                continue
+            runtime.pending_repairs.discard(asset_id)
+            runtime.repair_after[asset_id] = now + _REPAIR_INTERVAL
+            await runtime.transport.request_inventory(asset_id, epoch=epoch)
+
     async def _location_message(
         self,
         runtime: _LocationRuntime,
-        message: ClapMessage,
+        message: ClapMessage | RejectedFrame,
     ) -> None:
-        if self._should_stop():
+        if self._should_stop() or self._runtimes.get(runtime.seed.location_id) is not runtime:
             return
-        message = self._supported_asset_message(runtime, message)
-        if message is None:
-            return
+        if not isinstance(message, RejectedFrame):
+            message = self._supported_asset_message(runtime, message)
+            if message is None:
+                return
         previous = self._store.snapshot.find_location(runtime.seed.location_id)
-        retry_asset = None
-        if isinstance(message, DeviceInfoDocUpdate) and message.incomplete:
-            asset = previous.find_asset(message.asset_id) if previous is not None else None
-            if asset is not None and not asset.stale:
-                retry_asset = message.asset_id
-                self._store.mark_asset_stale(
-                    runtime.seed.location_id,
-                    retry_asset,
-                    runtime.epoch,
-                    connection=asset.connection,
-                )
+        damaged = isinstance(message, RejectedFrame) or (
+            isinstance(message, DeviceInfoDocUpdate) and message.incomplete
+        )
+        if damaged and previous is not None:
+            trusted = {asset.asset_id for asset in runtime.transport.assets}
+            affected = {message.asset_id} if message.asset_id in trusted else trusted
+            panel = previous.security_panel
+            if panel is not None and panel.asset_id in affected:
+                self._approvals.pop(previous.location_id, None)
+            for asset in previous.assets:
+                if asset.asset_id in affected and not asset.stale:
+                    self._store.mark_asset_stale(
+                        previous.location_id,
+                        asset.asset_id,
+                        runtime.epoch,
+                        connection=asset.connection,
+                    )
+            runtime.pending_repairs.update(affected)
+        if isinstance(message, RejectedFrame):
+            if runtime.phase == "online":
+                runtime.phase = "degraded"
+            self._publish()
+            await self._request_repairs(runtime)
+            return
+        if isinstance(message, DeviceInfoDocList):
+            runtime.pending_repairs.discard(message.asset_id)
         try:
             self._store.apply_message(runtime.seed.location_id, message, runtime.epoch)
         except AlarmStateBoundsError:
@@ -943,8 +984,8 @@ class RingAlarmService:
             runtime.backoff = self._reconnect_min
         self._confirm_pending(runtime, message)
         self._publish()
-        if retry_asset is not None:
-            await runtime.transport.request_inventory(retry_asset, epoch=runtime.epoch)
+        if damaged:
+            await self._request_repairs(runtime)
 
     @staticmethod
     def _supported_asset_message(

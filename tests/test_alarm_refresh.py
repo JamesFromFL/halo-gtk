@@ -330,3 +330,126 @@ async def test_resume_refreshes_short_suspend_before_regular_poll():
     finally:
         stop.set()
         await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "damage,expected",
+    [
+        ("duplicate-panel", {"base"}),
+        ("duplicate-key", {"base", "bridge"}),
+        ("overflow", {"base"}),
+        ("unknown-source", {"base", "bridge"}),
+    ],
+)
+async def test_rejected_frame_retires_inventory_and_rereads_only_trusted_hubs(damage, expected):
+    import json
+    from types import SimpleNamespace
+
+    import aiohttp
+
+    from halo_gtk.alarm.models import AlarmServiceStatus, AlarmSignal
+    from halo_gtk.alarm.transport import RingAlarmTransport
+    from tests.test_ring_alarm_transport import _Gateway, _Session, _ticket, _WebSocket
+
+    incoming = asyncio.Queue()
+    socket = _WebSocket()
+    socket.receive = incoming.get
+    assets = [
+        {"uuid": "base", "kind": "base_station_v1", "status": "online"},
+        {"uuid": "bridge", "kind": "beams_bridge_v1", "status": "online"},
+    ]
+    gateway = _Gateway(_ticket(assets=assets))
+    transport = RingAlarmTransport(
+        gateway, AlarmLocationSeed("loc"), session_factory=lambda: _Session(socket)
+    )
+    snapshots = []
+    service = RingAlarmService(
+        gateway,
+        (AlarmLocationSeed("loc", write_authorization=AlarmWriteAuthorization.ALLOWED),),
+        snapshots.append,
+        transport_factory=lambda *_: transport,
+        poll_interval=0.001,
+        monotonic_clock=lambda: 100.0,
+    )
+    stop = asyncio.Event()
+    task = asyncio.create_task(service.run(stop))
+
+    def push(data):
+        incoming.put_nowait(SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=data))
+
+    def inventory(asset):
+        body = [{"general": {"v2": dict(_panel().data)}}] if asset == "base" else []
+        push(json.dumps({"msg": {"msg": "DeviceInfoDocGetList", "src": asset, "body": body}}))
+
+    try:
+        inventory("base")
+        inventory("bridge")
+        await _until(lambda: service.snapshot.status is AlarmServiceStatus.ONLINE)
+        panel = {"device": {"v1": {"zid": "panel", "alarmInfo": {"state": "burglar-alarm"}}}}
+        message = {
+            "datatype": "DeviceInfoDocType",
+            "src": "other" if damage == "unknown-source" else "base",
+            "body": [panel, panel] if damage in {"duplicate-panel", "unknown-source"} else [panel],
+        }
+        frame = json.dumps({"channel": "DataUpdate", "msg": message})
+        if damage == "duplicate-key":
+            frame = frame.replace('"device":', '"a":1,"a":2,"device":')
+        if damage == "overflow":
+            frame = frame.replace('"device":', '"a":1e999,"device":')
+        push(frame)
+        await _until(lambda: len(socket.sent) >= 2 + len(expected))
+        location = service.snapshot.locations[0]
+        assert service.snapshot.status is AlarmServiceStatus.DEGRADED
+        assert {a.asset_id for a in location.assets if a.stale} == expected
+        assert location.security_panel.stale and not location.can_set_mode
+        assert location.find_asset("base").connection is AlarmConnectionStatus.ONLINE
+        assert not any(
+            s.locations and s.locations[0].signal is AlarmSignal.BURGLAR for s in snapshots
+        )
+        rereads = [json.loads(request)["msg"] for request in socket.sent[2:]]
+        assert {m["dst"] for m in rereads} == expected
+        assert all(m["msg"] == "DeviceInfoDocGetList" for m in rereads)
+        for asset in expected:
+            inventory(asset)
+        await _until(lambda: service.snapshot.locations[0].can_set_mode)
+        assert not service.snapshot.locations[0].security_panel.stale
+        # Good lists reset the invalid-frame counter, not the repair rate limit.
+        for _ in range(10):
+            push(frame)
+            for asset in expected:
+                inventory(asset)
+        await _until(
+            lambda: all(
+                service.snapshot.locations[0].find_asset(asset).inventory_revision == 12
+                for asset in expected
+            )
+        )
+        assert len(socket.sent) == 2 + len(expected)
+        assert service.snapshot.locations[0].can_set_mode
+    finally:
+        stop.set()
+        await task
+
+
+@pytest.mark.asyncio
+async def test_incomplete_reports_cannot_force_a_read_storm_after_each_good_list(monkeypatch):
+    monkeypatch.setattr("halo_gtk.alarm.service._REPAIR_INTERVAL", 0.25)
+    now = [5.0]
+    service, transport, stop, task = await _start(monotonic_clock=lambda: now[0])
+    try:
+        damaged = DeviceInfoDocUpdate("base", (_panel(),), incomplete=True)
+        for _ in range(25):
+            await transport.on_message(damaged)
+            await transport.emit_list()
+        assert transport.requests == [("base", 1)]
+        await transport.on_message(damaged)
+        assert not service.snapshot.locations[0].can_set_mode
+        now[0] += 0.3
+        async with asyncio.timeout(2):
+            while not service.snapshot.locations[0].can_set_mode:
+                await asyncio.sleep(0.01)
+        assert transport.requests == [("base", 1)] * 2
+    finally:
+        stop.set()
+        await task

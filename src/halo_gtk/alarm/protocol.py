@@ -7,6 +7,7 @@ It is deliberately isolated here because Ring does not publish this protocol.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 from collections.abc import Iterable, Mapping
@@ -25,6 +26,8 @@ MAX_IDENTIFIER_LENGTH = 512
 
 class AlarmProtocolError(ValueError):
     """Base class for rejected CLAP frames and outbound messages."""
+
+    asset_id: str | None = None
 
 
 class AlarmFrameTooLargeError(AlarmProtocolError):
@@ -349,6 +352,22 @@ def parse_clap_frame(
     except (ValueError, RecursionError) as exc:
         raise AlarmSchemaError("CLAP frame is not valid JSON") from exc
 
+    try:
+        return _parse_payload(payload, max_depth)
+    except AlarmSchemaError as exc:
+        # Only a successfully decoded, unambiguous envelope can narrow the
+        # repair to one hub. Never reparse rejected JSON more permissively.
+        message = payload.get("msg") if isinstance(payload, dict) else None
+        if isinstance(message, dict) and (
+            message.get("msg") == "DeviceInfoDocGetList"
+            or message.get("datatype") == "DeviceInfoDocType"
+        ):
+            with contextlib.suppress(AlarmSchemaError):
+                exc.asset_id = _validate_identifier(message.get("src"), "message source")
+        raise
+
+
+def _parse_payload(payload: Any, max_depth: int) -> ClapMessage:
     _validate_json_bounds(payload, max_depth)
     if not isinstance(payload, dict):
         raise AlarmSchemaError("CLAP frame root must be an object")
