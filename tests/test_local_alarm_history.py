@@ -353,3 +353,20 @@ def test_damaged_policy_keeps_explicit_clear_available(store):
     assert store.preferences()["can_clear"]
     store.clear()
     assert not store._location_path("one").exists()
+
+
+def test_startup_prunes_expired_locations_across_profiles_without_disclosing_history(store):
+    other = local.LocalAlarmHistory("b" * 32, root=store.root, clock=lambda: NOW)
+    for owner in (store, other):
+        owner.set_retention(7)
+        owner.save(page())
+        owner.set_retention(30)
+        owner.save(page(location="keep"))
+    unsafe = store.root / ("c" * 32)
+    unsafe.symlink_to(store.path)
+    local.prune_expired_profiles(root=store.root, clock=lambda: NOW + 8 * 86400)
+    assert unsafe.is_symlink()
+    for owner in (store, other):
+        assert not owner._location_path("one").exists()
+        assert owner.load("keep").events
+        assert owner.preferences()["days"] == 30

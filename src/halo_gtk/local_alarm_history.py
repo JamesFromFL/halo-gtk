@@ -510,3 +510,25 @@ class LocalAlarmHistory:
         except (LocalHistoryError, OSError, ValueError):
             return replace(page, message=page.message + " Local history could not be saved.")
         return page
+
+
+def prune_expired_profiles(*, root: Path | None = None, clock=time.time) -> None:
+    """Expiry-only maintenance. Never expose saved rows or change retention."""
+    try:
+        root = root or storage_paths.state_dir() / "alarm-history"
+        if not root.exists():
+            return
+        _directory(root, private=True)
+        profiles = [path for path in root.iterdir() if valid_history_profile(path.name)]
+    except (LocalHistoryError, OSError):
+        return
+    for path in profiles[:MAX_PROFILES]:
+        try:
+            if not stat.S_ISDIR(path.lstat().st_mode):
+                continue
+            store = LocalAlarmHistory(path.name, root=root, clock=clock)
+            with store._locked():
+                store._prune()
+        except (LocalHistoryError, OSError):
+            # Busy or unreadable profiles are retried at next access or startup.
+            continue

@@ -69,6 +69,9 @@ class RingApplication(Adw.Application):
 
     def do_startup(self) -> None:
         Adw.Application.do_startup(self)
+        from halo_gtk.local_alarm_history import prune_expired_profiles
+
+        threading.Thread(target=prune_expired_profiles, daemon=True, name="history-expiry").start()
         # Initialise GStreamer for live camera feed playback.
         try:
             gi.require_version("Gst", "1.0")

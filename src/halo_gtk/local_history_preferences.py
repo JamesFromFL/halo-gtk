@@ -45,8 +45,8 @@ class LocalHistoryPreferences(Adw.PreferencesDialog):
         group.add(self._retention)
         note = Adw.PreferencesGroup(
             description="Changing this setting applies to new copies. Existing copies retain "
-            "their original expiry, even when switched Off. Expired copies are removed when "
-            "local history is next accessed. Use Clear to remove them now.",
+            "their original expiry, even when switched Off. Halo checks expiry at startup "
+            "and when local history is accessed. Use Clear to remove them now.",
         )
         page.add(note)
         self._message = Gtk.Label(wrap=True, xalign=0, selectable=True)

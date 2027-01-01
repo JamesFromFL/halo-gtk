@@ -27,7 +27,7 @@ forcing logout. Profile persistence failure disables this optional feature and
 does not attribute data to a cached email from another account.
 
 Candidate binding is private until successful current-session publication.
-Reads, writes, retention changes and clear operations require the published
+User reads, writes, retention changes and clear operations require the published
 client/generation and the corresponding account profile. Location data also
 requires the current online location and a successful, uncached cloud-history
 response for that location within the last five minutes of this session. General
@@ -67,8 +67,10 @@ retrieval's expiry even if cloud pagination changes row positions. The store
 retains the greatest observed same-page multiplicity, marks overlap as uncertain,
 and does not mistake content fingerprints for verified occurrence identities.
 It does not extend an existing cohort's expiry; a later explicit fetch after all
-copies have expired can create a new copy. Expired entries are pruned when the
-profile is accessed; no background network or polling task is introduced.
+copies have expired can create a new copy. Halo prunes expired entries on profile access and checks
+all profiles once at startup, even before sign-in. This local maintenance does
+not display records or contact Ring. Busy profiles are retried on next access
+or startup.
 
 Turning retention Off stops new collection. Existing copies keep their original
 expiry unless **Clear saved history** is chosen. Reducing or increasing retention
