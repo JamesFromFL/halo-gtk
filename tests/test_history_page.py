@@ -421,3 +421,17 @@ def test_notification_target_requires_event_and_camera():
     assert not _matches_history_target({"id": None, "device_id": 2}, 2, 5)
     assert not _matches_history_target({"id": 5, "device_id": 1}, 2, 5)
     assert _matches_history_target({"id": "5", "_device": SimpleNamespace(id=2)}, 2, 5)
+
+
+def test_combined_timeline_marks_gap_until_busy_camera_catches_up():
+    busy, quiet = SimpleNamespace(id=1), SimpleNamespace(id=2)
+    now = datetime(2026, 8, 3, 12, tzinfo=UTC)
+    rows = [{"_device": busy, "created_at": now - timedelta(minutes=n)} for n in range(50)]
+    rows.append({"_device": quiet, "created_at": now - timedelta(days=2)})
+    notice = HistoryPage._coverage_notice(rows, {1, 2})
+    assert "incomplete" in notice
+    assert clock_label((now - timedelta(minutes=49)).astimezone()) in notice
+    rows.append({"_device": busy, "created_at": now - timedelta(days=3)})
+    assert HistoryPage._coverage_notice(rows, {1}) is None
+    assert HistoryPage._coverage_notice(rows, set()) is None
+    assert "incomplete" in HistoryPage._coverage_notice(rows, {3})

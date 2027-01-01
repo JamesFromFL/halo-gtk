@@ -1145,6 +1145,28 @@ class HistoryPage(Gtk.Box):
             css_classes=["halo-section-heading", "halo-timeline-date"],
         )
 
+    @staticmethod
+    def _coverage_notice(events, unfinished):
+        """The common timeline reaches only as far as the busiest camera."""
+        if not unfinished or not events:
+            return None
+        oldest = {}
+        bottom = None
+        for event in events:
+            stamp = _normalized_event_datetime(event.get("created_at"))
+            if stamp is None:
+                continue
+            bottom = min(bottom, stamp) if bottom else stamp
+            camera = getattr(event.get("_device"), "id", None)
+            if camera in unfinished:
+                oldest[camera] = min(oldest.get(camera, stamp), stamp)
+        if not unfinished.issubset(oldest):
+            return "Timeline incomplete. Load older events to check for gaps."
+        boundary = max(oldest.values())
+        if bottom < boundary:
+            return f"Timeline may be incomplete before {_event_datetime_label(boundary)}."
+        return None
+
     def _make_load_older_row(self, *, empty: bool = False) -> Gtk.ListBoxRow:
         row = Gtk.ListBoxRow(activatable=False, selectable=False)
         actions = Gtk.Box(
@@ -1159,7 +1181,10 @@ class HistoryPage(Gtk.Box):
         elif self._active_filter_keys and empty:
             message = "No matches on these pages. Try older events."
         else:
-            message = None
+            message = self._coverage_notice(
+                self._events,
+                self._history_older_than_by_device.keys() - self._history_exhausted_device_ids,
+            )
         if message:
             actions.append(Gtk.Label(label=message, wrap=True, justify=Gtk.Justification.CENTER))
         available = (

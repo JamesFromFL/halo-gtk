@@ -338,7 +338,9 @@ When one camera's history is unavailable, Activity keeps the other cameras'
 events. Select **Retry Cameras** to fetch the missing camera
 from its last successful position. A recording playback error also offers
 **Retry** so Halo can request the recording again. Each **Load Older Events**
-request checks one page of up to 50 events per camera. A narrow filter may
+request checks one page of up to 50 events per camera. When cameras cover
+different time spans, a notice marks where the combined timeline may have
+gaps. Loading older events can fill in days already on screen. A narrow filter may
 need several pages to reach an older match. Local clips offer **Show in Folder**
 and **Copy Local Path**.
 
