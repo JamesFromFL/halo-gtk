@@ -6,15 +6,9 @@ import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-import gi
-
-gi.require_version("GLib", "2.0")
-from gi.repository import GLib  # noqa: E402
-
-from halo_gtk import storage_paths  # noqa: E402
-from halo_gtk.app import RingApplication  # noqa: E402
-from halo_gtk.build_info import build_metadata  # noqa: E402
-from halo_gtk.log_redaction import RedactingFormatter  # noqa: E402
+from halo_gtk import storage_paths
+from halo_gtk.build_info import build_metadata
+from halo_gtk.log_redaction import RedactingFormatter
 
 _LOG_FORMAT = "%(asctime)s %(name)s %(levelname)s %(message)s"
 _LOG_MAX_BYTES = 1_000_000
@@ -103,6 +97,13 @@ def _setup_logging() -> None:
 
 
 def main() -> None:
+    import gi
+
+    gi.require_version("GLib", "2.0")
+    from gi.repository import GLib
+
+    from halo_gtk.app import RingApplication
+
     _setup_logging()
     build_metadata()  # Freeze the checkout identity before the application starts.
     start_background = "--background" in sys.argv

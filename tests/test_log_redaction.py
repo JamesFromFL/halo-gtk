@@ -78,3 +78,22 @@ def test_log_rotation_keeps_the_directory_and_files_private(tmp_path):
         assert [stat.S_IMODE(file.stat().st_mode) for file in directory.iterdir()] == [0o600, 0o600]
     finally:
         handler.close()
+
+
+def test_logging_entry_point_imports_without_desktop_packages():
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-S",
+            "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); import halo_gtk.__main__",
+            str(Path(__file__).resolve().parents[1] / "src"),
+        ],
+        check=True,
+    )
