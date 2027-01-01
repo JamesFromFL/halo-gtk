@@ -10,6 +10,25 @@ from halo_gtk.recording_player import Gst, RecordingPlayer
 from halo_gtk.ring_client import RingClient
 
 
+def test_playback_unmute_restores_volume_on_first_click_after_slider_drag():
+    view = RecordingPlayer.__new__(RecordingPlayer)
+    view._player = Mock()
+    view._mute_btn = Mock()
+    view._vol_scale = Mock()
+
+    def set_level(level):
+        view._vol_scale.get_value.return_value = level
+
+    view._vol_scale.set_value.side_effect = set_level
+    for level in (0.8, 0.08, 0.01, 0):
+        view._vol_scale.set_value(level)
+        view._on_volume_changed(view._vol_scale)
+    view._mute_btn.set_tooltip_text.assert_called_with("Unmute")
+    view._on_mute_clicked()
+    view._mute_btn.set_tooltip_text.assert_called_with("Mute")
+    view._player.set_property.assert_called_with("volume", 0.8)
+
+
 def test_missing_gtk_sink_disables_pipeline(monkeypatch):
     view = RecordingPlayer.__new__(RecordingPlayer)
     monkeypatch.setattr(Gst.ElementFactory, "make", Mock(side_effect=[Mock(), None]))

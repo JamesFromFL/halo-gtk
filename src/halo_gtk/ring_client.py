@@ -177,6 +177,17 @@ _PREVIEW_CALL_SLOTS = threading.BoundedSemaphore(2)
 _CAMERA_PREVIEW_LEASE = ContextVar("camera_preview_lease", default=None)
 
 
+def _snapshot_timestamp(payload: Mapping[str, Any]) -> int | float | None:
+    # A camera may have no previous snapshot, or an empty response between polls.
+    rows = payload.get("timestamps")
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], Mapping):
+        return None
+    stamp = rows[0].get("timestamp")
+    if type(stamp) in (int, float) and math.isfinite(stamp) and stamp > 0:
+        return stamp
+    return None
+
+
 def _bounded_preview(method):
     """Bound a whole preview (including SDK waits) and track stop cancellation."""
 
@@ -2580,9 +2591,7 @@ class RingClient:
                     return await stream_preview(session)
                 # Compare Ring observations to each other. Local wall-clock
                 # skew cannot establish whether this snapshot advanced.
-                baseline = first.json()["timestamps"][0]["timestamp"]
-                if type(baseline) not in (int, float) or not math.isfinite(baseline):
-                    raise ValueError("Invalid snapshot timestamp")
+                baseline = _snapshot_timestamp(first.json())
                 for _attempt in range(5):
                     await asyncio.sleep(1)
                     if not self._preview_is_current():
@@ -2596,8 +2605,8 @@ class RingClient:
                     session = active_session_for_device(device)
                     if session is not None:
                         return await stream_preview(session)
-                    stamp = response.json()["timestamps"][0]["timestamp"]
-                    if type(stamp) in (int, float) and math.isfinite(stamp) and stamp > baseline:
+                    stamp = _snapshot_timestamp(response.json())
+                    if stamp is not None and (baseline is None or stamp > baseline):
                         if not self._preview_is_current():
                             return None
                         data = await _bounded_snapshot_bytes(

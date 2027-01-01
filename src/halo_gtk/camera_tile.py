@@ -744,7 +744,8 @@ class CameraTile(Gtk.Frame):
     def _set_volume_state(self, value: float) -> None:
         volume = max(0.0, min(1.0, value))
         self._volume = volume
-        if volume > 0:
+        # Apply quiet levels, but skip near-zero drag steps when remembering unmute.
+        if volume >= 0.10:
             self._previous_volume = volume
         self._volume_btn.handler_block_by_func(self._on_volume_toggled)
         self._volume_btn.set_active(volume > 0)

@@ -6,6 +6,7 @@ import asyncio
 import concurrent.futures
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -279,6 +280,22 @@ def test_focused_siren_second_click_stops_after_success(monkeypatch):
 
     assert calls == [(0, client)]
     assert page._siren_btn.tooltip == "Stop siren"
+
+
+@pytest.mark.parametrize("control", [CameraTile, FocusedLivePage])
+def test_live_unmute_ignores_near_zero_steps_during_slider_drag(control):
+    view = control.__new__(control)
+    view._session = view._live_session = None
+    view._volume_btn = Mock()
+    view._volume_scale = Mock()
+    for level in (0.8, 0.08, 0.01, 0):
+        view._volume_scale.get_value.return_value = level
+        view._on_volume_changed(view._volume_scale)
+        assert view._volume == level
+    view._volume_btn.set_active.assert_called_with(False)
+    view._volume_btn.get_active.return_value = True
+    view._on_volume_toggled(view._volume_btn)
+    assert view._volume == 0.8
 
 
 def test_intercom_support_gates_mic_sensitivity_without_gating_volume(monkeypatch):

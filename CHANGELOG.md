@@ -124,6 +124,9 @@ the remaining hardware checks.
   compatibility contracts.
 
 ### Fixed
+- Recover interrupted Favorites saves and local imports on drives without
+  hard links. If Halo cannot verify the destination, it keeps that file
+  and saves the recovered clip under a separate name.
 - Reflow compact views, separate camera selection from Play, and show original
   Wi-Fi readings. Devices search includes cameras, sensors and other locations.
 - Keep recent alerts across navigation and update Activity and sensor rows

@@ -443,13 +443,13 @@ class RecordingPlayer(Gtk.Box):
 
     def _on_volume_changed(self, scale: Gtk.Scale) -> None:
         value = scale.get_value()
-        if value > 0:
+        self._muted = value <= 0
+        if value >= 0.10:
             self._last_volume = value
-            self._muted = False
         if self._player is not None:
             # playbin exposes a native `volume` property (0.0 = muted, 1.0 = 100%).
             self._player.set_property("volume", value)
-            self._player.set_property("mute", self._muted or value <= 0)
+            self._player.set_property("mute", self._muted)
         self._update_mute_button()
 
     # ------------------------------------------------------------------

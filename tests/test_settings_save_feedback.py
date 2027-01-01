@@ -281,3 +281,17 @@ def test_malformed_nickname_original_is_preserved(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         device_names.set_nickname("1", "new")
     assert path.read_text() == original
+
+
+def test_favorites_repair_can_finish_a_copy_without_skipping_rows(monkeypatch, tmp_path):
+    messages = []
+    page = SimpleNamespace(_set_storage_message=messages.append)
+    monkeypatch.setattr(module.favorites, "archive_directory", lambda: tmp_path)
+    monkeypatch.setattr(module.favorites, "rebuild_index", lambda root: 0)
+    monkeypatch.setattr(module.favorites, "request_reconcile", lambda **kwargs: None)
+    monkeypatch.setattr(module.GLib, "idle_add", lambda callback, *args: callback(*args))
+    monkeypatch.setattr(
+        module.threading, "Thread", lambda target, **kwargs: SimpleNamespace(start=target)
+    )
+    module.SettingsPage._on_repair_favorites_clicked(page)
+    assert messages == ["Favorites checked. The index is up to date."]

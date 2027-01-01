@@ -319,3 +319,42 @@ async def test_snapshot_uses_ring_clock_and_accepts_delayed_progress(monkeypatch
     monkeypatch.setattr(client, "_async_cached_snapshot_bytes", AsyncMock(return_value=b"old"))
     assert await client._async_snapshot_bytes(device) == b"normalized"
     assert query.await_count == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stamps", "fresh"),
+    [
+        ([None, 1000], True),
+        ([{}, {"timestamps": [None]}, 1000], True),
+        ([None, None, 0, True, float("inf"), 1000], True),
+        ([1000, None, 999, 1000, 1001], True),
+        ([None] * 6, False),
+    ],
+)
+async def test_missing_snapshot_timestamp_keeps_polling_within_budget(monkeypatch, stamps, fresh):
+    client = RingClient()
+    device = SimpleNamespace(id=1, name="fixture")
+    grant(client, device)
+    responses = [
+        SimpleNamespace(
+            json=lambda stamp=stamp: (
+                stamp
+                if isinstance(stamp, dict)
+                else {"timestamps": [] if stamp is None else [{"timestamp": stamp}]}
+            )
+        )
+        for stamp in stamps
+    ]
+    query = AsyncMock(side_effect=responses)
+    client._ring = SimpleNamespace(async_query=query, auth=object())
+    fetch = AsyncMock(return_value=b"fresh")
+    cached = AsyncMock(return_value=b"old")
+    monkeypatch.setattr(ring_client.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(ring_client, "_bounded_snapshot_bytes", fetch)
+    monkeypatch.setattr(client._preview, "normalize_image", AsyncMock(return_value=b"normalized"))
+    monkeypatch.setattr(client, "_async_cached_snapshot_bytes", cached)
+    assert await client._async_snapshot_bytes(device) == (b"normalized" if fresh else b"old")
+    assert query.await_count == len(stamps)
+    assert fetch.await_count == int(fresh)
+    assert cached.await_count == int(not fresh)

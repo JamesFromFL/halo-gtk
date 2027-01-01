@@ -2,8 +2,10 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from halo_gtk.focused_live_page import FocusedLivePage
-from halo_gtk.live_stream import LiveStreamView
+from halo_gtk.live_stream import GLib, Gst, LiveStreamView
 
 
 def test_readiness_uses_frame_state_without_encoding():
@@ -50,3 +52,36 @@ def test_audio_failure_ignores_retired_outputs_and_leaves_video_intact():
     LiveStreamView._on_audio_error(view, bus, message, 7)
     assert stopped == [sound]
     assert view._pipeline is video and view._resources is resources
+
+
+@pytest.mark.parametrize("kind", ["video", "audio", "warning"])
+def test_bus_diagnostics_log_only_domain_code_and_element(kind, caplog):
+    Gst.init(None)
+    source = Gst.ElementFactory.make("fakesink", "test-sink")
+    error = GLib.Error.new_literal(
+        Gst.StreamError.quark(), "Private message", Gst.StreamError.DECODE
+    )
+    create = Gst.Message.new_warning if kind == "warning" else Gst.Message.new_error
+    message = create(source, error, "Private debug info")
+    bus = object()
+    view = SimpleNamespace(
+        _stream_token=1, _audio_watch=(bus, 42), _audio_unavailable=lambda: None, _resources=None
+    )
+
+    if kind == "audio":
+        LiveStreamView._on_audio_error(view, bus, message, 1)
+    else:
+        LiveStreamView._on_gst_message(view, bus, message)
+
+    assert f"domain={error.domain} code={int(error.code)} element=test-sink" in caplog.text
+    assert "Private" not in caplog.text
+
+
+def test_bus_diagnostics_handle_missing_source_without_logging_debug(caplog):
+    error = SimpleNamespace(domain="gst-resource-error-quark", code=3)
+    message = SimpleNamespace(
+        type=Gst.MessageType.ERROR, src=None, parse_error=lambda: (error, "Private")
+    )
+    LiveStreamView._on_gst_message(SimpleNamespace(_resources=None), None, message)
+    assert "domain=gst-resource-error-quark code=3 element=unknown" in caplog.text
+    assert "Private" not in caplog.text

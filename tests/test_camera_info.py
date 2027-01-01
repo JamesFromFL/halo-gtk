@@ -80,6 +80,28 @@ def test_device_info_filters_network_and_account_identifiers():
     assert camera_info._sanitize(80, "latestSignalStrength") == 80
 
 
+def test_device_info_redacts_people_and_device_identifiers_without_hiding_signal():
+    device = _Device()
+    device._attrs = {
+        "owner": {"firstName": "private", "last_name": "private"},
+        "shared_users": [{"phone": "private"}, {"phoneNumber": "private"}],
+        "zip_code": 12345,
+        "serialNumber": "private",
+        "settings": {"wifi": {"network": "private", "rssi": -65}},
+    }
+    device._health_attrs = {"serial_number": "private", "zip": "private"}
+    sections = {
+        section["title"]: dict(section["rows"])
+        for section in camera_info.camera_info_sections(device)
+    }
+    metadata = sections["Device Metadata"]
+    assert metadata.pop("settings.wifi.rssi") == -65
+    assert set(metadata.values()) == {"<redacted>"}
+    assert set(sections["Health Details"].values()) == {"<redacted>"}
+    assert camera_info._sanitize(-65, "wifi.network.rssi") == -65
+    assert camera_info._sanitize("Camera", "deviceName") == "Camera"
+
+
 def test_device_info_health_errors_use_safe_markup():
     from types import SimpleNamespace
 

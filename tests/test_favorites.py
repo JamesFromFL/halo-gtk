@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import json
 import multiprocessing
+import os
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
@@ -628,3 +630,175 @@ def test_missing_clip_requires_readable_directory_for_edits(monkeypatch, tmp_pat
     with pytest.raises(PermissionError):
         add_favorite(_event(), "synthetic")
     assert not video.exists() and (root / "index.json").read_bytes() == original
+
+
+def _interrupt_copy(root, operation, after_copy):
+    """Exit inside publication, skipping normal exception and staging cleanup."""
+    favorites.archive_directory = lambda: root
+    favorites.FAVORITES_DIR = root.parent.parent
+    favorites.request_reconcile = lambda **kwargs: None
+
+    async def download(_url, destination, **kwargs):
+        destination.write_bytes(b"complete video")
+
+    def unsupported(*args):
+        raise OSError(errno.EPERM, "unsupported")
+
+    def interrupt(source, output, *args):
+        output.write(source.read(-1 if after_copy else 3))
+        output.flush()
+        os.fsync(output.fileno())
+        os._exit(17)
+
+    favorites.async_download_https = download
+    favorites.os.link = unsupported
+    favorites.shutil.copyfileobj = interrupt
+    if operation.startswith("local"):
+        favorites.copy_local_clip(favorites.FAVORITES_DIR / "videos" / "original.mp4", root)
+    else:
+        add_favorite(_event(), "synthetic", thumbnail_bytes=b"png")
+
+
+def _crash_during_publish(root, operation="add", after_copy=False):
+    process = multiprocessing.get_context("spawn").Process(
+        target=_interrupt_copy, args=(root, operation, after_copy)
+    )
+    process.start()
+    process.join(timeout=10)
+    assert process.exitcode == 17
+    [video] = (root / "videos").glob("*.mp4")
+    assert video.read_bytes() == (b"complete video" if after_copy else b"com")
+    return video
+
+
+@pytest.mark.parametrize("operation", ["add", "restore", "local", "local-indexed"])
+@pytest.mark.parametrize("after_copy", [False, True])
+def test_interrupted_exclusive_copy_recovers_once(monkeypatch, tmp_path, operation, after_copy):
+    root = tmp_path / "profiles" / ("b" * 32)
+    monkeypatch.setattr(favorites, "archive_directory", lambda: root)
+    _staged_download(monkeypatch)
+    if operation == "restore":
+        prior = add_favorite(_event(), "synthetic", thumbnail_bytes=b"png")
+        Path(prior["video_path"]).unlink()
+    if operation.startswith("local"):
+        source = tmp_path / "videos" / "original.mp4"
+        source.parent.mkdir()
+        source.write_bytes(b"complete video")
+        if operation == "local-indexed":
+            favorites._write_index(
+                tmp_path, [{"favorite_id": "101-202", "video_path": str(source)}]
+            )
+
+    video = _crash_during_publish(root, operation, after_copy)
+    if after_copy:
+        favorites.rebuild_index(root)
+        assert not (root / ".pending-add.json").exists()
+    [event] = favorites.favorite_events()
+    assert video.read_bytes() == b"complete video"
+    assert event["_local_video_path"] == str(video)
+    if operation == "local":
+        assert event["_metadata_missing"]
+    else:
+        assert event["_favorite_id"] == "101-202"
+    if operation.startswith("local"):
+        assert source.read_bytes() == b"complete video"
+    else:
+        assert Path(event["_local_thumbnail_path"]).read_bytes() == b"png"
+    assert not (root / ".pending-add.json").exists()
+    assert not list((root / "videos").glob("*.part"))
+    add_favorite({**_event(), "id": 203}, "synthetic")
+    assert len(favorites.favorite_events()) == 2
+
+
+@pytest.mark.parametrize("conflict", ["replacement", "modified", "legacy"])
+def test_interrupted_copy_preserves_unproven_target(monkeypatch, tmp_path, conflict):
+    root = _redirect_favorites(monkeypatch, tmp_path)
+    video = _crash_during_publish(root)
+    journal = root / ".pending-add.json"
+    if conflict == "replacement":
+        other = tmp_path / "other"
+        other.write_bytes(b"co")
+        other.replace(video)
+    elif conflict == "modified":
+        video.write_bytes(b"new")
+    else:
+        pending = json.loads(journal.read_text())
+        journal.write_text(json.dumps({k: pending[k] for k in ("staged", "entry")}))
+    original = video.read_bytes()
+    [row] = favorites.index_entries()
+    assert row["favorite_id"] == "101-202"
+    assert Path(row["video_path"]).read_bytes() == b"complete video"
+    assert Path(row["video_path"]) != video
+    assert remove_favorite("101-202")
+    assert video.read_bytes() == original
+    assert not journal.exists()
+
+
+def test_failed_reservation_never_adopts_another_file(monkeypatch, tmp_path):
+    root = _redirect_favorites(monkeypatch, tmp_path)
+    _staged_download(monkeypatch)
+
+    def race(_staged, video):
+        video.write_bytes(b"keep")
+        raise FileExistsError
+
+    monkeypatch.setattr(favorites.os, "link", race)
+    with pytest.raises(FileExistsError):
+        add_favorite(_event(), "synthetic")
+    assert favorites.index_entries() == []
+    assert not remove_favorite("101-202")
+    [video] = (root / "videos").glob("*.mp4")
+    assert video.read_bytes() == b"keep"
+    assert not (root / ".pending-add.json").exists()
+
+
+def test_recovery_retries_after_an_interrupted_resume(monkeypatch, tmp_path):
+    root = _redirect_favorites(monkeypatch, tmp_path)
+    video = _crash_during_publish(root)
+
+    def interrupt(source, target):
+        target.write(source.read(2))
+        raise OSError("temporary failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(favorites.shutil, "copyfileobj", interrupt)
+        with pytest.raises(OSError, match="temporary failure"):
+            favorites.favorite_events()
+    assert (root / ".pending-add.json").is_file()
+    assert video.read_bytes() == b"compl"
+    [event] = favorites.favorite_events()
+    assert event["_favorite_id"] == "101-202"
+    assert video.read_bytes() == b"complete video"
+    assert not (root / ".pending-add.json").exists()
+
+
+def test_pending_good_stage_survives_a_missing_target(monkeypatch, tmp_path):
+    root = _redirect_favorites(monkeypatch, tmp_path)
+    video = _crash_during_publish(root)
+    video.unlink()
+    journal = root / ".pending-add.json"
+    pending = json.loads(journal.read_text())
+    pending.pop("copy", None)
+    journal.write_text(json.dumps(pending))
+    [event] = favorites.favorite_events()
+    assert event["_favorite_id"] == "101-202"
+    assert video.read_bytes() == b"complete video"
+    assert not journal.exists()
+
+
+def test_failed_thumbnail_reservation_preserves_other_file(monkeypatch, tmp_path):
+    root = _redirect_favorites(monkeypatch, tmp_path)
+    _staged_download(monkeypatch)
+    original_open = Path.open
+
+    def race(path, mode="r", *args, **kwargs):
+        if mode == "xb" and path.parent == root / "thumbnails":
+            path.write_bytes(b"keep")
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", race)
+    with pytest.raises(FileExistsError):
+        add_favorite(_event(), "synthetic", thumbnail_bytes=b"png")
+    assert not favorites.index_entries()
+    [image] = (root / "thumbnails").glob("*.png")
+    assert image.read_bytes() == b"keep"

@@ -342,7 +342,7 @@ def _write_favorite_locked(root, event, staging_path, thumbnail_bytes):
                     raise ArchiveError("The archived clip is unavailable")
                 # The original row and thumbnail still belong to this event.
                 # Restore its bytes exclusively, even if the camera was renamed.
-                _publish_video(staging_path, video)
+                _publish_clip(root, staging_path, entries, item, None)
             return item
     video_path = root / "videos" / video_filename(event)
     thumb = root / "thumbnails" / f"{video_path.stem}.png" if thumbnail_bytes else None
@@ -362,25 +362,37 @@ def _write_favorite_locked(root, event, staging_path, thumbnail_bytes):
     return _publish_clip(root, staging_path, entries, entry, thumbnail_bytes)
 
 
-def _publish_clip(root, staging_path, entries, entry, thumbnail):
-    video_path = Path(entry["video_path"])
-    # A journal moves the recovery boundary ahead of public filenames. A
-    # completed video link without its final index can be recovered on reopen.
+def _publish_clip(root, staging_path, entries, entry, thumbnail, *, unindexed=None):
+    video_path = Path(entry["video_path"]) if entry else unindexed
     journal = root / ".pending-add.json"
-    pending = {"entry": _portable_entry(entry), "staged": staging_path.name}
-    atomic_write_json(journal, pending, prefix=".pending-")
+    staged_info = staging_path.lstat()
+    pending = {
+        "entry": _portable_entry(entry) if entry else None,
+        "video": video_path.name,
+        "staged": staging_path.name,
+        "source": [*_file_id(staged_info), staged_info.st_size],
+    }
     if thumbnail:
         with Path(entry["thumbnail_path"]).open("xb") as out:
+            pending["thumbnail"] = _file_id(os.fstat(out.fileno()))
+            atomic_write_json(journal, pending, prefix=".pending-")
             if isinstance(thumbnail, Path):
                 with thumbnail.open("rb") as source:
                     shutil.copyfileobj(source, out)
             else:
                 out.write(thumbnail)
+    else:
+        atomic_write_json(journal, pending, prefix=".pending-")
     _publish_video(staging_path, video_path)
     staging_path.unlink()
-    _write_index(root, [*entries, entry])
+    if entry is not None and entry not in entries:
+        _write_index(root, [*entries, entry])
     journal.unlink()
     return entry
+
+
+def _file_id(info: os.stat_result) -> list[int]:
+    return [info.st_dev, info.st_ino]
 
 
 def _publish_video(staged: Path, video: Path) -> None:
@@ -394,14 +406,73 @@ def _publish_video(staged: Path, video: Path) -> None:
     # FAT and some network shares have no hard links. Keep exclusive creation.
     with staged.open("rb") as source:
         fd = os.open(video, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        try:
-            with os.fdopen(fd, "wb") as output:
+        with os.fdopen(fd, "wb") as output:
+            info = os.fstat(fd)
+            try:
+                # The transaction lock covers the journal and destination. Record
+                # the exclusive reservation before exposing even one copied byte.
+                journal = video.parent.parent / ".pending-add.json"
+                pending = json.loads(journal.read_text(encoding="utf-8"))
+                pending["copy"] = _file_id(info)
+                atomic_write_json(journal, pending, prefix=".pending-")
                 shutil.copyfileobj(source, output)
                 output.flush()
-                os.fsync(output.fileno())
-        except BaseException:
-            video.unlink(missing_ok=True)
-            raise
+                os.fsync(fd)
+            except BaseException:
+                with contextlib.suppress(FileNotFoundError):
+                    if os.path.samestat(info, video.lstat()):
+                        video.unlink()
+                raise
+
+
+def _resume_copy(staged: Path, video: Path, identity) -> bool:
+    """Append only to our original exclusive file with an intact prefix."""
+    if identity != _file_id(video.lstat()):
+        return False
+    with (
+        staged.open("rb") as source,
+        os.fdopen(os.open(video, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK), "r+b") as target,
+    ):
+        info = os.fstat(target.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or identity != _file_id(info):
+            return False
+        # Inodes can be reused. Never truncate an edited or replacement clip.
+        while chunk := target.read(1024 * 1024):
+            if chunk != source.read(len(chunk)):
+                return False
+        shutil.copyfileobj(source, target)
+        target.flush()
+        os.fsync(target.fileno())
+        return os.path.samestat(info, video.lstat())
+
+
+def _recover_video(journal: Path, pending: dict, staged: Path, video: Path) -> Path | None:
+    source = pending.get("source")
+    if not _file_present(staged):
+        if not _file_present(video):
+            return None
+        # A failed exclusive create can leave a different file at this path.
+        # Older journals predate file identities and only recorded the name.
+        if source is not None:
+            info = video.lstat()
+            if _file_id(info) != pending.get("copy", source[:2]) or info.st_size != source[2]:
+                return None
+        return video
+
+    info = staged.lstat()
+    if source is not None and source != [info.st_dev, info.st_ino, info.st_size]:
+        raise ArchiveError("Pending Favorite staging file changed")
+    if _file_present(video):
+        if staged.samefile(video) or _resume_copy(staged, video, pending.get("copy")):
+            return video
+        # A legacy journal or a replacement file cannot prove ownership.
+        # Keep that file and give the staged recording a separate name.
+        video = video.with_name(f"recovered-{os.urandom(12).hex()}{video.suffix}")
+        pending["video"] = video.name
+        pending.pop("copy", None)
+        atomic_write_json(journal, pending, prefix=".pending-")
+    _publish_video(staged, video)
+    return video
 
 
 def _recover_add(root: Path, entries: list[dict]) -> None:
@@ -417,25 +488,43 @@ def _recover_add(root: Path, entries: list[dict]) -> None:
         raise ArchiveError("Unreadable pending Favorite") from exc
     if not isinstance(staged, str) or not re.fullmatch(r"\.download-[a-z0-9_]+\.part", staged):
         raise ArchiveError("Invalid pending Favorite file")
-    _validate_entry(root, entry)
-    staging_path = root / "videos" / staged
-    if (
-        _file_present(staging_path)
-        and _file_present(Path(entry["video_path"]))
-        and not staging_path.samefile(entry["video_path"])
+    if "source" in pending and (
+        not isinstance(pending["source"], list)
+        or len(pending["source"]) != 3
+        or any(type(value) is not int for value in pending["source"])
     ):
-        raise ArchiveError("Pending Favorite conflicts with another clip")
-    existing = next((e for e in entries if e["favorite_id"] == entry["favorite_id"]), None)
-    if existing is not None:
+        raise ArchiveError("Invalid pending Favorite source")
+    existing = None
+    if entry is not None:
+        _validate_entry(root, entry)
+        existing = next((e for e in entries if e["favorite_id"] == entry["favorite_id"]), None)
+    videos = root / "videos"
+    video = Path(_local_path(videos, pending.get("video") or (entry and entry["video_path"])))
+    staging_path = videos / staged
+    if video == staging_path or video.suffix.lower() not in _VIDEO_EXTENSIONS:
+        raise ArchiveError("Invalid pending Favorite destination")
+    if any(row is not existing and row["video_path"] == str(video) for row in entries):
+        raise ArchiveError("Pending Favorite conflicts with another entry")
+    if (
+        existing
+        and existing != entry
+        and existing != dict(entry, video_path=str(video), filename=video.name)
+    ):
+        raise ArchiveError("Pending Favorite conflicts with the existing index")
+
+    video = _recover_video(journal, pending, staging_path, video)
+    if entry and video is not None:
+        if str(video) != entry["video_path"]:
+            entry = dict(entry, video_path=str(video), filename=video.name)
         if existing != entry:
-            raise ArchiveError("Pending Favorite conflicts with the existing index")
-    elif _file_present(Path(entry["video_path"])):
-        if any(row["video_path"] == entry["video_path"] for row in entries):
-            raise ArchiveError("Pending Favorite conflicts with another entry")
-        entries.append(entry)
-        _write_index(root, entries)
-    elif entry.get("thumbnail_path"):
-        Path(entry["thumbnail_path"]).unlink(missing_ok=True)
+            if existing is not None:
+                entries.remove(existing)
+            entries.append(entry)
+            _write_index(root, entries)
+    elif not existing and entry and entry.get("thumbnail_path") and pending.get("thumbnail"):
+        thumb = Path(entry["thumbnail_path"])
+        if _file_present(thumb) and _file_id(thumb.lstat()) == pending["thumbnail"]:
+            thumb.unlink()
     staging_path.unlink(missing_ok=True)
     journal.unlink()
 
@@ -658,6 +747,7 @@ def rebuild_index(root: Path) -> int:
         index = _read_index(root)
         skipped = index.get("_skipped", 0)
         if not skipped:
+            _recover_add(root, index["favorites"])
             return 0
         with tempfile.NamedTemporaryFile(
             dir=root, prefix="index-backup-", suffix=".json", delete=False
@@ -667,6 +757,7 @@ def rebuild_index(root: Path) -> int:
             os.fsync(backup.fileno())
         _check_owner(root)
         _write_index(root, index["favorites"])
+        _recover_add(root, index["favorites"])
         _read_index(root)
     return skipped
 
@@ -852,6 +943,6 @@ def copy_local_clip(path: Path, target: Path) -> None:
                 entry = dict(row, video_path=str(video), thumbnail_path=str(image) if image else "")
                 _publish_clip(target, staged, entries, entry, thumb)
             else:
-                _publish_video(staged, video)
+                _publish_clip(target, staged, entries, None, None, unindexed=video)
     finally:
         staged.unlink(missing_ok=True)

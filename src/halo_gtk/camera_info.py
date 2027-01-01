@@ -42,6 +42,16 @@ _SENSITIVE_KEY_PARTS = {
     "longitude",
     "mac",
     "password",
+    "firstname",
+    "lastname",
+    "phone",
+    "telephone",
+    "postal",
+    "postcode",
+    "zip",
+    "zipcode",
+    "serial",
+    "serialnumber",
     "secret",
     "token",
     "url",
@@ -260,10 +270,12 @@ def _is_sensitive_key(key: str) -> bool:
     words = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", key)
     words = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", words).lower()
     parts = set(re.split(r"[^a-z0-9]+", words))
-    network_name = "name" in parts and (
-        "wifi" in parts or "network" in parts or {"wi", "fi"} <= parts
-    )
-    return network_name or bool(parts & _SENSITIVE_KEY_PARTS)
+    wifi = "wifi" in parts or {"wi", "fi"} <= parts
+    if wifi and words.endswith("network"):
+        return True
+    if "name" in parts and (wifi or parts & {"first", "last", "owner", "user", "users", "network"}):
+        return True
+    return bool(parts & _SENSITIVE_KEY_PARTS)
 
 
 def _format_value(value: Any) -> str:

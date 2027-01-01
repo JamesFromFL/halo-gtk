@@ -1271,7 +1271,7 @@ class SettingsPage(Gtk.Box):
                 message = (
                     "Favorites repaired. The previous index is in the archive folder."
                     if skipped
-                    else "Favorites needs no repair."
+                    else "Favorites checked. The index is up to date."
                 )
             GLib.idle_add(finish, message)
 

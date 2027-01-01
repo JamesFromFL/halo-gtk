@@ -15,6 +15,7 @@ import concurrent.futures
 import contextlib
 import logging
 import math
+import re
 import time
 import uuid
 import weakref
@@ -181,6 +182,26 @@ class _StreamResources:
     async def close_for_client(self):
         await self.cleanup()
         await self.cleanup_complete.wait()
+
+
+def _log_gst_issue(label, message, error):
+    # Error messages and debug strings can contain media URLs and paths.
+    _log.warning(
+        "%s (domain=%s code=%s element=%s)",
+        label,
+        getattr(error, "domain", "unknown"),
+        getattr(error, "code", "unknown"),
+        getattr(getattr(message, "src", None), "name", "unknown"),
+    )
+
+
+def _ring_close_code(value):
+    # Ring close reasons arrive as numbers or text. Never log free-form reasons.
+    if type(value) is int and -(2**31) <= value < 2**32:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,10}", value):
+        return value
+    return "unknown"
 
 
 def _video_rgb(frame):
@@ -528,7 +549,7 @@ class LiveStreamView(Gtk.Box):
     def _on_audio_error(self, bus, message, token):
         if token != self._stream_token or self._audio_watch is None or bus != self._audio_watch[0]:
             return
-        _log.warning("Local audio output failed: %s", message.parse_error()[0])
+        _log_gst_issue("Local audio output failed", message, message.parse_error()[0])
         self._audio_unavailable()
 
     def _audio_push_failed(self, token, output):
@@ -810,6 +831,9 @@ class LiveStreamView(Gtk.Box):
                     except Exception as exc:
                         _log.debug("ICE candidate parse error: %s", exc)
                 elif getattr(msg, "error_code", None) is not None:
+                    _log.warning(
+                        "Ring ended the stream (code=%s)", _ring_close_code(msg.error_code)
+                    )
                     view._spawn_resource_task(
                         resources,
                         view._terminate_resources(
@@ -1484,8 +1508,7 @@ class LiveStreamView(Gtk.Box):
 
     def _on_gst_message(self, _bus, message) -> None:
         if message.type == Gst.MessageType.ERROR:
-            err, _debug = message.parse_error()
-            _log.warning("GStreamer error (%s)", type(err).__name__)
+            _log_gst_issue("GStreamer error", message, message.parse_error()[0])
             resources = self._resources
             if resources is not None and self._is_current_resources(resources):
                 self._submit(
@@ -1498,5 +1521,4 @@ class LiveStreamView(Gtk.Box):
                     "GStreamer failure cleanup",
                 )
         elif message.type == Gst.MessageType.WARNING:
-            err, debug = message.parse_warning()
-            _log.warning("GStreamer warning from %s: %s (%s)", message.src.name, err, debug)
+            _log_gst_issue("GStreamer warning", message, message.parse_warning()[0])

@@ -241,8 +241,13 @@ async def test_retired_receiver_does_not_republish_converted_frame(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("code", [0, "0", 401])
-async def test_explicit_ring_close_code_retires_view_without_stall_timeout(monkeypatch, code):
+@pytest.mark.parametrize(
+    "code, logged",
+    [(0, "0"), ("0", "0"), (401, "401"), ("-10", "-10"), ("401 Private", "unknown")],
+)
+async def test_explicit_ring_close_code_retires_view_without_stall_timeout(
+    monkeypatch, caplog, code, logged
+):
     messages, idle = [], []
     device = FakeDevice()
     device.name = "Camera"
@@ -262,10 +267,13 @@ async def test_explicit_ring_close_code_retires_view_without_stall_timeout(monke
         messages[0](webrtcstream.RingWebRtcMessage())
         await asyncio.sleep(0)
         assert not resources.cleanup_started
-        messages[0](webrtcstream.RingWebRtcMessage(error_code=code, error_message="closed"))
+        messages[0](webrtcstream.RingWebRtcMessage(error_code=code, error_message="Private reason"))
         await asyncio.wait_for(resources.cleanup_complete.wait(), 0.25)
         assert view._resources is None and resources.recovery_at is None
         assert len(idle) == 1 and idle[0][1:3] == (1, "failed")
+        assert idle[0][3] == "Ring ended the stream. Select Play to retry."
+        assert f"Ring ended the stream (code={logged})" in caplog.text
+        assert "Private" not in caplog.text
         assert device.closed_sessions == ["session"]
     finally:
         await resources.cleanup()
