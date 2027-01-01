@@ -178,6 +178,9 @@ class _CommandTransport:
         with admission() if admission is not None else nullcontext():
             pass
         self.inventory_requests.append((asset_id, epoch))
+        if admission is not None and not self.send_calls:
+            await self.on_message(DeviceInfoDocList(asset_id, self.documents))
+            return
         if self.send_behavior == "reconcile-unrelated":
             await self.on_message(DeviceInfoDocUpdate("asset-1", (_contact(faulted=True),)))
         if self.send_behavior == "reconcile-foreign-collision":
@@ -1182,5 +1185,35 @@ async def test_review_still_rejects_changed_panel_or_new_bypass_at_admission(upd
         )
         assert not result.confirmed
         assert not transport.send_calls
+    finally:
+        await _stop(stop, task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("age", [31, 59, 61])
+async def test_dialog_lifetime_is_independent_of_cached_panel_age(age):
+    now = [100.0]
+    service, transport, stop, task = await _start_service(
+        (_panel(),), monotonic_clock=lambda: now[0]
+    )
+    try:
+        now[0] += 29
+        prepared = await service.prepare_mode("location-1")
+        assert prepared.location.assets[0].inventory_monotonic == now[0]
+        now[0] += age
+        result = await service.request_mode(
+            "location-1",
+            AlarmMode.AWAY,
+            expected_revision=prepared.location.revision,
+            approval_id=prepared.approval_id,
+        )
+        if age > 60:
+            assert result.code == "approval-expired"
+            assert not transport.send_calls
+            assert len(transport.inventory_requests) == 1
+        else:
+            assert result.confirmed
+            assert len(transport.send_calls) == 1
+            assert len(transport.inventory_requests) == 2
     finally:
         await _stop(stop, task)

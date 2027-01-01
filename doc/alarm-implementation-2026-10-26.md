@@ -50,8 +50,10 @@ blocks new commands and revokes pending approvals while existing connections
 continue monitoring until a complete read confirms membership.
 
 Mode preflight only waits for the panel hub, even during a full inventory refresh.
-Mode dialogs use service-issued approval tokens, valid for sixty seconds, and
-inventory evidence no older than thirty seconds at the send boundary. Linux
+Each dialog starts with a fresh inventory read and a sixty-second approval.
+If the panel inventory is over thirty seconds old when confirmed, Halo reads
+it again without extending the approval. The same freshness check applies
+immediately before sending. Linux
 boottime is used where available so suspend does not extend those ages. Client
 generation, location/asset/panel identity, epoch, panel revision, authorization
 and reviewed bypass devices are checked again immediately before sending. Changes

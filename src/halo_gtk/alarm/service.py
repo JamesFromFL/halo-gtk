@@ -519,24 +519,20 @@ class RingAlarmService:
         location = self.snapshot.find_location(location_id)
         if location is None or self._closed:
             return AlarmModePreparation(code="location-unavailable")
-        if not self._fresh_inventory(location) or location_id in self._uncertain_inventory:
-            refreshed = await self.refresh(location_id, force=True, panel_only=True)
-            location = self.snapshot.find_location(location_id)
-            # A missing optional bridge must not override a newly authoritative
-            # panel response. Mode admission still checks the unique panel asset.
-            if refreshed.status is not AlarmRefreshStatus.REFRESHED and (
-                location is None or not self._fresh_inventory(location)
-            ):
-                return AlarmModePreparation(code=refreshed.code or "inventory-incomplete")
+        self._approvals.pop(location_id, None)
+        refreshed = await self.refresh(location_id, force=True, panel_only=True)
+        if refreshed.status is not AlarmRefreshStatus.REFRESHED:
+            return AlarmModePreparation(code=refreshed.code or "inventory-incomplete")
+        location = self.snapshot.find_location(location_id)
         if location_id in self._active_modes:
             return AlarmModePreparation(code="busy")
         if location is None or not location.can_set_mode or not self._fresh_inventory(location):
             return AlarmModePreparation(
                 location=location,
-                code=location.command_unavailable_reason if location else "location-unavailable",
+                code=(location.command_unavailable_reason or "state-too-old")
+                if location
+                else "location-unavailable",
             )
-        panel = location.security_panel
-        assert panel is not None
         uncertain_error = self._uncertain_error(location)
         if uncertain_error is not None:
             return AlarmModePreparation(location=location, code=uncertain_error)
@@ -644,28 +640,22 @@ class RingAlarmService:
     def _approval_error(
         self, location: AlarmLocationSnapshot, target: AlarmMode, approval_id: str | None
     ) -> str | None:
+        if approval_id is not None:
+            approval = self._approvals.get(location.location_id)
+            if (
+                approval is None
+                or approval.token != approval_id
+                or not 0 <= self._monotonic_clock() - approval.issued_at <= self._approval_lifetime
+            ):
+                return "approval-expired"
+            if approval.review != location.mode_review():
+                return "approval-stale"
+            if approval.target is not None and approval.target is not target:
+                return "approval-stale"
+            approval.target = target
         if not self._fresh_inventory(location):
             return "state-too-old"
-        uncertain_error = self._uncertain_error(location)
-        if uncertain_error is not None:
-            return uncertain_error
-        if approval_id is None:
-            # Compatibility for immediate provider callers. GTK uses a prepared
-            # token so time spent in confirmation/bypass dialogs is bounded.
-            return None
-        approval = self._approvals.get(location.location_id)
-        if (
-            approval is None
-            or approval.token != approval_id
-            or not 0 <= self._monotonic_clock() - approval.issued_at <= self._approval_lifetime
-        ):
-            return "approval-expired"
-        if approval.review != location.mode_review():
-            return "approval-stale"
-        if approval.target is not None and approval.target is not target:
-            return "approval-stale"
-        approval.target = target
-        return None
+        return self._uncertain_error(location)
 
     def _remember_uncertain(self, location_id: str) -> None:
         current = self._store.snapshot.find_location(location_id)
@@ -1065,6 +1055,21 @@ class RingAlarmService:
                 confirmed_mode=location.mode,
                 code="revision-mismatch",
             )
+        # A long dialog can outlive the panel inventory. Renew the read only,
+        # keeping the original approval deadline and rechecking all policy below.
+        if (
+            approval_id is not None
+            and self._approval_error(location, target, approval_id) == "state-too-old"
+        ):
+            refreshed = await self.refresh(location_id, force=True, panel_only=True)
+            location = self.snapshot.find_location(location_id)
+            if refreshed.status is not AlarmRefreshStatus.REFRESHED or location is None:
+                return self._command_result(
+                    AlarmCommandStatus.UNAVAILABLE,
+                    location_id,
+                    target,
+                    code=refreshed.code or "inventory-incomplete",
+                )
         panel = location.security_panel
         if not location.can_set_mode or panel is None:
             return self._command_result(

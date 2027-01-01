@@ -289,3 +289,16 @@ async def test_panel_preflight_never_waits_for_an_optional_bridge(parallel_refre
     finally:
         stop.set()
         await task
+
+
+@pytest.mark.asyncio
+async def test_a_failed_panel_preflight_cannot_use_recent_cached_data():
+    service, transport, stop, task = await _start()
+    transport.behavior = "none"
+    try:
+        prepared = await service.prepare_mode("loc")
+        assert not prepared.approval_id
+        assert prepared.code == "refresh-timeout"
+    finally:
+        stop.set()
+        await task

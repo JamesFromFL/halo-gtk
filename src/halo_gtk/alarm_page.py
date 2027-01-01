@@ -121,6 +121,16 @@ _KIND_ICONS = {
 }
 
 _UNAVAILABLE_REASONS = {
+    "approval-expired": "Alarm confirmation expired. Review the current status again.",
+    "approval-stale": "The security panel changed. Review its status again.",
+    "inventory-incomplete": "The security panel did not report its full inventory.",
+    "refresh-timeout": "The security panel did not respond in time. Refresh before trying again.",
+    "state-too-old": "Alarm status is too old to send this request. Refresh and try again.",
+    "fresh-inventory-required": "Refresh Alarm status to check the previous request first.",
+    "busy": "Wait for the current mode request to finish.",
+    "invalid-mode": "This Alarm mode is unavailable.",
+    "discovery-unavailable": "Ring could not confirm access to this Alarm location.",
+    "authentication-required": "Sign in to Ring again to restore Alarm control.",
     "service-stopped": "Alarm control is not connected.",
     "service-failed": "The Alarm service is unavailable.",
     "location-unavailable": "This Alarm location is unavailable.",
@@ -1194,8 +1204,11 @@ class AlarmPage(Gtk.Box):
             or target is current.mode
             or not phase_allows_target(current.phase, target)
         ):
+            reason = preparation.code or (current.command_unavailable_reason if current else None)
             self._add_toast(
-                "Alarm control is unavailable until fresh status and permission are confirmed."
+                _UNAVAILABLE_REASONS.get(
+                    reason, "Alarm status changed. Review it before trying again."
+                )
             )
             return False
         self._approval_ids[location_id] = preparation.approval_id

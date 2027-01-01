@@ -694,3 +694,16 @@ def test_mode_dialog_survives_an_unrelated_sensor_change():
         "approved",
     )
     assert submitted == [(client, current, AlarmMode.DISARMED, ())]
+
+
+def test_mode_preflight_and_expiry_have_specific_reasons():
+    for code in (
+        "approval-expired",
+        "approval-stale",
+        "inventory-incomplete",
+        "state-too-old",
+        "refresh-timeout",
+        "fresh-inventory-required",
+        "busy",
+    ):
+        assert alarm_page_module._UNAVAILABLE_REASONS[code]
