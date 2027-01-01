@@ -135,6 +135,7 @@ class _DeviceState:
     epoch: int
     updated_at: float
     live_signal: AlarmSignal | None = None
+    last_alarm: tuple[AlarmSignal, float] | None = None
 
 
 @dataclass(slots=True)
@@ -669,6 +670,14 @@ def _live_signal(patch, raw_type: str) -> AlarmSignal | None:
     return None if signal is AlarmSignal.UNKNOWN else signal
 
 
+def _last_alarm(signal: AlarmSignal | None, now: float, previous: _DeviceState | None):
+    if signal is AlarmSignal.NONE:
+        return None
+    if signal is None or signal is AlarmSignal.UNRECOGNIZED:
+        return previous.last_alarm if previous else None
+    return (signal, now)
+
+
 def _normalize_device(
     location_id: str,
     asset: _AssetState,
@@ -1070,11 +1079,17 @@ class AlarmStateStore:
                 and previous.live_signal == live_signal
             )
             if unchanged:
+                previous.last_alarm = _last_alarm(live_signal, now, previous)
                 replacement[document.zid] = previous
             else:
                 replacement[document.zid] = _DeviceState(
                     data=data,
                     live_signal=live_signal,
+                    last_alarm=_last_alarm(
+                        live_signal,
+                        now,
+                        previous if live_signal is AlarmSignal.UNRECOGNIZED else None,
+                    ),
                     revision=(previous.revision + 1 if previous else 1),
                     epoch=location.epoch,
                     updated_at=now,
@@ -1125,6 +1140,7 @@ class AlarmStateStore:
             merged = dict(previous.data) if previous else {}
             merged.update(patch)
             live_signal = _live_signal(patch, merged.get("deviceType", ""))
+            last_alarm = _last_alarm(live_signal, now, previous)
             if previous is not None and not patch.keys() & {
                 "alarmInfo",
                 "alarmStatus",
@@ -1143,11 +1159,14 @@ class AlarmStateStore:
                 replacement[document.zid] = _DeviceState(
                     data=merged,
                     live_signal=live_signal,
+                    last_alarm=last_alarm,
                     revision=(previous.revision + 1 if previous else 1),
                     epoch=location.epoch,
                     updated_at=now,
                 )
                 changed = True
+            else:
+                previous.last_alarm = last_alarm
 
         target_stale = asset.stale or asset.connection is not AlarmConnectionStatus.ONLINE
         target_inventory = AlarmInventoryStatus.STALE if target_stale else asset.inventory
@@ -1318,6 +1337,17 @@ class AlarmStateStore:
             signal=signal,
             triggered=triggered,
             transition_deadline=panel.transition_deadline if panel_is_fresh else None,
+            last_alarm=max(
+                (
+                    device.last_alarm
+                    for asset in location.assets.values()
+                    for device in asset.devices.values()
+                    if device.last_alarm is not None
+                    and device.live_signal in (None, AlarmSignal.UNRECOGNIZED)
+                ),
+                key=lambda report: report[1],
+                default=None,
+            ),
             assets=assets,
             can_set_mode=can_set_mode,
             command_unavailable_reason=reason,

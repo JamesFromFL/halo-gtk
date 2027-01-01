@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 
 from halo_gtk.alarm.models import (
     AlarmAccountSnapshot,
@@ -10,6 +11,7 @@ from halo_gtk.alarm.models import (
     AlarmMode,
     AlarmPhase,
     AlarmServiceStatus,
+    AlarmSignal,
 )
 
 
@@ -18,6 +20,24 @@ class SecuritySummary:
     title: str
     detail: str
     severity: str = "neutral"
+
+
+def signal_label(signal: AlarmSignal) -> str:
+    return {
+        AlarmSignal.NONE: "Alarm",
+        AlarmSignal.BURGLAR: "Burglar alarm",
+        AlarmSignal.FIRE: "Fire alarm",
+        AlarmSignal.CARBON_MONOXIDE: "Carbon monoxide alarm",
+        AlarmSignal.FIRE_OR_CARBON_MONOXIDE: "Fire or carbon monoxide alarm",
+        AlarmSignal.PANIC: "Panic alarm",
+        AlarmSignal.UNKNOWN: "Alarm",
+        AlarmSignal.UNRECOGNIZED: "Unrecognised alarm state",
+    }[signal]
+
+
+def last_alarm_title(report: tuple[AlarmSignal, float]) -> str:
+    signal, received_at = report
+    return f"Last reported: {signal_label(signal)} at {datetime.fromtimestamp(received_at):%H:%M}"
 
 
 def security_summary(snapshot: AlarmAccountSnapshot | None, *, signed_in: bool) -> SecuritySummary:
@@ -40,6 +60,14 @@ def security_summary(snapshot: AlarmAccountSnapshot | None, *, signed_in: bool) 
         names = ", ".join(loc.name or "Ring location" for loc in alarming)
         return SecuritySummary(
             "Alarm reported", f"{names} · Open Security for current details.", "error"
+        )
+    retained = [loc for loc in locations if loc.last_alarm]
+    if retained:
+        latest = max(retained, key=lambda loc: loc.last_alarm[1])
+        return SecuritySummary(
+            last_alarm_title(latest.last_alarm),
+            f"{latest.name or 'Ring location'} · Current alarm status unconfirmed. Check Ring.",
+            "warning",
         )
     locations = tuple(loc for loc in locations if not loc.lighting_only)
     if not locations:

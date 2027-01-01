@@ -1254,3 +1254,52 @@ def test_explicit_unrecognized_panel_state_warns_once_without_guessing_an_alarm(
         assert reducer.update(report(state))[0].critical
     else:
         assert events == ()
+
+
+@pytest.mark.parametrize(
+    "alarm,label",
+    [
+        (
+            _device("panel", "security-panel", mode="all", alarmInfo={"state": "burglar-alarm"}),
+            "Burglar alarm",
+        ),
+        (_device("smoke", "alarm.smoke", alarmStatus="active"), "Fire alarm"),
+    ],
+)
+def test_lost_connection_preserves_last_report_time_without_replaying_alert(alarm, label):
+    from datetime import datetime
+
+    from halo_gtk.alarm.events import AlarmEventReducer
+    from halo_gtk.alarm_page import _location_state_title
+    from halo_gtk.overview_state import security_summary
+
+    store, epoch = _registered_store("hub")
+    reducer = AlarmEventReducer()
+    report = store.apply_message("location-1", DeviceInfoDocList("hub", (alarm,)), epoch)
+    assert reducer.update(report)[0].critical
+    expected = f"Last reported: {label} at {datetime.fromtimestamp(report.updated_at):%H:%M}"
+    store._clock = lambda: report.updated_at + 3600
+    store.apply_message(
+        "location-1",
+        DeviceInfoDocUpdate(
+            "hub", (DeviceDocument(alarm.zid, {"zid": alarm.zid, "batteryLevel": 42}),)
+        ),
+        epoch,
+    )
+    stale = store.mark_location_stale("location-1", epoch)
+    assert _location_state_title(stale.locations[0]) == expected
+    assert security_summary(stale, signed_in=True).title == expected
+    assert not stale.locations[0].active_signals
+    assert not any(event.critical for event in reducer.update(stale))
+    epoch = store.begin_epoch("location-1")
+    assert _location_state_title(store.snapshot.locations[0]) == expected
+    store.apply_message(
+        "location-1", SessionInfo((AssetSessionInfo("hub", AlarmConnectionStatus.ONLINE),)), epoch
+    )
+    clear = (
+        _device("panel", "security-panel", mode="none", alarmInfo={"state": "idle"})
+        if alarm.zid == "panel"
+        else _device("smoke", "alarm.smoke", alarmStatus="inactive")
+    )
+    fresh = store.apply_message("location-1", DeviceInfoDocList("hub", (clear,)), epoch)
+    assert "Last reported" not in _location_state_title(fresh.locations[0])

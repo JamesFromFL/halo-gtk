@@ -32,6 +32,7 @@ from halo_gtk.alarm import (  # noqa: E402
     empty_alarm_snapshot,
 )
 from halo_gtk.alarm.policy import phase_allows_target  # noqa: E402
+from halo_gtk.overview_state import last_alarm_title, signal_label  # noqa: E402
 from halo_gtk.ring_client import get_client  # noqa: E402
 
 _WORKING_STATUSES = frozenset(
@@ -167,21 +168,11 @@ def _mode_label(mode: AlarmMode) -> str:
     }[mode]
 
 
-def _signal_label(signal: AlarmSignal) -> str:
-    return {
-        AlarmSignal.NONE: "Alarm",
-        AlarmSignal.BURGLAR: "Burglar alarm",
-        AlarmSignal.FIRE: "Fire alarm",
-        AlarmSignal.CARBON_MONOXIDE: "Carbon monoxide alarm",
-        AlarmSignal.FIRE_OR_CARBON_MONOXIDE: "Fire or carbon monoxide alarm",
-        AlarmSignal.PANIC: "Panic alarm",
-        AlarmSignal.UNKNOWN: "Alarm",
-    }[signal]
-
-
 def _location_state_title(location: AlarmLocationSnapshot) -> str:
     if signals := location.active_signals:
-        return " · ".join(f"{_signal_label(signal)} active" for signal in sorted(signals))
+        return " · ".join(f"{signal_label(signal)} active" for signal in sorted(signals))
+    if location.last_alarm:
+        return last_alarm_title(location.last_alarm)
     if location.lighting_only:
         return "Smart Lighting"
     if location.phase is AlarmPhase.ENTRY_DELAY:
@@ -255,7 +246,7 @@ def _device_state(device: AlarmDeviceSnapshot) -> tuple[str, str]:
         AlarmSignal.NONE,
         AlarmSignal.UNKNOWN,
     }:
-        label, severity = f"{_signal_label(device.signal)} active", "error"
+        label, severity = f"{signal_label(device.signal)} active", "error"
     elif _active(device.contact):
         label, severity = "Open", "warning"
     elif _active(device.tilt):
@@ -836,7 +827,7 @@ class AlarmPage(Gtk.Box):
             ),
             AlarmServiceStatus.RECONNECTING: (
                 "Reconnecting to Ring Alarm",
-                "Last-known values are hidden until current status is available.",
+                "Current status is unavailable while Halo reconnects.",
             ),
             AlarmServiceStatus.OFFLINE: (
                 "Ring Alarm is offline",
@@ -971,6 +962,9 @@ class AlarmPage(Gtk.Box):
         if location.active_signals:
             icon = "alarm-symbolic"
             semantic = "error"
+        elif location.last_alarm:
+            icon = "alarm-symbolic"
+            semantic = "warning"
         elif location.lighting_only:
             icon = "weather-clear-symbolic"
             semantic = "neutral"

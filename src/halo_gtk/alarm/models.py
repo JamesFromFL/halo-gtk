@@ -375,6 +375,7 @@ class AlarmLocationSnapshot:
     revision: int = 0
     epoch: int = 0
     updated_at: float | None = None
+    last_alarm: tuple[AlarmSignal, float] | None = None
 
     def __post_init__(self) -> None:
         _validate_identity(self.location_id, "location_id")
