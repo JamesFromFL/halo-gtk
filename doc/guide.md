@@ -188,11 +188,17 @@ From the original checkout:
 
 The script requires a clean, tracked branch. Commit or stash your changes
 first. It fetches the upstream revision and tests a fast-forward update in a
-temporary checkout and desktop profile. Only after those checks pass does
-it request a normal exit from this checkout's Halo instance. Halo allows up
-to 30 seconds for current media saves, then closes streams during shutdown.
-If the app remains busy, runs on a different desktop, or predates the update
-action, let saves finish, close Halo normally and retry.
+temporary checkout and desktop profile. The check can find GStreamer plugins
+in your user data directory and uses a temporary plugin registry. Once the
+checks pass, the updater requests a normal exit from this checkout's Halo
+instance. Halo allows up to 30 seconds for current media saves, then closes
+streams during shutdown. If the app remains busy, runs on a different desktop,
+or predates the update action, let saves finish, close Halo normally and retry.
+
+The first update from an older checkout runs its existing updater. If only
+that check misses a working per-user plugin, include its directory in
+`GST_PLUGIN_PATH` for that run. If you already use `GST_PLUGIN_PATH_1_0`,
+append the directory there instead.
 
 If final installation fails, the installer attempts to restore the previous
 environment and checkout revision. A branch switch or new edits prevent

@@ -31,6 +31,21 @@ preflight() (
   mkdir -m 700 "$stage/source" "$stage/home" "$stage/runtime"
   git_here archive --format=tar "$1" | tar -x -C "$stage/source"
   export UV_CACHE_DIR="${UV_CACHE_DIR:-$(uv cache dir)}"
+  # Preserve the caller's GStreamer search order before switching profiles.
+  # A colon in a directory name would add unintended search paths.
+  local data="${XDG_DATA_HOME:-}" plugins plugin_key=GST_PLUGIN_PATH existing
+  [[ "$data" = /* ]] || data="$HOME/.local/share"
+  plugins="${data%/}/gstreamer-1.0/plugins"
+  if [[ -d "$plugins" && "$plugins" != *:* ]]; then
+    if [[ -v GST_PLUGIN_PATH_1_0 ]]; then
+      plugin_key=GST_PLUGIN_PATH_1_0
+    fi
+    existing="${!plugin_key-}"
+    if [[ ":${existing}:" != *":$plugins:"* ]]; then
+      export "$plugin_key=${existing:+$existing:}$plugins"
+    fi
+  fi
+  unset GST_REGISTRY GST_REGISTRY_1_0
   export HOME="$stage/home" XDG_RUNTIME_DIR="$stage/runtime"
   export XDG_CONFIG_HOME="$HOME/config" XDG_DATA_HOME="$HOME/data"
   export XDG_STATE_HOME="$HOME/state" XDG_CACHE_HOME="$HOME/cache"

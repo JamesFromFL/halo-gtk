@@ -194,8 +194,18 @@ def test_installer_validates_live_media_runtime_contract():
     assert "pulsesink pipewiresink autoaudiosink" in installer
 
 
-@pytest.mark.parametrize("failure", ["dependency", "activation", "after-swap", None])
-def test_staged_checkout_upgrade_and_failure_recovery(tmp_path, failure):
+@pytest.mark.parametrize(
+    ("failure", "plugin_key"),
+    [
+        ("dependency", None),
+        ("activation", None),
+        ("after-swap", None),
+        (None, None),
+        (None, "GST_PLUGIN_PATH"),
+        (None, "GST_PLUGIN_PATH_1_0"),
+    ],
+)
+def test_staged_checkout_upgrade_and_failure_recovery(tmp_path, failure, plugin_key):
     """Use only local Git, disposable desktop paths and a deterministic fake uv."""
     remote = tmp_path / "upstream"
     checkout = tmp_path / "development checkout"
@@ -218,6 +228,21 @@ def test_staged_checkout_upgrade_and_failure_recovery(tmp_path, failure):
         "UV_CACHE_DIR": str(tmp_path / "uv-cache"),
         "UV_PROJECT_ENVIRONMENT": str(tmp_path / "unrelated-environment"),
     }
+
+    if plugin_key:
+        env.pop("GST_PLUGIN_PATH_1_0", None)
+        env.pop("GST_PLUGIN_PATH", None)
+        data = Path(env["XDG_DATA_HOME"])
+        if plugin_key == "GST_PLUGIN_PATH":
+            env.pop("XDG_DATA_HOME")
+            data = home / ".local/share"
+        else:
+            env["GST_PLUGIN_PATH"] = "/unversioned"
+            env[plugin_key] = "/existing"
+        plugins = data / "gstreamer-1.0/plugins"
+        plugins.mkdir(parents=True)
+        env["GST_REGISTRY"] = str(home / "registry.bin")
+        env["GST_REGISTRY_1_0"] = str(home / "registry-1.bin")
 
     def git(repository, *args):
         return subprocess.check_output(
@@ -252,6 +277,12 @@ checkout = Path(os.environ["CHECKOUT"])
 if sys.argv[1] == "venv":
     env = Path(sys.argv[-1])
     assert str(env) == os.environ["UV_PROJECT_ENVIRONMENT"]
+    if "CHECK_PLUGIN_ENV" in os.environ:
+        import json
+        keys = ("HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "GST_PLUGIN_PATH",
+                "GST_PLUGIN_PATH_1_0", "GST_REGISTRY", "GST_REGISTRY_1_0")
+        with open(os.environ["CHECK_PLUGIN_ENV"], "a") as out:
+            print(json.dumps({key: os.getenv(key) for key in keys}), file=out)
     (env / "bin").mkdir(parents=True)
     (env / "pyvenv.cfg").touch()
     py = env / "bin/python"
@@ -279,10 +310,25 @@ elif "sync" in sys.argv:
     git(remote, "commit", "-qam", "Synthetic upgrade")
     if failure:
         env["FAILURE"] = failure
+    if plugin_key:
+        env["CHECK_PLUGIN_ENV"] = str(tmp_path / "plugin-env")
     result = subprocess.run(
         [checkout / "scripts/update.sh"], env=env, capture_output=True, text=True, timeout=25
     )
     assert bool(result.returncode) == bool(failure), result.stderr
+    if plugin_key:
+        preflight, activation = map(
+            json.loads, Path(env["CHECK_PLUGIN_ENV"]).read_text().splitlines()
+        )
+        assert preflight[plugin_key] == os.pathsep.join(
+            filter(None, [env.get(plugin_key), str(plugins)])
+        )
+        if plugin_key == "GST_PLUGIN_PATH_1_0":
+            assert preflight["GST_PLUGIN_PATH"] == "/unversioned"
+        for key in ("HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
+            assert preflight[key] != env.get(key)
+        assert preflight["GST_REGISTRY"] is preflight["GST_REGISTRY_1_0"] is None
+        assert activation == {key: env.get(key) for key in activation}
     expected = original if failure else git(remote, "rev-parse", "HEAD")
     assert git(checkout, "rev-parse", "HEAD") == expected
     assert launcher.read_bytes() == before
