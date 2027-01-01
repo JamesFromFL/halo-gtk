@@ -8,6 +8,8 @@ from halo_gtk.alarm import (
     AlarmAccountSnapshot,
     AlarmAssetSnapshot,
     AlarmConnectionStatus,
+    AlarmDeviceKind,
+    AlarmDeviceSnapshot,
     AlarmInventoryStatus,
     AlarmLocationSnapshot,
     AlarmMode,
@@ -23,6 +25,11 @@ def _location(name="Home", *, phase=AlarmPhase.IDLE, mode=AlarmMode.DISARMED):
     asset = AlarmAssetSnapshot(
         location_id=name,
         asset_id="hub",
+        devices=(
+            AlarmDeviceSnapshot(
+                name, "hub", "panel", kind=AlarmDeviceKind.SECURITY_PANEL, mode=mode, phase=phase
+            ),
+        ),
         connection=AlarmConnectionStatus.ONLINE,
         inventory=AlarmInventoryStatus.COMPLETE,
     )
@@ -101,9 +108,17 @@ def test_stale_observations_take_priority_over_retained_transition(stale_source)
     if stale_source == "service":
         status = AlarmServiceStatus.OFFLINE
     elif stale_source == "connection":
-        location = replace(location, connection=AlarmConnectionStatus.OFFLINE)
+        location = replace(
+            location,
+            connection=AlarmConnectionStatus.OFFLINE,
+            assets=(replace(location.assets[0], connection=AlarmConnectionStatus.OFFLINE),),
+        )
     elif stale_source == "inventory":
-        location = replace(location, inventory=AlarmInventoryStatus.PARTIAL)
+        location = replace(
+            location,
+            inventory=AlarmInventoryStatus.PARTIAL,
+            assets=(replace(location.assets[0], inventory=AlarmInventoryStatus.PARTIAL),),
+        )
     else:
         location = replace(location, assets=(replace(location.assets[0], stale=True),))
 
@@ -174,3 +189,33 @@ def test_reported_alarm_takes_priority_over_delays_and_lost_connection(evidence)
     assert security_summary(snapshot, signed_in=True) == SecuritySummary(
         "Alarm reported", "Office · Open Security for current details.", "error"
     )
+
+
+@pytest.mark.parametrize("other", ["bridge", "second-home"])
+@pytest.mark.parametrize(
+    "phase,title", [(AlarmPhase.ENTRY_DELAY, "Entry delay"), (AlarmPhase.IDLE, "Armed · Away")]
+)
+def test_unrelated_gaps_do_not_hide_a_current_panel(other, phase, title):
+    location = _location(mode=AlarmMode.AWAY, phase=phase)
+    if other == "bridge":
+        bridge = AlarmAssetSnapshot(
+            "Home",
+            "bridge",
+            kind="beams_bridge_v1",
+            connection=AlarmConnectionStatus.OFFLINE,
+            stale=True,
+        )
+        locations = (
+            replace(
+                location, inventory=AlarmInventoryStatus.PARTIAL, assets=(*location.assets, bridge)
+            ),
+        )
+    else:
+        offline = _location("Other")
+        locations = (location, replace(offline, assets=(replace(offline.assets[0], stale=True),)))
+    result = security_summary(
+        _snapshot(*locations, status=AlarmServiceStatus.DEGRADED), signed_in=True
+    )
+    assert result.title == title
+    assert "Home" in result.detail
+    assert "unavailable" in result.detail

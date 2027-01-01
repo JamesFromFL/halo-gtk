@@ -429,7 +429,8 @@ Ring app or keypad available for critical response. See
 Overview and Security give active sensor signals priority over the panel mode.
 A missed inventory deadline marks affected readings stale. A disconnected
 lighting bridge can leave the location incomplete while healthy sensors
-continue to report changes. After an interruption, check Ring for missed events.
+continue to report changes. Overview keeps current panel modes and delays
+visible when a bridge or another location is offline. After an interruption, check Ring for missed events.
 
 Recognized current Alarm signals can produce desktop alerts while Halo runs.
 By default, **Alarm Connection Loss** warns once after three minutes without a
