@@ -250,6 +250,15 @@ def _file_present(path: Path) -> bool:
     return True
 
 
+def _confirm_missing_clip(path: Path) -> bool:
+    """Only explicit edits can act on a missing file in a readable directory."""
+    try:
+        with os.scandir(path.parent) as files:
+            return all(item.name != path.name for item in files)
+    except FileNotFoundError:
+        return False
+
+
 def _index_entries_locked(root: Path, *, writing=False) -> list[dict[str, Any]]:
     index = _read_index(root)
     entries = index["favorites"]
@@ -309,7 +318,10 @@ def _new_staging_path(root: Path, event) -> Path:
 
 def _stage_clip(root: Path) -> Path:
     _prepare_archive(root)
-    (root / "videos").mkdir(exist_ok=True, mode=0o700)
+    videos = root / "videos"
+    if not videos.is_dir() and _read_index(root)["favorites"]:
+        raise ArchiveError("The Favorites video folder is unavailable")
+    videos.mkdir(exist_ok=True, mode=0o700)
     (root / "thumbnails").mkdir(exist_ok=True, mode=0o700)
     with tempfile.NamedTemporaryFile(
         dir=root / "videos", prefix=".download-", suffix=".part", delete=False
@@ -324,8 +336,13 @@ def _write_favorite_locked(root, event, staging_path, thumbnail_bytes):
     favorite_id = favorite_id_for_event(event)
     for item in entries:
         if item["favorite_id"] == favorite_id:
-            if not _file_present(Path(item["video_path"])):
-                raise ArchiveError("The archived clip is unavailable")
+            video = Path(item["video_path"])
+            if not _file_present(video):
+                if not _confirm_missing_clip(video):
+                    raise ArchiveError("The archived clip is unavailable")
+                # The original row and thumbnail still belong to this event.
+                # Restore its bytes exclusively, even if the camera was renamed.
+                _publish_video(staging_path, video)
             return item
     video_path = root / "videos" / video_filename(event)
     thumb = root / "thumbnails" / f"{video_path.stem}.png" if thumbnail_bytes else None
@@ -461,12 +478,14 @@ def _remove_favorite_locked(root: Path, event_or_id) -> bool:
             continue
         if expected and entry["video_path"] != expected:
             return False
-        if not _file_present(Path(entry["video_path"])):
+        video = Path(entry["video_path"])
+        present = _file_present(video)
+        if not present and not _confirm_missing_clip(video):
             return False
-        # Leave the metadata intact until the clip really is gone.
         if entry.get("thumbnail_path"):
             Path(entry["thumbnail_path"]).unlink(missing_ok=True)
-        Path(entry["video_path"]).unlink()
+        if present:
+            video.unlink()
         _write_index(root, [row for row in entries if row is not entry])
         return True
     return False

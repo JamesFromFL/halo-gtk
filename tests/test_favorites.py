@@ -559,9 +559,72 @@ def test_missing_metadata_survives_add_and_remove_of_another_clip(monkeypatch, t
     path = Path(entry["video_path"])
     path.rename(root / "offline.mp4")
     second = add_favorite({**_event(), "id": 203}, "synthetic")
-    with pytest.raises(favorites.ArchiveError):
-        add_favorite(_event(), "synthetic")
+    assert entry in favorites._read_index(root)["favorites"]
     assert remove_favorite(second["favorite_id"])
     assert not favorites.favorite_events()
     (root / "offline.mp4").rename(path)
     assert favorites.index_entries() == [entry]
+
+
+@pytest.mark.parametrize("remove_first", [False, True])
+def test_explicit_edit_recovers_a_manually_deleted_video(monkeypatch, tmp_path, remove_first):
+    root = _redirect_favorites(monkeypatch, tmp_path)
+    _staged_download(monkeypatch)
+    first = add_favorite(_event(), "synthetic", thumbnail_bytes=b"first")
+    kept = add_favorite({**_event(), "id": 203}, "synthetic")
+    video, thumb = Path(first["video_path"]), Path(first["thumbnail_path"])
+    index = root / "index.json"
+    original = index.read_bytes()
+    video.unlink()
+    assert favorites.index_entries() == [kept]
+    assert favorites.rebuild_index(root) == 0
+    assert index.read_bytes() == original
+    if remove_first:
+        assert remove_favorite(_event())
+        assert not thumb.exists()
+        assert favorites._read_index(root)["favorites"] == [kept]
+    restored = add_favorite(_event(), "synthetic", thumbnail_bytes=b"new")
+    assert restored["favorite_id"] == first["favorite_id"]
+    assert Path(restored["video_path"]).read_bytes() == b"clip"
+    assert Path(restored["thumbnail_path"]).is_file()
+    assert len(favorites.index_entries()) == 2
+    assert kept in favorites.index_entries()
+    assert not (root / ".pending-add.json").exists()
+
+
+def test_missing_video_directory_does_not_authorize_an_edit(monkeypatch, tmp_path):
+    root = _redirect_favorites(monkeypatch, tmp_path)
+    _staged_download(monkeypatch)
+    first = add_favorite(_event(), "synthetic", thumbnail_bytes=b"image")
+    original = (root / "index.json").read_bytes()
+    (root / "videos").rename(root / "offline")
+    assert not remove_favorite(_event())
+    with pytest.raises(favorites.ArchiveError):
+        add_favorite(_event(), "synthetic")
+    assert not (root / "videos").exists()
+    assert (root / "index.json").read_bytes() == original
+    assert Path(first["thumbnail_path"]).read_bytes() == b"image"
+    (root / "offline").rename(root / "videos")
+    assert favorites.index_entries() == [first]
+
+
+def test_missing_clip_requires_readable_directory_for_edits(monkeypatch, tmp_path):
+    root = _redirect_favorites(monkeypatch, tmp_path)
+    _staged_download(monkeypatch)
+    first = add_favorite(_event(), "synthetic")
+    video = Path(first["video_path"])
+    video.unlink()
+    original = (root / "index.json").read_bytes()
+    scan = favorites.os.scandir
+
+    def deny(folder):
+        if folder == root / "videos":
+            raise PermissionError("unavailable")
+        return scan(folder)
+
+    monkeypatch.setattr(favorites.os, "scandir", deny)
+    with pytest.raises(PermissionError):
+        remove_favorite(_event())
+    with pytest.raises(PermissionError):
+        add_favorite(_event(), "synthetic")
+    assert not video.exists() and (root / "index.json").read_bytes() == original
