@@ -71,6 +71,10 @@ the remaining hardware checks.
 - Automated lint, test, dependency-audit, schema, desktop-file, and installed-wheel checks.
 
 ### Changed
+- Favorites now use a portable version 2 index. Once Halo saves the index in
+  this format, rolling back to a version that only reads version 1 makes
+  Favorites unavailable. Your clips stay on disk. Update Halo again to
+  restore access.
 - New Favorites, camera names, layouts and per-device notification rules now
   follow the signed-in account. Open **Settings → Earlier Favorites** to
   find older clips. Review device rules and monitoring selections after updating.
