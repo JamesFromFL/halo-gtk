@@ -273,6 +273,7 @@ def test_cache_and_queued_gtk_result_cannot_survive_privacy_revocation(monkeypat
     lease = grant_current(monkeypatch, device)
     cache = {}
     page = SimpleNamespace(
+        _waiting_for_privacy={},
         _snapshot_generation=1,
         _snapshot_cache=cache,
         _obscured_previews={},
@@ -717,3 +718,25 @@ async def test_live_preview_encoding_yields_ring_worker_and_rechecks_grant(monke
     finally:
         release.set()
     assert await task is None
+
+
+@pytest.mark.asyncio
+async def test_privacy_refresh_has_time_for_retry_before_expiry(monkeypatch):
+    reads, waits = [], []
+
+    async def refresh(_families, age):
+        reads.append(age)
+        if len(reads) == 1:
+            raise TimeoutError
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    client = SimpleNamespace(
+        _preview_is_current=lambda: len(reads) < 2, _async_refresh_devices=refresh
+    )
+    monkeypatch.setattr(ring_client.asyncio, "sleep", sleep)
+    await RingClient._async_refresh_camera_privacy(client)
+    assert 0 < waits[0] <= 5
+    assert 0 < max(reads) <= 45
+    assert max(reads) + 2 * 20 + sum(waits) < camera_privacy.PRIVACY_TTL

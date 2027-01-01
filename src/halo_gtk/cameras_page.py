@@ -188,6 +188,7 @@ class CamerasPage(Gtk.Box):
         self._layout_editing = False
         self._monitoring_active = False
         self._active_monitoring_stream_ids: set[int] = set()
+        self._waiting_for_privacy = {}
         self._selected_device_id: int | None = None
 
         self._load_wall_preferences()
@@ -259,6 +260,33 @@ class CamerasPage(Gtk.Box):
         for device_id, tile in self._cards.items():
             preview = self._obscured_previews.get(device_id)
             tile.refresh_privacy(preview.data if preview is not None else None)
+
+        if self._waiting_for_privacy:
+            self._resume_after_privacy_refresh()
+
+    def _resume_after_privacy_refresh(self) -> None:
+        for key, (client, tile, deadline) in tuple(self._waiting_for_privacy.items()):
+            if (
+                client is self._event_client
+                and client is get_client()
+                and self._cards.get(key) is tile
+                and key in self._current_live_camera_ids()
+                and camera_privacy.privacy_time() < deadline
+            ):
+                view = client.camera_privacy.view(tile.device)
+                if view.reason == "stale":
+                    continue
+                if view.live_allowed is True:
+                    try:
+                        # Acquire a new grant, never restore listening or talkback.
+                        tile.start_live_monitoring(
+                            0.0, max_streams=self._max_live_monitoring_streams()
+                        )
+                    except StreamLimitExceeded:
+                        continue
+            self._waiting_for_privacy.pop(key, None)
+        self._sync_monitoring_activity()
+        self._update_monitoring_buttons()
 
     def do_unroot(self) -> None:
         self._privacy_watch.close()
@@ -827,12 +855,11 @@ class CamerasPage(Gtk.Box):
             tooltip = f"Choose up to {limit} cameras to stream together"
         else:
             tooltip = "Start selected live streams"
-        self._play_btn.set_sensitive(
-            not self._monitoring_active and self._can_start_live_monitoring()
-        )
+        busy = self._monitoring_active or bool(self._waiting_for_privacy)
+        self._play_btn.set_sensitive(not busy and self._can_start_live_monitoring())
         self._play_btn.set_tooltip_text(tooltip)
-        self._live_camera_btn.set_sensitive(bool(self._cards) and not self._monitoring_active)
-        self._stop_btn.set_sensitive(self._monitoring_active)
+        self._live_camera_btn.set_sensitive(bool(self._cards) and not busy)
+        self._stop_btn.set_sensitive(busy)
 
     def _live_monitoring_start_volume(self) -> float:
         return 1.0 if _cfg.load().get("live_monitoring_unmute_on_start", False) else 0.0
@@ -872,6 +899,15 @@ class CamerasPage(Gtk.Box):
         self._sync_monitoring_activity()
 
     def _sync_monitoring_activity(self) -> None:
+        # The media watchdog can notice expiry before the next GTK tick.
+        client = self._event_client
+        if client is not None and client is get_client():
+            for key in self._active_monitoring_stream_ids:
+                tile = self._cards.get(key)
+                if tile is not None and client.camera_privacy.view(tile.device).reason == "stale":
+                    self._waiting_for_privacy.setdefault(
+                        key, (client, tile, camera_privacy.privacy_time() + 30)
+                    )
         manager = get_live_session_manager()
         self._active_monitoring_stream_ids = {
             device_id
@@ -890,6 +926,7 @@ class CamerasPage(Gtk.Box):
         for tile in self._cards.values():
             tile.stop_live_monitoring()
         self._active_monitoring_stream_ids.clear()
+        self._waiting_for_privacy.clear()
 
     def _max_live_monitoring_streams(self) -> int:
         if _cfg.load().get("live_monitoring_allow_six_streams", False):
@@ -2152,6 +2189,7 @@ class CamerasPage(Gtk.Box):
     def deactivate_snapshot_updates(self) -> None:
         """Stop hidden-page timers, event callbacks, and stale snapshot results."""
         self._snapshot_updates_active = False
+        self._waiting_for_privacy.clear()
         if self._event_client is not None:
             self._event_client.remove_event_callback(self._on_ring_event)
             self._event_client = None

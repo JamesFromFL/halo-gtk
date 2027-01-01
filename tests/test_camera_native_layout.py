@@ -856,3 +856,57 @@ def test_initial_camera_failure_allows_retry_and_new_receipt(
         page._event_client = None
         page._privacy_watch.close()
         page._clear_grid()
+
+
+@pytest.mark.parametrize("action", ["recover", "denied", "stop", "hidden"])
+def test_only_active_camera_wall_sessions_resume_muted_after_expiry(
+    isolated_native_ui, monkeypatch, action
+):
+    from halo_gtk import camera_privacy, cameras_page
+
+    cameras = [SimpleNamespace(id=i, family="doorbots", name="Camera") for i in (1, 2)]
+    client = grant(
+        SimpleNamespace(
+            all_devices=cameras, is_authenticated=True, remove_event_callback=lambda _: None
+        ),
+        *cameras,
+    )
+    monkeypatch.setattr(ring_client, "get_client", lambda: client)
+    monkeypatch.setattr(cameras_page, "get_client", lambda: client)
+    page = CamerasPage(lambda *_: None, show_monitoring_controls=True)
+    page._event_client = client
+    monkeypatch.setattr(page, "_queue_snapshot_load", lambda *_a, **_k: None)
+    starts = []
+    try:
+        page._populate_devices(cameras)
+        page._monitoring_active = True
+        page._active_monitoring_stream_ids = {1}
+        page._cards[1]._live_active = True
+        monkeypatch.setattr(
+            CameraTile,
+            "start_live_monitoring",
+            lambda tile, volume, **kw: starts.append((tile.device.id, volume)),
+        )
+        client.camera_privacy._received_at -= camera_privacy.PRIVACY_TTL + 1
+        page._on_tile_stream_status_changed(cameras[0], "Stream failed")
+        page._on_camera_receipt()
+        assert not page._cards[1]._live_active and not starts
+        assert page._stop_btn.get_sensitive()
+        if action == "stop":
+            page._on_monitoring_stop()
+        if action == "hidden":
+            page.deactivate_snapshot_updates()
+        if action == "denied":
+            cameras[0]._attrs["settings"]["live_view_disabled"] = True
+            client.camera_privacy.observe(
+                camera_privacy.ring_privacy_receipt(cameras, camera_privacy.privacy_time())
+            )
+            page._on_camera_receipt()
+        grant(client, *cameras)
+        page._on_camera_receipt()
+        page._on_camera_receipt()
+        assert starts == ([(1, 0.0)] if action == "recover" else [])
+    finally:
+        page._event_client = None
+        page._privacy_watch.close()
+        page._clear_grid()

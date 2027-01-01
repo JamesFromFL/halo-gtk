@@ -19,8 +19,9 @@ current privacy settings do not erase earlier recordings.
 
 Settings are copied immediately after a successful Ring inventory read and remain
 valid for at most 120 seconds, including time the computer spends suspended. A
-background check runs every 30 seconds and refreshes inventory older than 60
-seconds. Failed reads do not extend permission. Unknown, expired, and explicitly
+background check runs every 15 seconds and refreshes inventory older than 45
+seconds. Reads time out after 20 seconds and retry after 5 seconds. Failed
+reads do not extend permission. Unknown, expired, and explicitly
 denied settings appear on camera cards and in focused view.
 
 The raw inventory is checked before the Ring library indexes devices. If an ID
@@ -34,7 +35,10 @@ receipt retires older work. Delayed previews cannot repopulate the cache after
 privacy is disabled and re-enabled. Unchanged fresh receipts preserve active
 sessions. Revocation flushes queued live media, suppresses queued microphone
 samples, clears displayed current imagery, and closes the stream. A stream can be
-started again once its required settings are verified.
+started again once its required settings are verified. For 30 seconds after a
+receipt expires, the open Cameras page can resume the same active tiles muted
+if Ring verifies live access again. Stop, leaving the page or a denial cancels
+that recovery. Talkback always needs a new press.
 
 When Ring confirms that live view is allowed and motion detection is off, the
 Cameras page displays **Motion Disabled** over a blurred copy of the last

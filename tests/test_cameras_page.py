@@ -570,6 +570,7 @@ def test_deactivate_snapshot_updates_cancels_hidden_page_work(monkeypatch):
 
     client = FakeClient()
     page = CamerasPage.__new__(CamerasPage)
+    page._waiting_for_privacy = {}
     page._snapshot_updates_active = True
     page._event_client = client
     page._devices_request_generation = 3

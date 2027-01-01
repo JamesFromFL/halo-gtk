@@ -2099,15 +2099,19 @@ class RingClient:
     async def _async_refresh_camera_privacy(self) -> None:
         while self._preview_is_current():
             try:
-                async with asyncio.timeout(30):
-                    await self._async_refresh_devices(None, 60)
+                # Leave room for a timed-out read and a retry before privacy
+                # expires. A failed inventory request never extends a grant.
+                async with asyncio.timeout(20):
+                    await self._async_refresh_devices(None, 45)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 # The last successful receipt expires naturally; errors and
                 # partially updated SDK attributes cannot grant permission.
-                _log.debug("Camera privacy refresh failed: %s", exc)
-            await asyncio.sleep(30)
+                _log.debug("Camera privacy refresh failed (%s)", type(exc).__name__)
+                await asyncio.sleep(5)
+            else:
+                await asyncio.sleep(15)
 
     async def _async_camera_privacy_setting(
         self, device, desired: bool, *, wanted: Callable[[], bool] = lambda: True
