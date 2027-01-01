@@ -476,7 +476,8 @@ and select **Retry cleanup** in Settings. Automatic sign-in pauses until cleanup
 finishes.
 
 If preferences become unreadable, Halo uses the last readable copy in memory.
-Without a known copy, desktop notifications are disabled. Settings writes pause
+Halo warns once at startup, including in background mode. Without a known
+copy, only critical alarm alerts remain enabled. Settings writes pause
 to protect the original file. Restore it and select **Retry**, or use **Reset**
 in Settings. Reset keeps a malformed file with an .unreadable suffix and
 restores defaults, including notification preferences.

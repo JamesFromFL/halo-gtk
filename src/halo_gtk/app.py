@@ -89,10 +89,20 @@ class RingApplication(Adw.Application):
         self._network_handler = Gio.NetworkMonitor.get_default().connect(
             "network-changed", self._on_network_changed
         )
+        self._warn_unreadable_settings()
         self.reconcile_autostart()
         self.apply_background_settings()
         if self._start_background:
             self._start_session_restore()
+
+    def _warn_unreadable_settings(self) -> None:
+        _config.load()
+        if _config.read_failed():
+            notice = Gio.Notification.new("Halo couldn’t read your settings")
+            notice.set_body(
+                "Some alerts may be unavailable. Open Settings to restore your preferences."
+            )
+            self.send_notification("settings-unreadable", notice)
 
     def do_activate(self) -> None:
         if self._suppress_initial_activate:

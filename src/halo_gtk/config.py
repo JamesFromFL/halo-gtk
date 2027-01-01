@@ -428,6 +428,7 @@ def _load_profile(key):
                 notification_preview_images=False,
                 notification_summaries=False,
                 notify_alarm=False,
+                _critical_alarm_only=True,
             )
         _read_error = None
         return result

@@ -524,3 +524,35 @@ def test_account_preferences_do_not_cross_accounts(tmp_path, monkeypatch):
     assert not config.load()["notification_rules"]["devices"]["camera:123"]["enabled"]
     assert device_names.get_nickname("123") == "Garden"
     assert live_layouts.load_layouts()[0]["name"] == "Outdoors"
+
+
+def test_damaged_first_load_keeps_only_critical_alarm_alerts(tmp_path, monkeypatch):
+    from halo_gtk import config
+    from halo_gtk.alarm.events import AlarmEvent
+    from halo_gtk.notifications import alarm_event_enabled
+
+    _redirect_config_store(config, monkeypatch, tmp_path)
+    config.CONFIG_FILE.write_text("{")
+    cfg = config.load()
+    assert alarm_event_enabled(AlarmEvent(1, "site", "signal", "alarm", "Fire", critical=True), cfg)
+    assert not alarm_event_enabled(AlarmEvent(1, "site", "state", "health", "Offline"), cfg)
+    assert not cfg["show_notifications"] and not cfg["alarm_notification_details"]
+    assert not alarm_event_enabled(
+        AlarmEvent(1, "site", "signal", "alarm", "Fire", critical=True),
+        {"show_notifications": False},
+    )
+
+
+def test_settings_failure_warning_reaches_background_startup(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from halo_gtk import app, config
+
+    _redirect_config_store(config, monkeypatch, tmp_path)
+    sent = []
+    background = SimpleNamespace(send_notification=lambda key, notice: sent.append(key))
+    app.RingApplication._warn_unreadable_settings(background)
+    assert sent == []
+    config.CONFIG_FILE.write_text("{")
+    app.RingApplication._warn_unreadable_settings(background)
+    assert sent == ["settings-unreadable"]

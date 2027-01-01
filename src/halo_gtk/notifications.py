@@ -229,6 +229,8 @@ def withdraw_alarm_notifications(*, generation=None, location_id=None) -> None:
 
 
 def alarm_event_enabled(event: AlarmEvent, cfg: dict) -> bool:
+    if cfg.get("_critical_alarm_only"):
+        return event.critical and event.category == "alarm"
     if not _notifications_enabled(cfg) or not cfg.get("notify_alarm", True):
         return False
     if not notification_rules.allowed(
