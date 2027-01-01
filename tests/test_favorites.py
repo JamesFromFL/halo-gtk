@@ -492,3 +492,44 @@ def test_migration_rejects_unsafe_media_paths(monkeypatch, tmp_path, value):
     )
     with pytest.raises(favorites.ArchiveError):
         favorites.remove_favorite("test")
+
+
+def test_bad_row_isolated_until_explicit_rebuild_with_backup(monkeypatch, tmp_path):
+    root = _redirect_favorites(monkeypatch, tmp_path)
+    _staged_download(monkeypatch)
+    first = favorites.add_favorite(_event(), "synthetic")
+    second = favorites.add_favorite({**_event(), "id": 203}, "synthetic")
+    index = root / "index.json"
+    data = json.loads(index.read_text())
+    data["favorites"][1]["thumbnail_path"] = "../unrelated.png"
+    data["favorites"].extend([None, data["favorites"][0]])
+    index.write_text(json.dumps(data))
+    damaged = index.read_bytes()
+    assert favorites.index_entries() == [first]
+    assert len(favorites.favorite_events()) == 2
+    assert favorites.archive_read_failed()
+    with pytest.raises(favorites.ArchiveError):
+        favorites.remove_favorite(first["favorite_id"])
+    assert index.read_bytes() == damaged
+    assert favorites.rebuild_index(root) == 3
+    [backup] = root.glob("index-backup-*.json")
+    assert backup.read_bytes() == damaged
+    assert not favorites.archive_read_failed()
+    assert favorites.index_entries() == [first]
+    assert Path(second["video_path"]).read_bytes() == b"clip"
+    assert favorites.rebuild_index(root) == 0
+    assert favorites.remove_favorite(first["favorite_id"])
+
+
+def test_rebuild_never_overwrites_unknown_versions_or_another_account(monkeypatch, tmp_path):
+    root = _redirect_favorites(monkeypatch, tmp_path)
+    root.mkdir(parents=True)
+    index = root / "index.json"
+    index.write_text('{"version": 3, "favorites":[null]}')
+    with pytest.raises(favorites.ArchiveError):
+        favorites.rebuild_index(root)
+    index.write_text('{"version": 2, "favorites":[null]}')
+    monkeypatch.setattr(favorites, "archive_directory", lambda: tmp_path)
+    with pytest.raises(favorites.ArchiveError):
+        favorites.rebuild_index(root)
+    assert json.loads(index.read_text())["favorites"] == [None]

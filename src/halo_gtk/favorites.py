@@ -44,6 +44,7 @@ _VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov", ".webm", ".mkv"}
 _snapshot_lock = threading.Lock()
 _snapshot_key: Path | None = None
 _snapshot_failed = False
+_damaged_root: Path | None = None
 _snapshot_events: tuple = ()
 _snapshot_ids: frozenset[str] = frozenset()
 _snapshot_updated = 0.0
@@ -74,7 +75,10 @@ def archive_available() -> bool:
 
 def archive_read_failed() -> bool:
     with _snapshot_lock:
-        return _snapshot_key == archive_directory() and _snapshot_failed
+        root = archive_directory()
+        return root is not None and (
+            root == _damaged_root or (root == _snapshot_key and _snapshot_failed)
+        )
 
 
 def _require_archive() -> Path:
@@ -284,8 +288,13 @@ def _file_present(path: Path) -> bool:
     return True
 
 
-def _index_entries_locked(root: Path) -> list[dict[str, Any]]:
-    entries = _read_index(root)["favorites"]
+def _index_entries_locked(root: Path, *, writing=False) -> list[dict[str, Any]]:
+    index = _read_index(root)
+    entries = index["favorites"]
+    if index.get("_skipped"):
+        if writing:
+            raise ArchiveError("Repair Favorites in Settings before editing")
+        return [row for row in entries if _file_present(Path(row["video_path"]))]
     _recover_add(root, entries)
     valid = [row for row in entries if _file_present(Path(row["video_path"]))]
     if len(valid) != len(entries):
@@ -362,7 +371,7 @@ def _new_staging_path(root: Path, event) -> Path:
 
 def _write_favorite_locked(root, event, staging_path, thumbnail_bytes):
     # Validate and reconcile before touching any previously archived files.
-    entries = _index_entries_locked(root)
+    entries = _index_entries_locked(root, writing=True)
     favorite_id = favorite_id_for_event(event)
     for item in entries:
         if item["favorite_id"] == favorite_id:
@@ -459,7 +468,7 @@ async def async_remove_favorite(event_or_id, *, control=None):
 
 
 def _remove_favorite_locked(root: Path, event_or_id) -> bool:
-    entries = _index_entries_locked(root)
+    entries = _index_entries_locked(root, writing=True)
     event = event_or_id if isinstance(event_or_id, dict) else {}
     expected = event.get("_local_video_path")
     if expected:
@@ -598,6 +607,14 @@ def _validate_entry(root: Path, entry) -> None:
         not isinstance(entry, dict)
         or not isinstance(entry.get("favorite_id"), str)
         or not entry["favorite_id"]
+        or any(
+            entry.get(field) is not None and not isinstance(entry[field], str)
+            for field in ("camera_name", "event_kind", "thumbnail_path", "created_at")
+        )
+        or any(
+            entry.get(field) is not None and not isinstance(entry[field], (str, int))
+            for field in ("device_id", "event_id")
+        )
     ):
         raise ArchiveError("Invalid Favorite metadata")
     entry["video_path"] = _local_path(root / "videos", entry.get("video_path"))
@@ -606,6 +623,7 @@ def _validate_entry(root: Path, entry) -> None:
 
 
 def _read_index(root: Path) -> dict[str, Any]:
+    global _damaged_root
     try:
         data = json.loads((root / "index.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -619,13 +637,45 @@ def _read_index(root: Path) -> dict[str, Any]:
     ):
         raise ArchiveError("Unsupported Favorites index")
     ids, paths = set(), set()
+    valid = []
     for entry in data["favorites"]:
-        _validate_entry(root, entry)
+        try:
+            _validate_entry(root, entry)
+        except ArchiveError:
+            continue
         if entry["favorite_id"] in ids or entry["video_path"] in paths:
-            raise ArchiveError("Duplicate Favorite metadata")
+            continue
         ids.add(entry["favorite_id"])
         paths.add(entry["video_path"])
-    return data
+        valid.append(entry)
+    skipped = len(data["favorites"]) - len(valid)
+    with _snapshot_lock:
+        if skipped:
+            _damaged_root = root
+        elif _damaged_root == root:
+            _damaged_root = None
+    return {"version": data["version"], "favorites": valid, "_skipped": skipped}
+
+
+def rebuild_index(root: Path) -> int:
+    """Back up a damaged index before publishing the usable rows on request."""
+    _check_owner(root)
+    with _index_transaction(root):
+        _check_owner(root)
+        index = _read_index(root)
+        skipped = index.get("_skipped", 0)
+        if not skipped:
+            return 0
+        with tempfile.NamedTemporaryFile(
+            dir=root, prefix="index-backup-", suffix=".json", delete=False
+        ) as backup:
+            backup.write((root / "index.json").read_bytes())
+            backup.flush()
+            os.fsync(backup.fileno())
+        _check_owner(root)
+        _write_index(root, index["favorites"])
+        _read_index(root)
+    return skipped
 
 
 def _write_index(root: Path, entries: list[dict[str, Any]]) -> None:

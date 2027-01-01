@@ -305,6 +305,13 @@ class SettingsPage(Gtk.Box):
         )
         self._add_button_row(
             locations_group,
+            "Repair Favorites",
+            "Back up a damaged index and rebuild it from usable entries. All clips stay on disk.",
+            "Repair",
+            self._on_repair_favorites_clicked,
+        )
+        self._add_button_row(
+            locations_group,
             "Earlier Favorites",
             "Open unassigned clips saved by older versions on this desktop.",
             "Open",
@@ -1213,6 +1220,33 @@ class SettingsPage(Gtk.Box):
             self._set_storage_message("Sign in again to open account-specific Favorites.")
             return
         self._open_archive_folder(directory)
+
+    def _on_repair_favorites_clicked(self, *_args) -> None:
+        directory = favorites.archive_directory()
+        if directory is None:
+            self._set_storage_message("Sign in again to repair account-specific Favorites.")
+            return
+
+        def finish(message):
+            if directory == favorites.archive_directory():
+                self._set_storage_message(message)
+                favorites.request_reconcile(force=True)
+            return GLib.SOURCE_REMOVE
+
+        def rebuild():
+            try:
+                skipped = favorites.rebuild_index(directory)
+            except OSError:
+                message = "Could not rebuild Favorites. Check the archive folder."
+            else:
+                message = (
+                    "Favorites repaired. The previous index is in the archive folder."
+                    if skipped
+                    else "Favorites needs no repair."
+                )
+            GLib.idle_add(finish, message)
+
+        threading.Thread(target=rebuild, name="halo-rebuild-favorites", daemon=True).start()
 
     def _on_open_legacy_favorites_clicked(self, *_args) -> None:
         self._open_archive_folder(favorites.FAVORITE_VIDEOS_DIR)

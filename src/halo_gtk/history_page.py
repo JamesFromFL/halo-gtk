@@ -1465,7 +1465,9 @@ class HistoryPage(Gtk.Box):
         if self._history_client is not get_client() or getattr(self, "_history_loading", False):
             return GLib.SOURCE_REMOVE
         if favorites.archive_read_failed():
-            self._show_save_toast("Could not read Favorites. Check the archive in Settings.")
+            self._show_save_toast(
+                "Some Favorites could not be read. Try Repair Favorites in Settings."
+            )
         self._update_favorite_button()
         self._fill_event_rows()
         return GLib.SOURCE_REMOVE

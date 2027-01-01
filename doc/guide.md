@@ -525,6 +525,12 @@ When moving or restoring Favorites, keep each archive folder together with
 its index, videos and thumbnails. Halo resolves earlier paths inside that
 archive and saves portable file names on the next change.
 
+If one entry is damaged, Halo still shows readable entries and local clips
+without metadata. Editing pauses until you choose **Settings → Storage →
+Repair Favorites**. Halo backs up the original index in the archive folder
+before rebuilding it from usable entries. It leaves the clips untouched.
+A backup or manual recovery may be needed if the whole index is unreadable.
+
 Clear Cached Previews discards images in both camera grids and retained stills.
 Allowed previews can return on a later refresh. Saved clips stay intact.
 
