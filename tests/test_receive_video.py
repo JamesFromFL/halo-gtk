@@ -63,14 +63,14 @@ def test_missing_fragment_recovers_with_pli_and_gates_dependents(limit):
     assert jitter.add(packet(1, 100, b"\x7c\x85\x80a", marker=False))[1] is None
     assert jitter.add(packet(3, 100, b"\x7c\x45c"))[1] is None
     if limit == "time":
-        now[0] = 0.101
-    # The default horizon accommodates a full 100 ms gap even at 60 fps.
-    for seq in range(4, 11):
+        now[0] = 0.251
+    # The default horizon accommodates a full 250 ms gap even at 60 fps.
+    for seq in range(4, 20):
         assert jitter.add(packet(seq, seq * 100, b"\x61\x80p"))[1] is None
     assert jitter.snapshot()["recovery_requests"] == 1
     assert jitter.waiting_for_idr
-    assert jitter.add(packet(11, 1100))[1].timestamp == 1100
-    assert jitter.add(packet(12, 1200, b"\x61\x80p"))[1].timestamp == 1200
+    assert jitter.add(packet(20, 2000))[1].timestamp == 2000
+    assert jitter.add(packet(21, 2100, b"\x61\x80p"))[1].timestamp == 2100
     assert not jitter.waiting_for_idr
 
 
@@ -107,7 +107,7 @@ def test_malformed_or_joined_mid_idr_never_becomes_a_complete_au(payload):
     now = [0.0]
     jitter = H264JitterBuffer(clock=lambda: now[0])
     assert jitter.add(packet(1, 100, payload))[1] is None
-    now[0] = 0.11
+    now[0] = 0.26
     pli, frame = jitter.add(packet(2, 200, b"\x61\x80p"))
     assert frame is None
     assert jitter.waiting_for_idr
@@ -156,13 +156,15 @@ def test_late_repair_cannot_reintroduce_expired_fragmented_idr():
     jitter = H264JitterBuffer(clock=lambda: now[0])
     assert jitter.add(packet(1, 100, b"\x7c\x85\x80a", marker=False))[1] is None
     assert jitter.add(packet(3, 100, b"\x7c\x45c"))[1] is None
-    now[0] = 0.2
+    now[0] = 0.3
     assert jitter.add(packet(4, 200, b"\x61\x80p"))[1] is None
     assert jitter.add(packet(2, 100, b"\x7c\x05b", marker=False))[1] is None
     assert jitter.add(packet(5, 300))[1]
 
 
-@pytest.mark.parametrize("repair_at,accepted", [(0.05, True), (0.101, False), (10.0, False)])
+@pytest.mark.parametrize(
+    "repair_at,accepted", [(0.05, True), (0.249, True), (0.250, False), (10.0, False)]
+)
 def test_first_arrival_after_hole_deadline_cannot_repair_expired_idr(repair_at, accepted):
     now = [0.0]
     jitter = H264JitterBuffer(clock=lambda: now[0])
@@ -214,7 +216,7 @@ def test_repaired_head_does_not_leave_gap_timeout_on_complete_queued_au():
     jitter.add(packet(4, 200, b"\x61\x80p"))
     now[0] = 0.05
     assert jitter.add(packet(2, 100, b"\x7c\x05b", marker=False))[1].timestamp == 100
-    now[0] = 0.15
+    now[0] = 0.31
     assert jitter.add(packet(5, 300, b"\x61\x80q"))[1].timestamp == 200
     assert jitter.snapshot()["loss_events"] == 0
 
@@ -352,7 +354,12 @@ async def test_real_receiver_preserves_and_decodes_every_complete_picture(encode
 
 
 async def test_real_receiver_loss_requests_keyframe_and_recovers_cleanly(encoded_pictures):
-    trace, expected = _trace(encoded_pictures)
+    # The next IDR can arrive before the initial 250 ms grace expires.
+    # aiortc emits at most one frame per packet. Feed part of another IDR to
+    # drain queued frames without completing an extra picture.
+    trace, expected = _trace(encoded_pictures + encoded_pictures[:1])
+    trace.pop()
+    expected.pop()
     del trace[4]  # One FU-A fragment is genuinely absent, not reordered.
     output, feedback, stats = await _receive(trace)
     assert [frame.data for frame in output] == expected[6:]
@@ -384,8 +391,10 @@ def test_other_codec_uses_generic_video_buffer_without_retaining_receiver():
     assert jitter.snapshot() is None
     # Negotiation mutates the original map in place. A codec change drops any
     # old pending assembly; H.264 can then release a complete IDR immediately.
+    jitter._h264.grace = 0.18
     codecs[96] = SimpleNamespace(mimeType="video/H264")
     assert jitter.add(packet(3, 300))[1].timestamp == 300
+    assert jitter._h264.grace == 0.18
 
 
 def test_receiver_hook_is_idempotent_and_rejects_unvalidated_version(monkeypatch):
@@ -416,22 +425,24 @@ def test_receiver_hook_rejects_changed_private_contract(monkeypatch, boundary):
 
 
 @pytest.mark.parametrize("fps", [30, 60])
-def test_eighty_ms_repair_survives_timestamp_progress_without_rtt_report(fps):
+@pytest.mark.parametrize("delay", [0.080, 0.150, 0.249])
+def test_repair_survives_timestamp_progress_without_rtt_report(fps, delay):
     now = [0.0]
     jitter = H264JitterBuffer(clock=lambda: now[0])
     assert jitter.add(packet(1, 100))[1]
     assert jitter.add(packet(3, 300, b"\x61\x80p"))[1] is None
-    for index in range(1, int(0.080 * fps) + 1):
+    for index in range(1, int(delay * fps) + 1):
         now[0] = index / fps
         jitter.add(packet(3 + index, 300 + 100 * index, b"\x61\x80p"))
-    now[0] = 0.080
+    now[0] = delay
     pli, frame = jitter.add(packet(2, 200, b"\x61\x80p"))
     assert not pli and frame is not None and frame.timestamp == 200
     assert jitter.snapshot()["loss_events"] == 0
 
 
 @pytest.mark.parametrize(
-    ("rtt", "expected"), [(0.12, 0.18), (0.03, 0.1), (None, 0.1), (float("inf"), 0.1), (8.0, 0.25)]
+    ("rtt", "expected"),
+    [(0.12, 0.18), (0.03, 0.1), (None, 0.25), (float("inf"), 0.25), (8.0, 0.25)],
 )
 async def test_connection_rtt_adapts_bounded_repair_time(rtt, expected):
     from halo_gtk.receive_video import monitor_video_rtt
@@ -453,6 +464,32 @@ async def test_connection_rtt_adapts_bounded_repair_time(rtt, expected):
     jitter.add(packet(3, 300, b"\x61\x80p"))
     now[0] = 0.12
     assert bool(jitter.add(packet(2, 200, b"\x61\x80p"))[1]) == (expected > 0.12)
+
+
+async def test_missing_rtt_report_keeps_last_valid_repair_time(monkeypatch):
+    from halo_gtk.receive_video import monitor_video_rtt
+
+    receiver = RTCRtpReceiver("video", SimpleNamespace(state="new"))
+    pc = SimpleNamespace(connectionState="connected", getReceivers=lambda: [receiver])
+    jitter = receiver._RTCRtpReceiver__jitter_buffer._h264
+    values = iter([None, 0.12, None, 0.03])
+    observed = []
+
+    async def sample():
+        observed.append(jitter.grace)
+        rtt = next(values)
+        if rtt == 0.03:
+            pc.connectionState = "closed"
+        return {"report": SimpleNamespace(type="remote-inbound-rtp", roundTripTime=rtt)}
+
+    async def skip_delay(seconds):
+        assert seconds == 5
+
+    monkeypatch.setattr("halo_gtk.receive_video.asyncio.sleep", skip_delay)
+    pc.getStats = sample
+    await monitor_video_rtt(pc)
+    assert observed == pytest.approx([0.250, 0.250, 0.180, 0.180])
+    assert jitter.grace == pytest.approx(0.100)
 
 
 @pytest.mark.asyncio

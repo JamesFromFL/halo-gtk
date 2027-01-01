@@ -28,8 +28,8 @@ _log = logging.getLogger(__name__)
 MAX_DECODE_BACKLOG = 12
 PACKET_CAPACITY = 512
 MAX_BUFFER_BYTES = 2 * 1024 * 1024  # payload plus aiortc's depayloaded copy
+MIN_REORDER_GRACE_SECONDS = 0.100
 MAX_REORDER_GRACE_SECONDS = 0.250
-REORDER_GRACE_SECONDS = 0.100
 MAX_ASSEMBLY_SECONDS = 1.0
 PLI_RETRY_SECONDS = 1.0
 _COUNTER_LIMIT = 2**53 - 1
@@ -125,7 +125,7 @@ class H264JitterBuffer:
         *,
         capacity=PACKET_CAPACITY,
         max_bytes=MAX_BUFFER_BYTES,
-        grace=REORDER_GRACE_SECONDS,
+        grace=MAX_REORDER_GRACE_SECONDS,
         assembly_age=MAX_ASSEMBLY_SECONDS,
         clock=time.monotonic,
     ):
@@ -448,7 +448,7 @@ class VideoJitterBuffer:
         kind = str(getattr(codec, "mimeType", "")).lower()
         if self._kind is not None and kind != self._kind:
             self._waiting_for_vp8_keyframe = False
-            self._h264 = H264JitterBuffer()
+            self._h264 = H264JitterBuffer(grace=self._h264.grace)
             self._fallback = JitterBuffer(capacity=PACKET_CAPACITY, is_video=True)
         self._kind = kind
         # The pinned receiver feeds at most one frame per add(). Discard
@@ -485,15 +485,16 @@ async def monitor_video_rtt(pc):
             and math.isfinite(report.roundTripTime)
             and report.roundTripTime > 0
         ]
-        # Receiving video alone may yield no RTT. Keep a 100 ms fallback,
-        # allowing 50% extra for jitter when a report is available.
-        grace = min(
-            MAX_REORDER_GRACE_SECONDS, max(REORDER_GRACE_SECONDS, 1.5 * max(samples, default=0))
-        )
-        for receiver in pc.getReceivers():
-            buffer = getattr(receiver, "_RTCRtpReceiver__jitter_buffer", None)
-            if isinstance(buffer, VideoJitterBuffer):
-                buffer._h264.grace = grace
+        # Use the full recovery window until a valid RTT is available.
+        # An empty poll leaves the last measured interval in place.
+        if samples:
+            grace = min(
+                MAX_REORDER_GRACE_SECONDS, max(MIN_REORDER_GRACE_SECONDS, 1.5 * max(samples))
+            )
+            for receiver in pc.getReceivers():
+                buffer = getattr(receiver, "_RTCRtpReceiver__jitter_buffer", None)
+                if isinstance(buffer, VideoJitterBuffer):
+                    buffer._h264.grace = grace
         if pc.connectionState != "closed":
             await asyncio.sleep(5)
 
