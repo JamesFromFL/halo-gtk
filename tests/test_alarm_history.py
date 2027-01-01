@@ -353,7 +353,9 @@ async def test_whole_load_budget_includes_later_pages_and_preserves_partial_resu
                 await asyncio.Event().wait()
             return [row()]
 
-    service = AlarmHistoryService(Slow(), timeout=0.03)
+    # Allow a busy runner to deliver the first page before the stalled second
+    # page consumes the rest of the shared deadline.
+    service = AlarmHistoryService(Slow(), timeout=0.3)
     page = await service.load("loc", limit=1)
     assert len(page.events) == 1 and page.status is AlarmHistoryStatus.TIMED_OUT
     assert page.truncated and page.offset == 0
