@@ -196,9 +196,9 @@ class RingAlarmService:
         self._runtimes: dict[str, _LocationRuntime] = {}
         self._mode_locks: dict[str, asyncio.Lock] = {}
         self._pending: dict[str, _PendingCommand] = {}
-        self._refresh_tasks: dict[str, asyncio.Task[AlarmRefreshResult]] = {}
+        self._refresh_tasks: dict[tuple[str, bool], asyncio.Task[AlarmRefreshResult]] = {}
         self._refresh_started: dict[str, float] = {}
-        self._inventory_waiters: dict[tuple[str, str, int], _InventoryWaiter] = {}
+        self._inventory_waiters: dict[tuple[str, str, int, bool], _InventoryWaiter] = {}
         self._approvals: dict[str, _ModeApproval] = {}
         self._active_modes: set[str] = set()
         self._operations: dict[str, AlarmOperationSnapshot] = {}
@@ -356,7 +356,7 @@ class RingAlarmService:
         self._reconcile_revision += 1
 
     async def refresh(
-        self, location_id: str | None = None, *, force: bool = False
+        self, location_id: str | None = None, *, force: bool = False, panel_only: bool = False
     ) -> AlarmRefreshResult:
         """Join one bounded inventory reread per location, without replaying writes."""
         ids = (location_id,) if location_id is not None else tuple(self._seeds)
@@ -365,7 +365,8 @@ class RingAlarmService:
         tasks = []
         results = []
         for item in ids:
-            task = self._refresh_tasks.get(item)
+            key = (item, panel_only)
+            task = self._refresh_tasks.get(key)
             if task is None or task.done():
                 now = self._monotonic_clock()
                 last = self._refresh_started.get(item)
@@ -374,9 +375,12 @@ class RingAlarmService:
                         AlarmRefreshResult(AlarmRefreshStatus.COOLDOWN, (item,), "cooldown")
                     )
                     continue
-                self._refresh_started[item] = now
-                task = asyncio.create_task(self._refresh_location(item), name="ring-alarm-refresh")
-                self._refresh_tasks[item] = task
+                if not panel_only:
+                    self._refresh_started[item] = now
+                task = asyncio.create_task(
+                    self._refresh_location(item, panel_only=panel_only), name="ring-alarm-refresh"
+                )
+                self._refresh_tasks[key] = task
             tasks.append(asyncio.shield(task))
         if tasks:
             results.extend(await asyncio.gather(*tasks))
@@ -392,14 +396,14 @@ class RingAlarmService:
         code = results[0].code if len(results) == 1 else None
         return AlarmRefreshResult(status, ids, code)
 
-    async def _refresh_location(self, location_id: str) -> AlarmRefreshResult:
+    async def _refresh_location(self, location_id: str, *, panel_only: bool) -> AlarmRefreshResult:
         runtime = self._runtimes.get(location_id)
         if runtime is None:
             return AlarmRefreshResult(
                 AlarmRefreshStatus.UNAVAILABLE, (location_id,), "connection-unavailable"
             )
         self._reconcile_revision += 1
-        waiters: list[tuple[tuple[str, str, int], _InventoryWaiter]] = []
+        waiters: list[tuple[tuple[str, str, int, bool], _InventoryWaiter]] = []
         try:
             async with asyncio.timeout(self._refresh_timeout):
                 while not runtime.transport.connected:
@@ -410,12 +414,18 @@ class RingAlarmService:
                     await asyncio.sleep(self._poll_interval)
                 epoch = runtime.epoch
                 assets = runtime.transport.assets
+                if panel_only:
+                    location = self._store.snapshot.find_location(location_id)
+                    panel = location.security_panel if location else None
+                    assets = tuple(
+                        asset for asset in assets if panel and asset.asset_id == panel.asset_id
+                    )
                 if not assets:
                     return AlarmRefreshResult(
                         AlarmRefreshStatus.INCOMPLETE, (location_id,), "inventory-incomplete"
                     )
                 for asset in assets:
-                    key = (location_id, asset.asset_id, epoch)
+                    key = (location_id, asset.asset_id, epoch, panel_only)
                     waiter = _InventoryWaiter(asyncio.get_running_loop().create_future())
                     self._inventory_waiters[key] = waiter
                     waiters.append((key, waiter))
@@ -472,20 +482,25 @@ class RingAlarmService:
         if not isinstance(message, DeviceInfoDocList):
             return
         key = (runtime.seed.location_id, message.asset_id, runtime.epoch)
-        waiter = self._inventory_waiters.get(key)
         location = self._store.snapshot.find_location(runtime.seed.location_id)
         asset = location.find_asset(message.asset_id) if location is not None else None
         if (
-            waiter is not None
-            and waiter.armed
-            and not waiter.future.done()
-            and asset is not None
-            and asset.epoch == runtime.epoch
-            and asset.inventory_revision > waiter.baseline
-            and not asset.stale
-            and asset.inventory is AlarmInventoryStatus.COMPLETE
+            asset is None
+            or asset.epoch != runtime.epoch
+            or asset.stale
+            or asset.inventory is not AlarmInventoryStatus.COMPLETE
         ):
-            waiter.future.set_result(None)
+            return
+        # Preflight can overlap a full inventory refresh awaiting other assets.
+        for panel_only in (True, False):
+            waiter = self._inventory_waiters.get((*key, panel_only))
+            if (
+                waiter is not None
+                and waiter.armed
+                and not waiter.future.done()
+                and asset.inventory_revision > waiter.baseline
+            ):
+                waiter.future.set_result(None)
 
     def _fresh_inventory(self, location: AlarmLocationSnapshot) -> bool:
         panel = location.security_panel
@@ -505,7 +520,7 @@ class RingAlarmService:
         if location is None or self._closed:
             return AlarmModePreparation(code="location-unavailable")
         if not self._fresh_inventory(location) or location_id in self._uncertain_inventory:
-            refreshed = await self.refresh(location_id, force=True)
+            refreshed = await self.refresh(location_id, force=True, panel_only=True)
             location = self.snapshot.find_location(location_id)
             # A missing optional bridge must not override a newly authoritative
             # panel response. Mode admission still checks the unique panel asset.
@@ -747,9 +762,13 @@ class RingAlarmService:
     async def _stop_runtime(self, runtime: _LocationRuntime) -> None:
         if runtime.maintenance_task is not None:
             runtime.maintenance_task.cancel()
-        refresh = self._refresh_tasks.pop(runtime.seed.location_id, None)
-        if refresh is not None:
-            refresh.cancel()
+        refreshes = [
+            self._refresh_tasks.pop((runtime.seed.location_id, panel_only), None)
+            for panel_only in (True, False)
+        ]
+        for refresh in refreshes:
+            if refresh is not None:
+                refresh.cancel()
         if runtime.sync_task is not None:
             runtime.sync_task.cancel()
         if runtime.stable_task is not None:
@@ -762,7 +781,7 @@ class RingAlarmService:
             runtime.stable_task,
             runtime.task,
             runtime.maintenance_task,
-            refresh,
+            *refreshes,
         ):
             if task is not None:
                 with contextlib.suppress(asyncio.CancelledError, Exception):

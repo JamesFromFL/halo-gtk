@@ -49,6 +49,7 @@ camera SDK's device objects. Location names are optional. An incomplete hub read
 blocks new commands and revokes pending approvals while existing connections
 continue monitoring until a complete read confirms membership.
 
+Mode preflight only waits for the panel hub, even during a full inventory refresh.
 Mode dialogs use service-issued approval tokens, valid for sixty seconds, and
 inventory evidence no older than thirty seconds at the send boundary. Linux
 boottime is used where available so suspend does not extend those ages. Client

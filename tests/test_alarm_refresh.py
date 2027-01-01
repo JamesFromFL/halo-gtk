@@ -256,3 +256,36 @@ async def test_expired_panel_after_suspend_is_read_only_until_fresh_inventory():
     finally:
         stop.set()
         await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel_refresh", [False, True])
+async def test_panel_preflight_never_waits_for_an_optional_bridge(parallel_refresh):
+    now = [100.0]
+    transport = _Transport(
+        (
+            AlarmTicketAsset("base", "base_station_v1", "online"),
+            AlarmTicketAsset("bridge", "beams_bridge_v1", "offline"),
+        )
+    )
+    service, transport, stop, task = await _start(
+        transport, monotonic_clock=lambda: now[0], refresh_timeout=0.25
+    )
+    try:
+        now[0] += 31
+        if parallel_refresh:
+            transport.behavior = "none"
+            manual = asyncio.create_task(service.refresh("loc"))
+            await _until(lambda: len(transport.requests) == 2)
+            transport.behavior = "reply"
+        prepared = await asyncio.wait_for(service.prepare_mode("loc"), timeout=0.1)
+        assert prepared.approval_id
+        assert [asset for asset, _ in transport.requests] == (
+            ["base", "bridge", "base"] if parallel_refresh else ["base"]
+        )
+        if parallel_refresh:
+            assert (await manual).status is AlarmRefreshStatus.INCOMPLETE
+        assert not service._inventory_waiters
+    finally:
+        stop.set()
+        await task
