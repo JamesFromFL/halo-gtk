@@ -21,9 +21,10 @@ Ring subscriptions, device motion detection, recording, lights or Alarm modes.
 They use cached device inventory and make no remote requests. Preferences are
 stored locally; routine alert suppression also applies to already queued events
 before enrichment and again before delivery. Saving a snooze also withdraws
-camera banners it suppresses. Each camera event gets up to 250 ms for optional
-details before Halo requests a basic alert. Later details do not trigger a
-second banner. Updates sharing the same camera, event ID and kind are coalesced
+camera banners it suppresses. Halo requests a text alert immediately. Optional
+images and summaries update that same banner while it is visible and allowed.
+If a missed privacy refresh expires the preview grant, only the basic alert
+remains. Updates sharing the same camera, event ID and kind are coalesced
 for five minutes, up to 512 recent events per sign-in. Desktop notification
 service policies may further suppress
 alerts, so Halo is not a substitute for Ring's emergency notifications.

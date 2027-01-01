@@ -583,35 +583,54 @@ def test_push_and_update_cross_gtk_boundary_once_per_camera_and_expiry(monkeypat
     assert len(queued) == len(callbacks) == 3
 
 
-@pytest.mark.parametrize("fast", [True, False])
-def test_notification_deadline_fires_one_banner_with_only_timely_details(
-    monkeypatch, camera_event, fast
+@pytest.mark.parametrize("retire", ["visible", "dismissed", "revoked", "disabled"])
+def test_notification_text_first_and_late_details_only_on_the_original_banner(
+    monkeypatch, camera_event, retire
 ):
-    from gi.repository import GLib
+    import gi
 
-    client, _, event, _ = camera_event
+    gi.require_version("Notify", "0.7")
+    from gi.repository import GLib, Notify
+
+    client, device, event, _ = camera_event
     target = notifications.camera_notification_target(event, client, 7)
-    timers, shown = [], []
+    cfg = dict(DEFAULT_CFG)
     work = queue.Queue()
-    monkeypatch.setattr(notifications._config, "load", lambda: DEFAULT_CFG)
+    handle = Mock()
+    new = Mock(return_value=handle)
+    monkeypatch.setattr(Notify.Notification, "new", new)
+    monkeypatch.setattr(notifications, "_ensure_notify", lambda: True)
+    monkeypatch.setattr(notifications, "_desktop_submit", lambda _, fn: fn())
+    monkeypatch.setattr(notifications._config, "load", lambda: cfg)
     monkeypatch.setattr(notifications, "_notify_queue", work)
-    monkeypatch.setattr(GLib, "timeout_add", lambda ms, fn: timers.append((ms, fn)))
-    monkeypatch.setattr(GLib, "idle_add", lambda fn: fn())
-    monkeypatch.setattr(notifications, "send_notification", lambda *a, **kw: shown.append(a))
-    notifications.send_ring_notification(event, target)
-    assert timers[0][0] == 250
-    event, target, delivered = work.get_nowait()
+    monkeypatch.setattr(GLib, "idle_add", lambda fn, *args: fn(*args))
+    monkeypatch.setattr(GLib, "timeout_add_seconds", lambda *_: 99)
+    monkeypatch.setattr(GLib, "source_remove", lambda *_: None)
+    monkeypatch.setattr(GLib, "timeout_add", lambda *_: 99)
+    try:
+        notifications.send_ring_notification(event, target)
+        handle.show.assert_called_once()
+        assert new.call_args.args[1] == ""
 
-    def enrich(*args, **kwargs):
-        if not fast:
-            assert timers[0][1]() is False
-        return {"description": "A visitor"}
+        def enrich(*args, **kwargs):
+            if retire == "dismissed":
+                notifications._on_notification_closed(handle)
+            elif retire == "revoked":
+                client.camera_privacy.begin_change(device)
+            elif retire == "disabled":
+                cfg["notification_summaries"] = False
+            return {"description": "A visitor"}
 
-    monkeypatch.setattr(client, "get_event_notification_context", enrich)
-    notifications._prepare_ring_notification(event, target, delivered=delivered)
-    timers[0][1]()
-    assert len(shown) == 1
-    assert shown[0][1] == ("A visitor" if fast else "")
+        monkeypatch.setattr(client, "get_event_notification_context", enrich)
+        notifications._prepare_ring_notification(*work.get_nowait(), update_existing=True)
+        new.assert_called_once()
+        if retire == "visible":
+            assert handle.show.call_count == 2
+            assert handle.update.call_args.args[1] == "A visitor"
+        else:
+            handle.update.assert_not_called()
+    finally:
+        notifications.withdraw_camera_notifications()
 
 
 def test_expired_preview_downgrades_enriched_alert_in_place(displayed_banners, camera_event):

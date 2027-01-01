@@ -30,7 +30,6 @@ _active_notifications: list = []
 # rapid motion) can't spawn unbounded daemon threads doing heavy network I/O.
 _NOTIFY_WORKERS = 2
 _NOTIFY_QUEUE_MAX = 32
-_ENRICHMENT_BUDGET_MS = 250
 _notify_queue: queue.Queue | None = None
 _notify_lock = threading.Lock()
 _alarm_notifications: list = []
@@ -537,13 +536,11 @@ def _camera_event_enabled(kind: str | None, key: str | None, cfg: dict) -> bool:
 def _enqueue_notification(event, target: CameraNotificationTarget) -> None:
     """Hand the event to the bounded notification worker pool (lazy-started)."""
     global _notify_queue
-    from gi.repository import GLib
-
+    _prepare_ring_notification(event, target, allow_enrichment=False)
     cfg = _config.load()
     if target.preview_lease is None or not (
         cfg.get("notification_preview_images", True) or cfg.get("notification_summaries", True)
     ):
-        _prepare_ring_notification(event, target, allow_enrichment=False)
         return
 
     with _notify_lock:
@@ -563,34 +560,18 @@ def _enqueue_notification(event, target: CameraNotificationTarget) -> None:
                     break
         work_queue = _notify_queue
     if work_queue is None:
-        _prepare_ring_notification(event, target, allow_enrichment=False)
         return
     try:
-        delivered = threading.Event()
-        work_queue.put_nowait((event, target, delivered))
+        work_queue.put_nowait((event, target))
     except queue.Full:
-        # Never run Ring enrichment on the FCM/asyncio caller thread. A
-        # saturated worker queue still gets a basic notification immediately.
-        _log.warning("Notification queue full; showing one event without enrichment")
-        _prepare_ring_notification(event, target, allow_enrichment=False)
-        return
-
-    # The GTK loop arbitrates the first result. A slow request cannot delay
-    # the text alert or post a second notification after the deadline.
-    def fallback():
-        if not delivered.is_set():
-            _prepare_ring_notification(event, target, allow_enrichment=False, delivered=delivered)
-        return GLib.SOURCE_REMOVE
-
-    GLib.timeout_add(_ENRICHMENT_BUDGET_MS, fallback)
+        _log.warning("Notification queue full. Keeping the basic alert.")
 
 
 def _notification_worker(work_queue: queue.Queue) -> None:
     while True:
-        event, target, delivered = work_queue.get()
+        event, target = work_queue.get()
         try:
-            if not delivered.is_set():
-                _prepare_ring_notification(event, target, delivered=delivered)
+            _prepare_ring_notification(event, target, update_existing=True)
         except Exception as exc:
             _log.debug("Notification worker error: %s", exc)
         finally:
@@ -602,7 +583,7 @@ def _prepare_ring_notification(
     target: CameraNotificationTarget,
     *,
     allow_enrichment: bool = True,
-    delivered: threading.Event | None = None,
+    update_existing: bool = False,
 ) -> None:
     # Re-read queued work: a newly enabled snooze must stop enrichment as well.
     cfg = _config.load()
@@ -638,10 +619,6 @@ def _prepare_ring_notification(
         from gi.repository import GLib
 
         def deliver():
-            if delivered is not None:
-                if delivered.is_set():
-                    return False
-                delivered.set()
             current_cfg = _config.load()
             if not _ring_event_enabled(event, current_cfg):
                 return False
@@ -651,23 +628,42 @@ def _prepare_ring_notification(
             has_summary = bool(text_context.get("description")) and not _custom_notification_body(
                 kind, current_cfg
             )
-            shown_target = replace(target, has_preview=preview is not None, has_summary=has_summary)
-            client.apply_camera_notification(
-                target.generation,
-                lease,
-                lambda: send_notification(
-                    summary,
-                    body,
-                    icon,
-                    image_pixbuf=preview,
-                    target=shown_target,
-                    urgency=urgency,
-                ),
-            )
+
+            def present():
+                if not update_existing:
+                    shown = (
+                        replace(target, has_preview=preview is not None, has_summary=has_summary)
+                        if allow_enrichment
+                        else target
+                    )
+                    send_notification(
+                        summary, body, icon, image_pixbuf=preview, target=shown, urgency=urgency
+                    )
+                    return
+                if preview is None and not has_summary:
+                    return
+                # Match the exact event, even if a device reuses an ID.
+                for index, (notification, current) in enumerate(_camera_notifications.visible):
+                    if current is not target:
+                        continue
+                    shown = replace(
+                        target, has_preview=preview is not None, has_summary=has_summary
+                    )
+                    _camera_notifications.visible[index] = (notification, shown)
+
+                    def update(notification=notification):
+                        notification.update(summary, body, icon)
+                        if preview is not None:
+                            notification.set_image_from_pixbuf(preview)
+
+                    _desktop_show(notification, shown, update)
+                    return
+
+            client.apply_camera_notification(target.generation, lease, present)
             return False
 
-        if delivered is not None and not allow_enrichment:
-            deliver()  # Deadline callback is already on the GTK main thread.
+        if not allow_enrichment:
+            deliver()  # The original event is already on the GTK thread.
         else:
             GLib.idle_add(deliver)
     except Exception as exc:
