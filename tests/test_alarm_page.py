@@ -729,3 +729,34 @@ def test_alarm_controls_hide_only_for_lighting_locations():
     AlarmPage._render_location(page, lighting)
     AlarmPage._render_location(page, home)
     assert visibility == [False, False, True, True]
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        AlarmOperationStatus.WAITING,
+        AlarmOperationStatus.REPORTED_TARGET,
+        AlarmOperationStatus.OUTCOME_UNKNOWN,
+    ],
+)
+def test_current_alarm_reason_takes_priority_over_operation_status(status):
+    page = _mode_controls()
+    location = replace(
+        _location(mode=AlarmMode.AWAY, phase=AlarmPhase.ALARMING, can_set_mode=False),
+        command_unavailable_reason="active-alarm",
+        operation=AlarmOperationSnapshot(1, AlarmMode.AWAY, status),
+    )
+    AlarmPage._refresh_mode_controls(page, location)
+    assert "alarm is active" in page._command_status.label
+    assert page._command_spinner.spinning == location.operation.active
+    assert not any(button.sensitive for button in page._mode_buttons.values())
+
+
+def test_entry_delay_takes_priority_over_previous_arming():
+    page = _mode_controls()
+    location = replace(
+        _location(mode=AlarmMode.AWAY, phase=AlarmPhase.ENTRY_DELAY),
+        operation=AlarmOperationSnapshot(1, AlarmMode.AWAY, AlarmOperationStatus.REPORTED_TARGET),
+    )
+    AlarmPage._refresh_mode_controls(page, location)
+    assert "delay" in page._command_status.label

@@ -24,6 +24,7 @@ from halo_gtk.alarm import (  # noqa: E402
     AlarmLocationSnapshot,
     AlarmLockState,
     AlarmMode,
+    AlarmOperationStatus,
     AlarmPhase,
     AlarmServiceStatus,
     AlarmSignal,
@@ -1046,41 +1047,34 @@ class AlarmPage(Gtk.Box):
                 button.add_css_class("halo-mode-selected")
         if selected_busy:
             self._command_spinner.start()
-            self._command_status.set_label("Waiting for Ring to confirm the mode change…")
         else:
             self._command_spinner.stop()
-            if operation is not None and operation.status.value == "outcome-unknown":
-                self._command_status.set_label(
-                    "The previous request outcome is unknown. "
-                    "Refresh and review before another request."
-                )
-            elif operation is not None and operation.status.value == "reported-target":
-                self._command_status.set_label(
-                    f"Ring reports {_mode_label(location.mode)} mode"
-                    + (
-                        "; exit delay is in progress."
-                        if location.phase is AlarmPhase.EXIT_DELAY
-                        else "."
-                    )
-                )
-            elif location.can_set_mode and location.phase in {
-                AlarmPhase.ENTRY_DELAY,
-                AlarmPhase.EXIT_DELAY,
-            }:
-                self._command_status.set_label(
-                    "Wait for the current delay to finish before arming again."
-                )
-            elif location.can_set_mode:
-                self._command_status.set_label(
-                    f"Current mode: {_mode_label(location.mode)}. Changes require confirmation."
-                )
-            else:
-                self._command_status.set_label(
-                    _UNAVAILABLE_REASONS.get(
-                        location.command_unavailable_reason,
-                        "Alarm mode control is unavailable until current status is confirmed.",
-                    )
-                )
+        if not location.can_set_mode:
+            message = _UNAVAILABLE_REASONS.get(
+                location.command_unavailable_reason,
+                "Alarm mode control is unavailable until current status is confirmed.",
+            )
+        elif selected_busy:
+            message = "Waiting for Ring to confirm the mode change…"
+        elif operation and operation.status is AlarmOperationStatus.OUTCOME_UNKNOWN:
+            message = (
+                "The previous request outcome is unknown. "
+                "Refresh and review before another request."
+            )
+        elif (
+            operation
+            and operation.status is AlarmOperationStatus.REPORTED_TARGET
+            and operation.target is location.mode
+            and location.phase is not AlarmPhase.ENTRY_DELAY
+        ):
+            message = f"Ring reports {_mode_label(location.mode)} mode" + (
+                "; exit delay is in progress." if location.phase is AlarmPhase.EXIT_DELAY else "."
+            )
+        elif location.phase in {AlarmPhase.ENTRY_DELAY, AlarmPhase.EXIT_DELAY}:
+            message = "Wait for the current delay to finish before arming again."
+        else:
+            message = f"Current mode: {_mode_label(location.mode)}. Changes require confirmation."
+        self._command_status.set_label(message)
 
     def _rebuild_device_groups(self, devices: tuple[AlarmDeviceSnapshot, ...]) -> None:
         # Reuse the row under keyboard focus, including when attention moves
