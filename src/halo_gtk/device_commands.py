@@ -52,6 +52,18 @@ def _siren_sample(client, device):
         return None
 
 
+def refresh_siren_control(view, client, device):
+    button = getattr(view, "_siren_btn", None)
+    if button is None:
+        return
+    active = command_state.siren_active(client, device)
+    button.set_tooltip_text("Stop siren" if active else "Activate siren…")
+    if (icon := getattr(view, "_siren_icon", None)) is not None:
+        icon.set_from_icon_name("media-playback-stop-symbolic" if active else "alarm-symbolic")
+    if (label := getattr(view, "_siren_label", None)) is not None:
+        label.set_label("Stop siren" if active else "Siren…")
+
+
 def command_failure_summary(name, error):
     if getattr(error, "possibly_sent", False):
         return (
@@ -91,7 +103,7 @@ class _OptimisticState:
     light_enabled: bool | None = None
     light_expires_at: float | None = None
     siren_active_until: float | None = None
-    siren_expires_at: float | None = None
+    siren_command_at: float | None = None
     siren_sample: tuple | None = None
     pending_siren: asyncio.Task | None = None
     pending_activation: bool = False
@@ -133,21 +145,22 @@ class DeviceCommandState:
                 state.light_expires_at = None
             return reported_light_enabled(device)
 
-    def siren_active(self, client, device) -> bool:
+    def siren_active(self, client, device, *, include_pending=True) -> bool:
         with self._lock:
             state = self._state_for(client, device, create=False)
-            if state is not None and state.pending_activation:
+            if include_pending and state is not None and state.pending_activation:
                 return True
             if state is not None and state.siren_active_until is not None:
                 now = self._clock()
+                started = getattr(client, "_last_device_read_started_at", None)
                 if (
-                    state.siren_expires_at is not None
-                    and state.siren_expires_at > now
-                    and state.siren_sample == _siren_sample(client, device)
+                    started <= state.siren_command_at
+                    if started is not None
+                    else state.siren_sample == _siren_sample(client, device)
                 ):
                     return state.siren_active_until > now
                 state.siren_active_until = None
-                state.siren_expires_at = None
+                state.siren_command_at = None
             return self._reported_siren_active(client, device)
 
     def _reported_siren_active(self, client, device):
@@ -180,7 +193,7 @@ class DeviceCommandState:
             if state is not None:
                 now = self._clock()
                 state.siren_active_until = now + max(0, duration)
-                state.siren_expires_at = state.siren_active_until + _COMMAND_STATE_RECONCILE_SECONDS
+                state.siren_command_at = now
                 state.siren_sample = _siren_sample(client, device)
 
     async def camera_siren(self, client, device, duration, generation):
@@ -224,18 +237,13 @@ class DeviceCommandState:
                 raise RingJsonError("siren-already-active")
             state.pending_siren = task
             state.pending_activation = bool(duration)
-            sample = _siren_sample(client, device)
 
         def admission():
             check_camera()
             with self._lock:
                 if state.pending_siren is not task:
                     raise RingJsonError("siren-superseded")
-                if (
-                    duration
-                    and self._reported_siren_active(client, device)
-                    and (state.siren_sample != _siren_sample(client, device))
-                ):
+                if duration and self.siren_active(client, device, include_pending=False):
                     raise RingJsonError("siren-already-active")
 
         path = "on?duration=30" if duration else "off"
@@ -249,9 +257,6 @@ class DeviceCommandState:
             with self._lock:
                 if state.pending_siren is task:
                     self.record_siren_success(client, device, duration)
-                    # An observation received during the write still counts
-                    # as a change from the state the user acted on.
-                    state.siren_sample = sample
         except RingJsonError as exc:
             # A lost activation response must still offer immediate Stop.
             with self._lock:

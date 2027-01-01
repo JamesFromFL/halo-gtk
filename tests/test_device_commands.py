@@ -208,8 +208,10 @@ def test_successful_siren_stop_overrides_stale_sdk_attributes():
     assert state.siren_active(client, device) is False
 
     device.siren = 27
-    assert state.siren_active(client, device) is True
+    client._last_device_read_started_at = 99.0
+    assert state.siren_active(client, device) is False
     state.record_siren_success(client, device, 0)
+    client._last_device_read_started_at = 100.5
     client._last_device_update_at = 101.0
     assert state.siren_active(client, device) is True
 
@@ -276,6 +278,7 @@ def test_focused_siren_second_click_stops_after_success(monkeypatch):
     page._on_siren_clicked()
 
     assert calls == [(0, client)]
+    assert page._siren_btn.tooltip == "Stop siren"
 
 
 def test_intercom_support_gates_mic_sensitivity_without_gating_volume(monkeypatch):
@@ -475,3 +478,22 @@ async def test_expired_inventory_siren_allows_a_new_confirmed_activation(monkeyp
     assert not state.siren_active(client, device)
     await state.camera_siren(client, device, 30, 8)
     assert len(sent) == 1 and "siren_on" in sent[0]
+
+
+@pytest.mark.asyncio
+async def test_inventory_received_during_or_after_activation_cannot_cancel_it(monkeypatch):
+    from tests.test_alarm_rest import Response
+
+    async def endpoint(request):
+        client._last_device_read_started_at = 90.0
+        client._last_device_update_at = 99.0
+        return Response()
+
+    client, device, _ = siren_fixture(monkeypatch, endpoint)
+    state = device_commands.DeviceCommandState(clock=lambda: 100.0)
+    await state.camera_siren(client, device, 30, 8)
+    assert state.siren_active(client, device)
+    client._last_device_update_at = 101.0
+    assert state.siren_active(client, device)
+    client._last_device_read_started_at = 100.5
+    assert not state.siren_active(client, device)

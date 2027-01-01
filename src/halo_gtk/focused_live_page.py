@@ -454,6 +454,7 @@ class FocusedLivePage(Gtk.Box):
     def _refresh_privacy(self) -> None:
         if self._device is None:
             return
+        device_commands.refresh_siren_control(self, _ring_client(), self._device)
         self._refresh_lighting()
         self._refresh_monitoring_status()
         view = camera_privacy.current_view(self._device)
@@ -908,6 +909,7 @@ class FocusedLivePage(Gtk.Box):
             return GLib.SOURCE_REMOVE
         if self._device is device:
             self._siren_btn.set_sensitive(True)
+            device_commands.refresh_siren_control(self, client, device)
         if error is not None and self._device is device:
             heading = "Could not stop siren" if duration == 0 else "Could not activate siren"
             self._present_device_command_error(heading, device, error)

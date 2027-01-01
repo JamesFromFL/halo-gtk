@@ -635,7 +635,8 @@ class CameraTile(Gtk.Frame):
             self._siren_icon = Gtk.Image.new_from_icon_name("alarm-symbolic")
             self._siren_icon.set_pixel_size(20)
             siren_content.append(self._siren_icon)
-            siren_content.append(Gtk.Label(label="Siren…"))
+            self._siren_label = Gtk.Label(label="Siren…")
+            siren_content.append(self._siren_label)
             self._siren_btn = Gtk.Button(child=siren_content, tooltip_text="Camera siren")
             self._siren_btn.add_css_class("command-button")
             self._siren_btn.add_css_class("siren-button")
@@ -777,6 +778,7 @@ class CameraTile(Gtk.Frame):
             self._on_siren_toggle(self.device)
 
     def _refresh_lighting(self) -> None:
+        device_commands.refresh_siren_control(self, get_client(), self.device)
         if not device_commands.has_capability(self.device, "light"):
             return
         view = camera_lighting.view_for(get_client(), self.device)

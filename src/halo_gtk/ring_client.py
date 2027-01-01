@@ -2046,6 +2046,7 @@ class RingClient:
         ]
 
     async def _async_read_devices(self, ring) -> None:
+        started_at = privacy_time()
         lighting_revision = self._lighting_actions.revision
         self._alarm_inventory_version += 1
         version = self._alarm_inventory_version
@@ -2053,7 +2054,7 @@ class RingClient:
         previous_hubs = getattr(ring, "_halo_alarm_hubs", None)
         try:
             await ring.async_update_devices()
-            self._record_camera_privacy_receipt(lighting_revision, ring=ring)
+            self._record_camera_privacy_receipt(lighting_revision, ring=ring, started_at=started_at)
         except Exception as exc:
             # The adapter retains fresh hub rows before processing other
             # families. An unrelated parsing error must not drop a live hub.
@@ -2077,7 +2078,9 @@ class RingClient:
         except Exception as exc:
             _log.debug("Ring group refresh failed (%s)", type(exc).__name__)
 
-    def _record_camera_privacy_receipt(self, lighting_revision=None, *, ring=None) -> None:
+    def _record_camera_privacy_receipt(
+        self, lighting_revision=None, *, ring=None, started_at=None
+    ) -> None:
         # Called in the Ring loop immediately after a successful GET. A cached
         # inventory read must never extend the privacy freshness deadline.
         received_at = privacy_time()
@@ -2086,6 +2089,7 @@ class RingClient:
             device for device in devices if getattr(device, "family", None) in CAMERA_FAMILIES
         ]
         self.camera_privacy.observe(ring_privacy_receipt(cameras, received_at))
+        self._last_device_read_started_at = started_at
         self._last_device_update_at = received_at
         if type(lighting_revision) is int:
             from halo_gtk.camera_lighting import camera_lighting_receipt

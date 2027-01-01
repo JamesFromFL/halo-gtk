@@ -2028,6 +2028,7 @@ class CamerasPage(Gtk.Box):
             tile = None
         if tile is not None and tile._siren_btn is not None:
             tile._siren_btn.set_sensitive(True)
+            device_commands.refresh_siren_control(tile, client, device)
         if error is not None and tile is not None:
             heading = "Could not stop siren" if duration == 0 else "Could not activate siren"
             self._present_device_command_error(heading, device, error)
