@@ -754,3 +754,30 @@ def test_sensor_refresh_preserves_other_rows_and_updates_detail_target(
     monkeypatch.setattr(page, "_present_device_details", opened.append)
     next(row for row in rows.values() if row._device == changed).emit("activated")
     assert opened == [changed]
+
+
+def test_keyboard_reorder_keeps_the_focused_tile_in_the_grid(isolated_native_ui, monkeypatch):
+    from gi.repository import Gdk
+
+    devices = [SimpleNamespace(id=i, name=f"Camera {i}") for i in (1, 2)]
+    client = grant(SimpleNamespace(), *devices)
+    monkeypatch.setattr(ring_client, "get_client", lambda: client)
+    page = CamerasPage(lambda *_: None, show_monitoring_controls=True)
+    monkeypatch.setattr(page, "_queue_snapshot_load", lambda *_a, **_k: None)
+    window = Adw.Window(content=page)
+    try:
+        page._populate_devices(devices)
+        window.present()
+        _settle()
+        page._layout_editing = True
+        tile = page._cards[2]
+        assert tile.grab_focus()
+        assert tile._on_key_pressed(None, Gdk.KEY_Left, 0, 0)
+        _settle()
+        assert page._grid.get_child_at_index(0).get_child() is tile
+        assert page._grid.get_child_at_index(1).get_child() is page._cards[1]
+        assert tile.get_mapped() and tile.has_focus()
+    finally:
+        page._privacy_watch.close()
+        page._clear_grid()
+        window.destroy()

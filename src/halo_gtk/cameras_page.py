@@ -2161,6 +2161,7 @@ class CamerasPage(Gtk.Box):
         self._selected_device_id = None
         self._active_monitoring_stream_ids.intersection_update(self._cards)
         while (child := self._grid.get_first_child()) is not None:
+            child.set_child(None)  # A focused FlowBoxChild may outlive removal.
             self._grid.remove(child)
         self._show_empty_monitoring_inspector()
 
@@ -2175,6 +2176,7 @@ class CamerasPage(Gtk.Box):
             3 if self._embedded else _density_columns(self._size_mode)
         )
         while (child := self._grid.get_first_child()) is not None:
+            child.set_child(None)  # A focused FlowBoxChild may outlive removal.
             self._grid.remove(child)
 
         ordered_ids = [did for did in self._order if did in self._cards]
