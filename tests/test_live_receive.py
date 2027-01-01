@@ -269,3 +269,52 @@ async def test_explicit_ring_close_code_retires_view_without_stall_timeout(monke
         assert device.closed_sessions == ["session"]
     finally:
         await resources.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["wired", "continue", "ignore", "revoked"])
+async def test_battery_stream_requires_current_keep_watching(monkeypatch, action):
+    now = [100.0]
+    actions = []
+    monkeypatch.setattr(live_stream, "privacy_time", lambda: now[0], raising=False)
+    monkeypatch.setattr(live_stream.GLib, "idle_add", lambda callback, *args: callback(*args))
+    device = FakeDevice()
+    device.name = "Camera"
+    resources = _StreamResources(1, device, LoopClient(), "synthetic")
+    view = make_bare_view(resources)
+    device._attrs["battery_present"] = action != "wired"
+    view._on_stream_terminal = lambda *_: False
+    view._media_authority = None
+    view._battery_toast = None
+    root = SimpleNamespace(
+        show_toast=lambda title, *, button_label, callback: (
+            actions.append(callback)
+            or SimpleNamespace(set_timeout=lambda *_: None, dismiss=lambda: None)
+        )
+    )
+    view.get_root = lambda: root
+    view._begin_battery_watch(resources)
+    now[0] += 550
+    await view._check_battery_watch(resources)
+    await view._check_battery_watch(resources)
+    if action == "wired":
+        assert not actions
+        now[0] += 1200
+        await view._check_battery_watch(resources)
+        assert not resources.cleanup_started
+        return
+    assert len(actions) == 1 and not resources.cleanup_started
+    if action == "continue":
+        actions[0]()
+    if action == "revoked":
+        resources.client.camera_privacy.invalidate()
+        actions[0]()
+    now[0] += 50
+    await view._check_battery_watch(resources)
+    if action == "continue":
+        assert not resources.cleanup_started
+        now[0] += 600
+        await view._check_battery_watch(resources)
+    assert resources.closed.done() and view._resources is None
+    actions[0]()
+    assert view._resources is None

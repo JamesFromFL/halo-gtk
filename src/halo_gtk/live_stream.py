@@ -27,8 +27,9 @@ gi.require_version("Gtk", "4.0")
 from aiortc.mediastreams import MediaStreamError  # noqa: E402
 from gi.repository import GLib, Gst, Gtk  # noqa: E402
 
-from halo_gtk.camera_privacy import PrivacyLease  # noqa: E402
+from halo_gtk.camera_privacy import PrivacyLease, privacy_time  # noqa: E402
 from halo_gtk.frame_timing import FrameClock  # noqa: E402
+from halo_gtk.power_status import camera_on_battery  # noqa: E402
 
 # Importing the media module applies the validated aiortc compatibility patches.
 from halo_gtk.ring_media import (  # noqa: E402
@@ -49,6 +50,8 @@ _VIDEO_RECOVERY_TIMEOUT = 8.0
 _RING_CLOSE_TIMEOUT = 3.0
 _RING_KEEPALIVE_TIMEOUT = 300
 _RING_RENEW_INTERVAL = 60.0
+_BATTERY_WATCH_SECONDS = 600
+_BATTERY_REMINDER_SECONDS = 90
 
 # A nonblocking producer must bound/drop backlog explicitly. The byte threshold
 # alone only emits enough-data; it does not stop this asyncio producer.
@@ -77,6 +80,8 @@ class _StreamResources:
     ring_session_started: bool = False
     sdk_stream: Any = None
     renew_at: float | None = None
+    battery_until: float | None = None
+    battery_prompted: bool = False
     tasks: set[asyncio.Task] = field(default_factory=set)
     start_future: concurrent.futures.Future | None = None
     cleanup_started: bool = False
@@ -199,6 +204,7 @@ class LiveStreamView(Gtk.Box):
     def __init__(self, *, media_authority=None) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, hexpand=True, vexpand=True)
         self._media_authority = media_authority
+        self._battery_toast = None
         self._device = None
         self._resources: _StreamResources | None = None
         self._transport_closed: concurrent.futures.Future | None = None
@@ -353,6 +359,7 @@ class LiveStreamView(Gtk.Box):
                 release(lease)
             raise
         self._resources = resources
+        self._begin_battery_watch(resources)
         self._transport_closed = resources.closed
         self.set_volume(self._requested_volume)
         self._video_picture.set_paintable(self._paintable)
@@ -408,6 +415,9 @@ class LiveStreamView(Gtk.Box):
         return closed
 
     def _release_output(self):
+        if getattr(self, "_battery_toast", None) is not None:
+            self._battery_toast.dismiss()
+            self._battery_toast = None
         self._device = None
         self._last_frame_rgb = None
         self._detach_bus_watch()
@@ -938,6 +948,10 @@ class LiveStreamView(Gtk.Box):
             while self._is_current_resources(resources):
                 self._privacy_changed(resources)
                 if self._privacy_current(resources):
+                    if resources.battery_until is not None:
+                        await self._check_battery_watch(resources)
+                        if not self._is_current_resources(resources):
+                            break
                     now = time.monotonic()
                     await self._check_video_deadline(resources, now)
                     if resources.renew_at is not None and now >= resources.renew_at:
@@ -947,6 +961,58 @@ class LiveStreamView(Gtk.Box):
             if not self._privacy_current(resources):
                 with contextlib.suppress(asyncio.CancelledError):
                     await resources.cleanup()
+
+    def _begin_battery_watch(self, resources):
+        if getattr(self, "_battery_toast", None) is not None:
+            self._battery_toast.dismiss()
+            self._battery_toast = None
+        if self._media_authority is None and camera_on_battery(resources.device):
+            resources.battery_until = privacy_time() + _BATTERY_WATCH_SECONDS
+
+    async def _check_battery_watch(self, resources):
+        if resources.battery_until is None:
+            return
+        remaining = resources.battery_until - privacy_time()
+        if remaining <= 0:
+            await self._terminate_resources(
+                resources, "stopped", "Battery camera monitoring ended."
+            )
+        elif remaining <= _BATTERY_REMINDER_SECONDS and not resources.battery_prompted:
+            resources.battery_prompted = True
+            GLib.idle_add(self._prompt_battery_watch, resources, resources.battery_until)
+
+    def _prompt_battery_watch(self, resources, deadline):
+        from halo_gtk.device_names import display_name
+
+        def current():
+            return (
+                self._is_current_resources(resources)
+                and self._privacy_current(resources)
+                and resources.battery_until == deadline
+                and privacy_time() < deadline
+            )
+
+        def keep_watching():
+            if current():
+                resources.battery_until = privacy_time() + _BATTERY_WATCH_SECONDS
+                resources.battery_prompted = False
+                self._battery_toast = None
+
+        if not current():
+            return GLib.SOURCE_REMOVE
+        # Focused view can display only the paintable without parenting this box.
+        root = self.get_root()
+        if root is None and (app := Gtk.Application.get_default()) is not None:
+            root = next((w for w in app.get_windows() if hasattr(w, "show_toast")), None)
+        if root is not None and hasattr(root, "show_toast"):
+            name = display_name(resources.device, "camera")
+            self._battery_toast = root.show_toast(
+                f"Still watching {name}? Battery stream ends soon.",
+                button_label="Keep watching",
+                callback=keep_watching,
+            )
+            self._battery_toast.set_timeout(15)
+        return GLib.SOURCE_REMOVE
 
     async def _renew_heartbeat(self, resources, now):
         # This is the retained privacy watchdog, so cleanup cancels both jobs.
