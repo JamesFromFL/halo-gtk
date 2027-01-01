@@ -366,7 +366,7 @@ class IntercomService:
                 candidate._hardware_id,
             )
             if same:
-                fields = ("name", "connection", "battery", "firmware", "ring_to_open")
+                fields = ("connection", "ring_to_open")
                 changed = any(getattr(old, f) != getattr(candidate, f) for f in fields)
                 changed = changed or (force and old.denied)
                 revision, epoch = old.revision, old.identity_epoch

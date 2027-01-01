@@ -23,8 +23,9 @@ physical shutoff time. No local timer issues Off or declares that the group is
 physically off when a requested duration expires.
 
 One POST is followed by at most two fresh group report reads within a 30-second
-total budget. A matching report is identified as an observed group report;
-acceptance alone is not confirmation of physical lighting. Failed readback,
+total budget. Halo waits 1.25 seconds before a second read if one is needed.
+A matching report describes group state. Acceptance alone cannot confirm
+physical lighting. Failed readback,
 timeout or cancellation after possible transmission can leave an unknown result.
 No automatic write retry, alternate payload or rollback is performed.
 
@@ -35,13 +36,15 @@ change. There are no automatic writes to probe permissions.
 
 ## Ownership and limits
 
-Camera and group light actions share one client-local reservation with no
-actuator queue. A competing action returns Busy. Each owned camera light action
-also has a 30-second deadline including SDK auth waits. Closing a view prevents
-an unsent group intent; an admitted operation remains owned until its transport
-work settles. Cancellation cannot undo a request Ring may already have received.
-Camera completion commits its local override before releasing the reservation;
-later GTK presentation cannot restore a value invalidated by a group action.
+Camera, group and individual Beams light actions share one reservation per
+client. A competing action returns Busy. Camera light actions have a 30-second
+deadline including authentication. Closing a view cancels unsent group requests.
+Halo keeps ownership of admitted requests until the operation finishes.
+Cancellation cannot undo a request Ring may already have received.
+
+Group and Beams changes invalidate older camera light reports. Halo requires
+a fresh camera inventory read to show the new state. See
+[camera lighting](camera-lighting.md) for how the reported state is checked.
 
 Group/member identity includes the current account, location, group and identity
 epoch. Invalid or incomplete lists preserve stale evidence; only complete,

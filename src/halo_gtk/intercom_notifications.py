@@ -22,6 +22,16 @@ def withdraw_intercom_notifications(generation=None):
 def _open_target(_notification, _action, target):
     from gi.repository import Gtk
 
+    app = Gtk.Application.get_default()
+    if app is None:
+        return
+    app.activate()
+    win = app.get_main_window()
+    if win is not None and hasattr(win, "open_intercom"):
+        _open_current_intercom(win, target)
+
+
+def _open_current_intercom(win, target):
     from halo_gtk.ring_client import get_client
 
     generation, api_id, epoch, expires = target
@@ -35,13 +45,7 @@ def _open_target(_notification, _action, target):
         or (device.identity_epoch != epoch or light_group_monotonic_time() > expires)
     ):
         return
-    app = Gtk.Application.get_default()
-    if app is None:
-        return
-    app.activate()
-    win = app.get_main_window()
-    if win is not None and hasattr(win, "open_intercom"):
-        win.open_intercom(api_id, epoch, generation)
+    win.open_intercom(api_id, epoch, generation)
 
 
 def send_intercom_notification(device, observation, generation):
@@ -59,11 +63,16 @@ def send_intercom_notification(device, observation, generation):
     from gi.repository import Notify
 
     call = observation.kind == "ding"
+    call_message = (
+        "Open Intercom details for experimental video or answer in the Ring app."
+        if device.kind == "intercom_handset_video"
+        else "Answer in the Ring app."
+    )
     notification = Notify.Notification.new(
         "Intercom call" if call else "Intercom unlock event",
-        escape(device.name)
+        escape(device.name, quote=False)
         + (
-            "\nRing reported a call. Answer in the Ring app."
+            f"\nRing reported a call. {call_message}"
             if call
             else "\nRing reported an unlock event. Physical door state is unknown."
         ),

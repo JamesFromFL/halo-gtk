@@ -133,11 +133,15 @@ def stop_app(executable: str) -> None:
         time.sleep(0.25)
 
 
+def _launcher(executable: str) -> str:
+    return "#!/usr/bin/env bash\nexec " + shlex.quote(executable) + ' "$@"\n'
+
+
 def install_launcher(path: Path, executable: str) -> None:
-    _write_atomic(path, "#!/usr/bin/env bash\nexec " + shlex.quote(executable) + ' "$@"\n', 0o755)
+    _write_atomic(path, _launcher(executable), 0o755)
 
 
-def install_desktop(path: Path, source: Path, launcher: str) -> None:
+def _desktop(source: Path, launcher: str) -> str:
     module_path = Path(__file__).resolve().parents[1] / "src/halo_gtk/desktop_entry.py"
     spec = importlib.util.spec_from_file_location("halo_desktop_entry", module_path)
     if spec is None or spec.loader is None:
@@ -145,25 +149,51 @@ def install_desktop(path: Path, source: Path, launcher: str) -> None:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     command = module.quote_exec_argument(launcher)
-    contents = (
+    return (
         "\n".join(
             f"Exec={command}" if line.startswith("Exec=") else line
             for line in source.read_text(encoding="utf-8").splitlines()
         )
         + "\n"
     )
-    _write_atomic(path, contents, 0o644)
+
+
+def install_desktop(path: Path, source: Path, launcher: str) -> None:
+    _write_atomic(path, _desktop(source, launcher), 0o644)
+
+
+def require_owned_checkout(launcher: Path, desktop: Path, source: Path) -> None:
+    executable = source.parents[1] / ".venv/bin/halo-gtk"
+    expected = {
+        launcher: _launcher(str(executable)),
+        desktop: _desktop(source, str(launcher)),
+    }
+    for path, contents in expected.items():
+        if path == desktop and not os.path.lexists(path):
+            continue
+        if (
+            path.is_symlink()
+            or not path.is_file()
+            or path.stat().st_uid != os.getuid()
+            or path.stat().st_size != len(contents.encode())
+            or path.read_bytes() != contents.encode()
+        ):
+            raise SystemExit(f"Preserving unrecognized desktop integration. Check {path}.")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("stop", "launcher", "desktop"))
+    parser.add_argument("action", choices=("stop", "launcher", "desktop", "check-owner"))
     parser.add_argument("path", type=Path)
     parser.add_argument("target", nargs="?")
     parser.add_argument("source", type=Path, nargs="?")
     args = parser.parse_args()
     if args.action == "stop":
         stop_app(str(args.path))
+    elif args.action == "check-owner":
+        if args.target is None or args.source is None:
+            parser.error("check-owner requires a launcher, desktop and template")
+        require_owned_checkout(args.path, Path(args.target), args.source)
     elif args.action == "launcher":
         if args.target is None:
             parser.error("launcher requires an executable")

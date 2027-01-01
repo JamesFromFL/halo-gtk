@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
-import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -33,28 +32,68 @@ _POWER_KEY_PARTS = (
     "solar",
     "wired",
 )
-_SENSITIVE_KEY_PARTS = (
-    "id",
-    "description",
-    "name",
-    "serial",
-    "timestamp",
-    "address",
-    "auth",
-    "authorization",
-    "coordinates",
-    "jwt",
-    "latitude",
-    "lng",
-    "location",
-    "longitude",
-    "mac",
-    "password",
-    "secret",
-    "ssid",
-    "token",
-    "url",
-    "wifi_name",
+_SAFE_FIELDS = frozenset(
+    {
+        "settings",
+        "health",
+        "batteries",
+        "battery",
+        "level",
+        "battery_life",
+        "battery_life_2",
+        "battery_level",
+        "battery_present",
+        "battery_percentage",
+        "battery_voltage",
+        "voltage",
+        "charge",
+        "charging",
+        "external_connection",
+        "solar_status",
+        "ac_power",
+        "power_mode",
+        "power_source",
+        "power_status",
+        "rssi",
+        "wifi_signal_strength",
+        "signal_strength",
+        "connection_status",
+        "volume",
+        "light",
+        "lights",
+        "has_subscription",
+        "motion_detection",
+        "subscribed",
+        "subscribed_motions",
+        "family",
+        "kind",
+        "model",
+    }
+)
+_SAFE_VALUES = frozenset(
+    {
+        "doorbots",
+        "authorized_doorbots",
+        "stickup_cams",
+        "chimes",
+        "wired",
+        "hardwired",
+        "battery",
+        "plugged_in",
+        "charging",
+        "not_charging",
+        "solar",
+        "online",
+        "offline",
+        "connected",
+        "disconnected",
+        "yes",
+        "no",
+        "on",
+        "off",
+        "true",
+        "false",
+    }
 )
 _PUBLIC_PROPERTY_ALLOWLIST = (
     "address",
@@ -203,8 +242,8 @@ def _capabilities(device) -> dict[str, Any]:
     for capability in RingCapability:
         try:
             capabilities[capability.name.lower()] = bool(capability_checker(capability))
-        except Exception as exc:
-            capabilities[capability.name.lower()] = f"<error: {exc}>"
+        except Exception:
+            capabilities[capability.name.lower()] = "<unavailable>"
     return capabilities
 
 
@@ -216,8 +255,7 @@ def _interesting_paths(value: Any, *, prefix: str = "", depth: int = 0) -> list[
     if isinstance(value, dict):
         for key, item in value.items():
             path = f"{prefix}.{key}" if prefix else str(key)
-            if _is_sensitive_key(path):
-                found.append((path, "<redacted>"))
+            if key not in _SAFE_FIELDS:
                 continue
             if isinstance(item, _SCALAR_TYPES) and _is_power_key(path):
                 found.append((path, _sanitize(item)))
@@ -239,42 +277,29 @@ def _is_power_key(key: str) -> bool:
     return any(part in lower for part in _POWER_KEY_PARTS)
 
 
-def _is_sensitive_key(key: str) -> bool:
-    lower = key.lower()
-    parts = set(re.split(r"[^a-z0-9]+", lower))
-    if "latest" in parts:
-        parts.discard("lat")
-    return any(part in parts or lower.endswith(f".{part}") for part in _SENSITIVE_KEY_PARTS)
-
-
 def _sanitize(value: Any, *, key: str = "", depth: int = 0) -> Any:
-    if _is_sensitive_key(key):
+    if key and key not in _SAFE_FIELDS:
         return "<redacted>"
     if depth > _MAX_DEPTH:
         return "<max-depth>"
-    if isinstance(value, _SCALAR_TYPES):
-        if isinstance(value, str):
-            if "://" in value:
-                return "<redacted-url>"
-            if len(value) > 300:
-                return value[:297] + "..."
+    if type(value) is dict:
+        return {
+            k: _sanitize(v, key=k, depth=depth + 1) for k, v in value.items() if k in _SAFE_FIELDS
+        }
+    if isinstance(value, (list, tuple)):
+        return [_sanitize(v, key=key, depth=depth + 1) for v in value[:20]]
+    if value is None or type(value) is bool:
         return value
-    if isinstance(value, dict):
-        sanitized = {}
-        for item_key, item_value in sorted(value.items(), key=lambda item: str(item[0])):
-            item_key_str = str(item_key)
-            path = f"{key}.{item_key_str}" if key else item_key_str
-            sanitized[item_key_str] = _sanitize(item_value, key=path, depth=depth + 1)
-        return sanitized
-    if isinstance(value, list | tuple):
-        return [_sanitize(item, key=key, depth=depth + 1) for item in value[:100]]
-    return f"<{type(value).__name__}>"
-
-
-def _scalar(value: Any) -> str:
-    if isinstance(value, _SCALAR_TYPES):
-        return str(value)
-    return f"<{type(value).__name__}>"
+    if type(value) in (int, float) and -200 <= value <= 100000:
+        return value
+    if isinstance(value, str):
+        if "://" in value:
+            return "<redacted-url>"
+        if value.casefold() in _SAFE_VALUES:
+            return value.casefold()
+        if len(value) <= 5 and value.isascii() and value.lstrip("-").isdigit():
+            return value
+    return "<redacted>"
 
 
 if __name__ == "__main__":

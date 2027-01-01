@@ -752,3 +752,13 @@ def test_late_camera_alerts_show_local_event_time_not_delivery_time(monkeypatch,
     for value in (now - 10, now + 90, None, "bad", float("nan"), float("inf"), 10**500):
         title, _, _ = notifications._ring_notification_text(dict(event, now=value), {}, DEFAULT_CFG)
         assert title.endswith("Camera")
+
+
+def test_camera_notification_treats_descriptions_and_names_as_literal_text():
+    title, body, _ = notifications._ring_notification_text(
+        {"kind": "motion", "device_name": "<b>Gate</b>"},
+        {"description": "It's <a>here</a> & there"},
+        DEFAULT_CFG,
+    )
+    assert "&lt;b&gt;Gate&lt;/b&gt;" in title
+    assert body == "It's &lt;a&gt;here&lt;/a&gt; &amp; there"

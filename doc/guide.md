@@ -142,7 +142,11 @@ halo-gtk
 This profile runs the source in the checkout, including local edits. Each
 install builds a fresh production environment with system site packages,
 checks the lockfile, Python imports, desktop runtime and schema, then replaces
-the checkout's `.venv`. Store any custom development environment separately.
+the checkout's `.venv`. The installer uses `flock` and Linux atomic directory
+exchange. An unsupported filesystem leaves the current environment in place.
+Store any custom development environment separately. Older or modified
+environments may remain under the reported `.halo-install.*/candidate` path.
+Review these backups before deleting them.
 The installer publishes the launcher, desktop entry, icons, and GSettings
 schema in your user directories. Keep the checkout where it was installed.
 After moving it, rerun its installer to update the launcher.
@@ -201,8 +205,9 @@ To remove its desktop integration:
 ./scripts/uninstall.sh
 ```
 
-This removes the user-local launcher, desktop entry, icons, autostart entry,
-and settings schema. It preserves the checkout, `.venv`, Ring session, settings,
+Removal checks that this checkout owns the launcher and menu entry and
+stops if another checkout or an edit changed them. It removes matching
+launcher, desktop, icon, autostart and settings schema files. It preserves the checkout, `.venv`, Ring session, settings,
 cache, logs, Favorites, local history, and saved media. It is not a data-erasure
 command.
 
@@ -216,8 +221,11 @@ For example, on a clean checkout use `git pull --ff-only`, then:
 python3 scripts/managed_install.py status
 ```
 
-Managed update stages and activates the checkout's committed revision; it never
-fetches or includes uncommitted changes. If activation is deferred because Halo
+Managed update stages and activates the checkout's committed revision without
+fetching or including uncommitted changes. After success it keeps the current
+and previous versions and cleans up verified inactive releases. If a desktop
+file changed, review the named file. To preserve a private backup and regenerate
+the standard files, use `./scripts/update.sh --managed --backup-and-replace`. If activation is deferred because Halo
 is running, close it normally and activate the release identifier shown by
 `status`:
 

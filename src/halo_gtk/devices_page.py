@@ -46,6 +46,35 @@ _FAMILY_LABELS = {
 }
 
 
+def _update_rows(group, rows, icon, activate, entries, empty_title):
+    """Keep focused rows attached for as long as their exact action target exists."""
+    if not entries:
+        entries = {None: (empty_title, "")}
+    retained = []
+    for row in rows:
+        target = row._halo_target
+        if target not in entries:
+            group.remove(row)
+            continue
+        title, subtitle = entries.pop(target)
+        row.set_title(title)
+        row.set_subtitle(subtitle)
+        retained.append(row)
+    for target, (title, subtitle) in entries.items():
+        row = Adw.ActionRow(title=title, subtitle=subtitle, use_markup=False)
+        row._halo_target = target
+        if target is not None:
+            row.set_title_lines(2)
+            row.set_subtitle_lines(0)
+            row.add_prefix(Gtk.Image(icon_name=icon))
+            row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+            row.set_activatable(True)
+            row.connect("activated", activate, *target)
+        group.add(row)
+        retained.append(row)
+    rows[:] = retained
+
+
 def _location_factory():
     factory = Gtk.SignalListItemFactory()
 
@@ -223,7 +252,7 @@ class DevicesPage(Gtk.ScrolledWindow):
         self._intercom_group = Adw.PreferencesGroup(
             title="Intercoms",
             description="Reported status and entrance release with confirmation. "
-            "Calling remains in the Ring app.",
+            "Intercom Video supports experimental calls from device details.",
         )
         self._intercom_group.add_css_class("halo-device-group")
         self._intercom_refresh = Gtk.Button(label="Refresh", valign=Gtk.Align.CENTER)
@@ -476,43 +505,27 @@ class DevicesPage(Gtk.ScrolledWindow):
                 )
 
     def _render_chimes(self, snapshot):
-        for row in self._chime_rows:
-            self._chime_group.remove(row)
-        self._chime_rows.clear()
         self._refresh_button.set_sensitive(
             self._visible and self._session.active and not self._session.pending("inventory")
         )
-        if snapshot is None or not snapshot.devices:
-            title = (
-                "No Chimes reported"
-                if snapshot is not None and snapshot.complete
-                else "Chime inventory not loaded"
+        entries = {}
+        for device in snapshot.devices if snapshot else ():
+            target = device.api_id, device.identity_epoch, snapshot.generation
+            subtitle = f"{device.model} · {_connection_text(device)}"
+            entries[target] = (
+                device.name,
+                subtitle + (" · Read only" if _write_reason(device) else ""),
             )
-            row = Adw.ActionRow(title=title, use_markup=False)
-            self._chime_group.add(row)
-            self._chime_rows.append(row)
-        else:
-            for device in snapshot.devices:
-                row = Adw.ActionRow(title=device.name, use_markup=False)
-                row.set_title_lines(2)
-                row.set_subtitle_lines(0)
-                reason = _write_reason(device)
-                row.set_subtitle(
-                    f"{device.model} · {_connection_text(device)}"
-                    + (" · Read only" if reason else "")
-                )
-                row.add_prefix(Gtk.Image(icon_name="audio-speakers-symbolic"))
-                row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
-                row.set_activatable(True)
-                row.connect(
-                    "activated",
-                    self._open_chime,
-                    device.api_id,
-                    device.identity_epoch,
-                    snapshot.generation,
-                )
-                self._chime_group.add(row)
-                self._chime_rows.append(row)
+        _update_rows(
+            self._chime_group,
+            self._chime_rows,
+            "audio-speakers-symbolic",
+            self._open_chime,
+            entries,
+            "No Chimes reported"
+            if snapshot and snapshot.complete
+            else "Chime inventory not loaded",
+        )
         if snapshot is None:
             self._chime_message.set_label("Open Devices while signed in to read Chime status.")
         elif snapshot.status.value in {"stale", "error"}:
@@ -584,39 +597,27 @@ class DevicesPage(Gtk.ScrolledWindow):
                 )
 
     def _render_beams(self, snapshot):
-        for row in self._beams_rows:
-            self._beams_group.remove(row)
-        self._beams_rows.clear()
         self._beams_refresh.set_sensitive(
             self._visible
             and self._beams_session.active
             and not self._beams_session.pending("inventory")
         )
-        if snapshot is None or not snapshot.lights:
-            row = Adw.ActionRow(title="No individual Beams lights reported", use_markup=False)
-            self._beams_group.add(row)
-            self._beams_rows.append(row)
-        else:
-            for light in snapshot.lights:
-                row = Adw.ActionRow(title=light.device.name or "Beams light", use_markup=False)
-                row.set_title_lines(2)
-                row.set_subtitle_lines(0)
-                row.set_subtitle(
-                    f"{light.location_name or 'Ring location'} · {reported_text(light)}"
-                    + (" · Read only" if light.reason else "")
-                )
-                row.add_prefix(Gtk.Image(icon_name="weather-clear-symbolic"))
-                row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
-                row.set_activatable(True)
-                row.connect(
-                    "activated",
-                    self._open_beams,
-                    light.identity,
-                    light.device.epoch,
-                    snapshot.generation,
-                )
-                self._beams_group.add(row)
-                self._beams_rows.append(row)
+        entries = {}
+        for light in snapshot.lights if snapshot else ():
+            target = light.identity, light.device.epoch, snapshot.generation
+            subtitle = f"{light.location_name or 'Ring location'} · {reported_text(light)}"
+            entries[target] = (
+                light.device.name or "Beams light",
+                subtitle + (" · Read only" if light.reason else ""),
+            )
+        _update_rows(
+            self._beams_group,
+            self._beams_rows,
+            "weather-clear-symbolic",
+            self._open_beams,
+            entries,
+            "No individual Beams lights reported",
+        )
         self._beams_message.set_label(
             "Inventory display limit reached; only the first 1,024 lights are shown."
             if snapshot and snapshot.truncated
@@ -712,9 +713,6 @@ class DevicesPage(Gtk.ScrolledWindow):
                 )
 
     def _render_lighting(self, snapshot):
-        for row in self._light_rows:
-            self._light_group.remove(row)
-        self._light_rows.clear()
         locations = snapshot.locations if snapshot is not None else ()
         selected = next(
             (loc for loc in locations if loc.location_id == self._light_selected_id), None
@@ -730,7 +728,10 @@ class DevicesPage(Gtk.ScrolledWindow):
             self._light_needs_groups = selected_id is not None
         self._light_updating = True
         self._light_location_ids = tuple(loc.location_id for loc in locations)
-        self._light_location.set_model(Gtk.StringList.new([loc.name for loc in locations]))
+        names = tuple(loc.name for loc in locations)
+        if names != getattr(self, "_light_location_names", None):
+            self._light_location_names = names
+            self._light_location.set_model(Gtk.StringList.new(list(names)))
         self._light_location.set_selected(
             self._light_location_ids.index(selected_id)
             if selected_id is not None
@@ -752,39 +753,40 @@ class DevicesPage(Gtk.ScrolledWindow):
                 if snapshot is not None and snapshot.complete
                 else "Lighting locations not loaded"
             )
-            self._add_light_row(Adw.ActionRow(title=title, use_markup=False))
+            _update_rows(
+                self._light_group,
+                self._light_rows,
+                "display-brightness-symbolic",
+                self._open_light_group,
+                {},
+                title,
+            )
             self._light_message.set_label(
                 "Choose a Ring location to load its existing logical groups."
             )
             return
+        entries = {}
         for group in selected.groups:
             count = group.member_count
             membership = "Member count unknown" if count is None else f"{count} reported members"
-            row = Adw.ActionRow(
-                title=group.name, subtitle=f"{_report_text(group)} · {membership}", use_markup=False
-            )
-            row.set_title_lines(2)
-            row.set_subtitle_lines(0)
-            row.add_prefix(Gtk.Image(icon_name="display-brightness-symbolic"))
-            row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
-            row.set_activatable(True)
-            row.connect(
-                "activated",
-                self._open_light_group,
+            target = (
                 snapshot.generation,
                 selected.location_id,
                 selected.identity_epoch,
                 group.group_id,
                 group.identity_epoch,
             )
-            self._add_light_row(row)
-        if not selected.groups:
-            title = (
-                "No Light Groups reported at this location"
-                if selected.complete
-                else "Group list unavailable or not loaded"
-            )
-            self._add_light_row(Adw.ActionRow(title=title, use_markup=False))
+            entries[target] = group.name, f"{_report_text(group)} · {membership}"
+        _update_rows(
+            self._light_group,
+            self._light_rows,
+            "display-brightness-symbolic",
+            self._open_light_group,
+            entries,
+            "No Light Groups reported at this location"
+            if selected.complete
+            else "Group list unavailable or not loaded",
+        )
         self._light_message.set_label(
             f"{len(selected.groups)} cached logical groups here. "
             "Other locations are loaded separately."
@@ -801,10 +803,6 @@ class DevicesPage(Gtk.ScrolledWindow):
                 "Lighting inventory is unavailable or stale. "
                 "Cached groups are not current evidence."
             )
-
-    def _add_light_row(self, row):
-        self._light_group.add(row)
-        self._light_rows.append(row)
 
     def _light_location_changed(self, dropdown, _param):
         if self._light_updating:
@@ -870,9 +868,6 @@ class DevicesPage(Gtk.ScrolledWindow):
         self._update_index(None)
 
     def _render_intercoms(self, snapshot):
-        for row in self._intercom_rows:
-            self._intercom_group.remove(row)
-        self._intercom_rows.clear()
         self._intercom_refresh.set_sensitive(
             self._visible
             and snapshot is not None
@@ -880,35 +875,24 @@ class DevicesPage(Gtk.ScrolledWindow):
             and not self._intercom_session.pending("inventory")
             and _intercom_retry(snapshot) == 0
         )
+        entries = {}
         for device in snapshot.devices if snapshot else ():
-            row = Adw.ActionRow(title=device.name, use_markup=False)
-            row.set_title_lines(2)
-            row.set_subtitle_lines(0)
-            row.set_subtitle(
-                f"{device.model} · Reported {device.connection}"
-                + (" · stale" if not _intercom_fresh(device) else "")
+            target = device.api_id, device.identity_epoch, snapshot.generation
+            subtitle = f"{device.model} · Reported {device.connection}"
+            entries[target] = (
+                device.name,
+                subtitle + (" · stale" if not _intercom_fresh(device) else ""),
             )
-            row.add_prefix(Gtk.Image(icon_name="call-start-symbolic"))
-            row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
-            row.set_activatable(True)
-            row.connect(
-                "activated",
-                self._open_intercom_row,
-                device.api_id,
-                device.identity_epoch,
-                snapshot.generation,
-            )
-            self._intercom_group.add(row)
-            self._intercom_rows.append(row)
-        if not self._intercom_rows:
-            row = Adw.ActionRow(
-                title="No Intercoms reported"
-                if snapshot and snapshot.complete
-                else "Intercom inventory not loaded",
-                use_markup=False,
-            )
-            self._intercom_group.add(row)
-            self._intercom_rows.append(row)
+        _update_rows(
+            self._intercom_group,
+            self._intercom_rows,
+            "call-start-symbolic",
+            self._open_intercom_row,
+            entries,
+            "No Intercoms reported"
+            if snapshot and snapshot.complete
+            else "Intercom inventory not loaded",
+        )
         message = (
             "Reported evidence is stale or unavailable. Reload to check."
             if snapshot and not snapshot.complete

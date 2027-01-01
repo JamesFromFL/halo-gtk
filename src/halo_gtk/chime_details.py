@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import weakref
 from datetime import datetime
 
 import gi
@@ -160,7 +161,8 @@ class ChimeDetails(Adw.Dialog):
         self._draft_revision = self._device.revision if self._device is not None else None
         self._updating = False
         self._closed = False
-        self._reset_draft = False
+        self._refresh_draft = False
+        self._poll_id = None
         self._session = _ChimeViewSession(self._snapshot_changed, self._account_retired)
         self._build_ui()
         self.connect("closed", lambda *_: self.retire(close=False))
@@ -323,6 +325,9 @@ class ChimeDetails(Adw.Dialog):
             return
         self._closed = True
         self._session.close()
+        if self._poll_id is not None:
+            GLib.source_remove(self._poll_id)
+            self._poll_id = None
         self._device = self._draft = self._draft_revision = None
         self._clear_text()
         if close:
@@ -345,6 +350,10 @@ class ChimeDetails(Adw.Dialog):
         device = self._selected()
         if device is None:
             return
+        if self._poll_id is None:
+            self._poll_id = GLib.timeout_add_seconds(15, ChimeDetails._poll, weakref.ref(self))
+        if self._draft is None or self._draft in (self._device.volume, device.volume):
+            self._draft, self._draft_revision = device.volume, device.revision
         self._device = device
         for key, future in completed.items():
             try:
@@ -357,9 +366,6 @@ class ChimeDetails(Adw.Dialog):
                 )
             else:
                 if key == "details":
-                    if self._reset_draft:
-                        self._draft, self._draft_revision = device.volume, device.revision
-                        self._reset_draft = False
                     failed = (
                         result.status
                         in {ChimeReadStatus.ERROR, ChimeReadStatus.STALE, ChimeReadStatus.CLOSED}
@@ -370,6 +376,8 @@ class ChimeDetails(Adw.Dialog):
                             in {ChimeReadStatus.ERROR, ChimeReadStatus.STALE}
                         )
                     )
+                    if self._refresh_draft and not failed and _fresh(device):
+                        self._draft_revision = device.revision
                     self._message.set_label(
                         "Chime reload failed. Last-reported values may be stale."
                         if failed
@@ -402,8 +410,6 @@ class ChimeDetails(Adw.Dialog):
                 health_text += " · stale"
         self._rows["health"].set_subtitle(health_text)
         self._reported.set_subtitle(_volume_text(device.volume))
-        if self._draft is None or self._draft == device.volume:
-            self._draft, self._draft_revision = device.volume, device.revision
         self._updating = True
         if self._draft is not None:
             self._volume.set_value(self._draft)
@@ -463,12 +469,21 @@ class ChimeDetails(Adw.Dialog):
             self._draft = button.get_value_as_int()
             self._update_actions()
 
+    @staticmethod
+    def _poll(reference):
+        dialog = reference()
+        if dialog is None or dialog._closed:
+            return False
+        if dialog.get_mapped() and not any(
+            dialog._session.pending(key) for key in ("details", "command", "ack")
+        ):
+            dialog._reload(force=False)
+        return not dialog._closed
+
     def _reload(self, *, force):
-        device = self._selected()
-        if device is None:
+        if self._selected() is None or self._session.pending("details"):
             return
-        self._draft, self._draft_revision = device.volume, device.revision
-        self._reset_draft = force
+        self._refresh_draft = force
         client = self._session.client
         self._session.request(
             "details", lambda: client.refresh_chime_details(self._api_id, force=force)

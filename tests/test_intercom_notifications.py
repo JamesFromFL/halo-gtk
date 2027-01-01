@@ -73,6 +73,14 @@ def test_notification_only_opens_current_intercom_and_escapes_body(context, kind
     assert "unlock" not in [action[0] for action in notification.actions]
 
 
+def test_video_call_notification_mentions_intercom_details(context):
+    _, created = context
+    ui.send_intercom_notification(
+        device(kind="intercom_handset_video"), IntercomObservation("ding", 1), 7
+    )
+    assert "Intercom details" in created[0].values[1]
+
+
 @pytest.mark.parametrize("disabled", ["show_notifications", "notify_doorbell"])
 def test_preferences_suppress_intercom_notifications(context, disabled):
     cfg, created = context
@@ -107,7 +115,7 @@ def test_notification_navigation_is_fenced_and_never_requests_release(context, m
         99 if change == "expired" else 160,
     )
     ui._open_target(None, "view", target)
-    assert calls == (["activate", (42, 2, 7)] if change == "valid" else [])
+    assert calls == (["activate", (42, 2, 7)] if change == "valid" else ["activate"])
     assert not client.calls
 
 
@@ -121,6 +129,16 @@ def test_notification_navigation_is_fenced_and_never_requests_release(context, m
 )
 def test_intercom_push_aliases_have_stable_names(raw, expected):
     assert normalized_event_kind(raw) == expected
+
+
+def test_intercom_body_preserves_apostrophes(context):
+    from dataclasses import replace
+
+    _, created = context
+    ui.send_intercom_notification(
+        replace(device(), name="It's <here>"), IntercomObservation("ding", 1), 7
+    )
+    assert "It's &lt;here&gt;" in created[0].values[1]
 
 
 @pytest.mark.parametrize("change", ["account", "identity", "current"])

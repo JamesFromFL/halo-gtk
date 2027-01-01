@@ -42,6 +42,9 @@ main() {
     exit 2
   fi
 
+  python3 -I "$REPO_ROOT/scripts/desktop_integration.py" check-owner \
+    "$BIN_DIR/$APP_NAME" "$DESKTOP_DIR/$APP_ID.desktop" "$REPO_ROOT/data/$APP_ID.desktop"
+
   log "Removing launcher"
   rm -f "$BIN_DIR/$APP_NAME"
 
@@ -54,11 +57,16 @@ main() {
   log "Removing icons"
   for icon in "$ICON_THEME_DIR"/*/apps/"$APP_ID.png"; do
     [ -e "$icon" ] || continue
-    rm -f "$icon"
+    if [[ ! -L "$icon" ]] && cmp -s "$icon" "$REPO_ROOT/data/icons/hicolor/${icon#"$ICON_THEME_DIR/"}"; then
+      rm -f "$icon"
+    fi
   done
 
   log "Removing GSettings schema"
-  rm -f "$SCHEMA_DIR/$APP_ID.gschema.xml"
+  local schema="$SCHEMA_DIR/$APP_ID.gschema.xml"
+  if [[ ! -L "$schema" ]] && cmp -s "$schema" "$REPO_ROOT/data/$APP_ID.gschema.xml"; then
+    rm -f "$schema"
+  fi
 
   log "Refreshing desktop caches"
   refresh_caches

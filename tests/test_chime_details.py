@@ -30,6 +30,9 @@ class Widget:
         self.children = []
         self.signals = []
 
+    def set_title(self, value):
+        self.title = value
+
     def set_label(self, value):
         self.label = value
 
@@ -208,7 +211,9 @@ class DetailsHarness:
         self._identity_epoch = self._device.identity_epoch
         self._draft = self._device.volume
         self._draft_revision = self._device.revision
-        self._updating = self._closed = self._reset_draft = False
+        self._updating = self._closed = self._refresh_draft = False
+        self._poll_id = None
+        self.mapped = False
         self.force_closed = False
         self._name = Widget()
         self._rows = {
@@ -228,6 +233,9 @@ class DetailsHarness:
             self._snapshot_changed, self._account_retired, provider=lambda: current[0]
         )
         self._session.open(owner)
+
+    def get_mapped(self):
+        return self.mapped
 
     def force_close(self):
         self.force_closed = True
@@ -255,6 +263,7 @@ def harness(monkeypatch):
     scheduler = Scheduler()
     monkeypatch.setattr(ui.GLib, "idle_add", scheduler.idle_add)
     monkeypatch.setattr(ui.GLib, "timeout_add", scheduler.timeout_add)
+    monkeypatch.setattr(ui.GLib, "timeout_add_seconds", scheduler.timeout_add)
     monkeypatch.setattr(ui.GLib, "source_remove", scheduler.source_remove)
     clock = [100.0]
     monkeypatch.setattr(ui, "chime_monotonic_time", lambda: clock[0])
@@ -477,8 +486,9 @@ def test_external_revision_keeps_draft_but_requires_reload(harness):
     harness.client.publish(account(device(volume=8, revision=6)))
     harness.client.futures[-1].set_result(harness.client.snapshot)
     harness.scheduler.drain()
-    assert dialog._draft == 8 and dialog._draft_revision == 6
-    assert not dialog._apply.sensitive
+    assert dialog._draft == 9 and dialog._draft_revision == 6
+    assert dialog._apply.sensitive and dialog._volume.value == 9
+    assert harness.client.calls == [("details", (42,), {"force": True})]
 
 
 def test_private_exception_text_never_reaches_ui(harness):
@@ -540,3 +550,34 @@ def test_unknown_volume_is_not_reported_as_zero():
     for value in (None, True, "0", -1, 12):
         assert ui._volume_text(value) == "Unknown"
     assert ui._volume_text(0) == "Legacy Ring level 0 of 11"
+
+
+def test_mapped_chime_refreshes_without_overlap_or_rebasing_a_dirty_draft(harness):
+    dialog = harness.details()
+    dialog.mapped = True
+    harness.scheduler.drain()
+    dialog._volume.value = 9
+    dialog._draft_changed(dialog._volume)
+    harness.clock[0] += 15
+    harness.scheduler.tick()
+    harness.scheduler.tick()
+    assert harness.client.calls == [("details", (42,), {"force": False})]
+    harness.client.publish(account(device(volume=7, revision=5, inventory_monotonic=115)))
+    harness.client.futures[-1].set_result(harness.client.snapshot)
+    harness.scheduler.drain()
+    assert dialog._draft == 9 and dialog._draft_revision == 4
+    assert not dialog._apply.sensitive
+    harness.clock[0] += 15
+    harness.scheduler.tick()
+    assert len(harness.client.calls) == 2
+    dialog.retire()
+    assert harness.client.futures[-1].cancelled() and not harness.scheduler.sources
+
+
+def test_unchanged_draft_tracks_new_reported_volume(harness):
+    dialog = harness.details()
+    harness.scheduler.drain()
+    harness.client.publish(account(device(volume=8, revision=6)))
+    harness.scheduler.drain()
+    assert dialog._draft == dialog._volume.value == 8
+    assert not dialog._apply.sensitive

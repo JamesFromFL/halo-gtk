@@ -111,6 +111,14 @@ def test_withdrawal_is_generation_and_location_scoped(monkeypatch):
         notifications._drop_notification(second)
 
 
+def test_alarm_body_preserves_apostrophes(monkeypatch):
+    calls = []
+    monkeypatch.setattr(notifications._config, "load", lambda: config.defaults())
+    monkeypatch.setattr(notifications, "send_notification", lambda *a, **k: calls.append(a))
+    notifications.send_alarm_notification(replace(event(), title="It's <active>"))
+    assert "It's &lt;active&gt;" in calls[0][1]
+
+
 def test_panel_outage_is_enabled_separately_from_device_health():
     outage = replace(event(), kind="panel-outage", category="health", critical=False)
     cfg = config.defaults()

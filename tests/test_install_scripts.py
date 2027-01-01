@@ -293,3 +293,91 @@ elif "sync" in sys.argv:
         assert "Restored the previous checkout" in result.stderr
     assert not list(checkout.glob(".halo-install.*"))
     assert not (tmp_path / "unrelated-environment").exists()
+
+
+def test_checkout_swap_keeps_both_environments_and_skips_unmarked_stages(tmp_path):
+    checkout = tmp_path / "checkout"
+    shutil.copytree(REPO_ROOT / "scripts", checkout / "scripts")
+    live = checkout / ".venv"
+    swap = checkout / ".halo-install.a1bcdefg"
+    unowned = checkout / ".halo-install.12345678"
+    unowned.mkdir()
+    (unowned / "previous").mkdir()
+    first, second = live / "pyvenv.cfg", swap / "candidate/pyvenv.cfg"
+    first.parent.mkdir()
+    second.parent.mkdir(parents=True)
+    first.write_text("old")
+    second.write_text("new")
+    command = ["python3", "-I", checkout / "scripts/managed_install.py"]
+    subprocess.run([*command, "checkout-swap", swap], check=True, timeout=10)
+    assert first.read_text() == "new" and second.read_text() == "old"
+    subprocess.run([*command, "checkout-swap", swap, "--restore"], check=True, timeout=10)
+    assert first.read_text() == "old" and second.read_text() == "new"
+    subprocess.run([*command, "checkout-prune"], check=True, timeout=10)
+    assert (unowned / "previous").is_dir()
+    script = (checkout / "scripts/install.sh").read_text()
+    assert "checkout-swap" in script and "mv -T" not in script
+
+
+@pytest.mark.parametrize("changed", ["checkout", "desktop"])
+def test_checkout_uninstall_preserves_other_checkout_or_changed_desktop(tmp_path, changed):
+    checkout = tmp_path / "checkout"
+    home = tmp_path / "home"
+    shutil.copytree(REPO_ROOT / "scripts", checkout / "scripts")
+    shutil.copytree(REPO_ROOT / "data", checkout / "data")
+    helper = checkout / "src/halo_gtk/desktop_entry.py"
+    helper.parent.mkdir(parents=True)
+    shutil.copyfile(REPO_ROOT / "src/halo_gtk/desktop_entry.py", helper)
+    launcher = home / ".local/bin/halo-gtk"
+    data = home / "data"
+    desktop = data / "applications/io.github.JamesFromFL.HaloGtk.desktop"
+    launcher.parent.mkdir(parents=True)
+    desktop.parent.mkdir(parents=True)
+    other = tmp_path / "other checkout" if changed == "checkout" else checkout
+    launcher.write_text(
+        "#!/usr/bin/env bash\nexec " + shlex.quote(str(other / ".venv/bin/halo-gtk")) + ' "$@"\n'
+    )
+    if changed == "checkout":
+        subprocess.run(
+            [
+                "python3",
+                checkout / "scripts/desktop_integration.py",
+                "desktop",
+                desktop,
+                launcher,
+                checkout / "data" / desktop.name,
+            ],
+            check=True,
+            timeout=10,
+        )
+    else:
+        desktop.write_text("custom menu entry")
+    before = launcher.read_bytes(), desktop.read_bytes()
+    result = subprocess.run(
+        [checkout / "scripts/uninstall.sh"],
+        env={**os.environ, "HOME": str(home), "XDG_DATA_HOME": str(data)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode and "preserv" in result.stderr.lower()
+    assert before == (launcher.read_bytes(), desktop.read_bytes())
+
+
+def test_checkout_cleanup_preserves_unknown_previous_environment(tmp_path):
+    checkout = tmp_path / "checkout"
+    shutil.copytree(REPO_ROOT / "scripts", checkout / "scripts")
+    current = checkout / ".venv"
+    current.mkdir()
+    (current / "pyvenv.cfg").write_text("external")
+    (current / "keep").write_text("local data")
+    command = ["python3", "-I", checkout / "scripts/managed_install.py"]
+    for index in range(2):
+        stage = checkout / f".halo-install.phase00{index}"
+        (stage / "candidate").mkdir(parents=True)
+        (stage / "candidate/pyvenv.cfg").write_text(str(index))
+        subprocess.run([*command, "checkout-swap", stage], check=True, timeout=10)
+        subprocess.run([*command, "checkout-prune", stage], check=True, timeout=10)
+        assert (current / "pyvenv.cfg").read_text() == str(index)
+        assert stage.exists() == (index == 0)
+    assert (checkout / ".halo-install.phase000/candidate/keep").read_text() == "local data"

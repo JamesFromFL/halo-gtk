@@ -926,3 +926,204 @@ def test_desktop_launch_failure_gets_a_private_bounded_notice(manager, monkeypat
         assert "Halo" in " ".join(cmd) and "status" in " ".join(cmd)
         assert "sensitive" not in str(cmd) and str(manager.root) not in str(cmd)
         assert 0 < options["timeout"] <= 15
+
+
+@pytest.mark.parametrize("asset", ["desktop", "launcher"])
+def test_external_edit_is_named_and_backup_requires_opt_in(manager, repository, asset, monkeypatch):
+    old, new = two_releases(manager, repository)
+    path = manager.assets[asset]
+    path.write_bytes(b"keep this exact edit")
+    with pytest.raises(managed.InstallError) as error:
+        activate(manager, new)
+    assert str(path) in str(error.value) and "--backup-and-replace" in str(error.value)
+    with manager.lock(), pytest.raises(managed.InstallError) as error:
+        manager.uninstall()
+    assert str(path) in str(error.value) and manager.pointer("current") == old
+    monkeypatch.setattr(managed, "Manager", lambda root: manager)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "activate", new, "--backup-and-replace"])
+    managed.main()
+    assert manager.pointer("current") == new
+    (backup,) = manager.root.glob("desktop-backup-*")
+    assert backup.stat().st_mode & 0o077 == 0
+    assert (backup / path.name).read_bytes() == b"keep this exact edit"
+    assert path.read_bytes() != b"keep this exact edit"
+
+
+def test_update_prunes_only_unchanged_old_versions_and_abandoned_stages(
+    manager, repository, monkeypatch
+):
+    old, new = two_releases(manager, repository)
+    untouched = manager.release(old)
+    activate(manager, new)
+    git(repository, "commit", "--allow-empty", "-qm", "Another update")
+    with pytest.raises(managed.InstallError), manager.lock():
+        manager.stage(repository, "missing")
+    (stale,) = manager.root.glob("stage-*")
+    unknown = manager.root / ("stage-" + "e" * 32)
+    unknown.mkdir()
+    (unknown / "private").touch()
+    now = time.time()
+    monkeypatch.setattr(managed.time, "time", lambda: now + 2 * 86400)
+    monkeypatch.setattr(managed, "Manager", lambda root: manager)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "update", "--repository", str(repository)])
+    managed.main()
+    assert not untouched.exists() and not stale.exists()
+    assert (unknown / "private").exists() and manager.pointer("previous") == new
+    edited = manager.release(new) / "source/payload"
+    edited.write_text("keep this edit")
+    git(repository, "commit", "--allow-empty", "-qm", "Next update")
+    managed.main()
+    assert edited.read_text() == "keep this edit"
+    leased = manager.release(manager.pointer("previous"))
+    git(repository, "commit", "--allow-empty", "-qm", "Another release")
+    with manager.lease(leased.name, shared=True):
+        managed.main()
+        assert leased.is_dir()
+
+
+def test_uninstall_reports_retained_entries_even_without_a_manifest(
+    manager, repository, monkeypatch, capsys
+):
+    retained = stage(manager, repository)
+    monkeypatch.setattr(managed, "Manager", lambda root: manager)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "uninstall"])
+    managed.main()
+    result = capsys.readouterr().out
+    assert "Removed 0" in result and retained in result
+    activate(manager, retained)
+    unknown = manager.root / "releases" / "ambiguous"
+    unknown.mkdir()
+    managed.main()
+    result = capsys.readouterr().out
+    assert "Removed 1" in result and unknown.name in result and unknown.exists()
+
+
+def test_launcher_retries_a_transient_update_lock(manager, monkeypatch):
+    lock = manager.lock()
+    lock.__enter__()
+    sleeps = []
+
+    def release(delay):
+        sleeps.append(delay)
+        lock.__exit__(None, None, None)
+
+    monkeypatch.setattr(time, "sleep", release)
+    with manager._launch_lock():
+        assert len(sleeps) == 1 and 0 < sleeps[0] < 1
+
+
+def test_generated_launcher_reports_missing_system_python(
+    manager, repository, monkeypatch, tmp_path
+):
+    name = stage(manager, repository)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "missing python"))
+    activate(manager, name)
+    launcher = manager.assets["launcher"]
+    assert managed.launcher_managed_root(launcher) == manager.root
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    notify = tools / "notify-send"
+    notify.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/notice"\n')
+    notify.chmod(0o755)
+    result = subprocess.run(
+        [launcher],
+        env={
+            **os.environ,
+            "HOME": str(tmp_path),
+            "DISPLAY": ":99",
+            "PATH": f"{tools}:{os.environ['PATH']}",
+        },
+        timeout=10,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode and "Python" in result.stderr
+    notice = (tmp_path / "notice").read_text()
+    assert "Python" in notice and "update" in notice and str(tmp_path) not in notice
+
+
+def test_stale_checkout_cleanup_requires_original_unmodified_tree(tmp_path, monkeypatch):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    paths = [checkout / f".halo-install.stale00{i}" for i in range(4)]
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now - 3 * 86400)
+    for stage_dir in paths:
+        (stage_dir / "candidate").mkdir(parents=True)
+        (stage_dir / "candidate/pyvenv.cfg").write_text("installer")
+        managed.mark_tree(stage_dir, "checkout")
+    (paths[1] / "candidate/pyvenv.cfg").write_text("user edit")
+    (paths[2] / "previous").mkdir()
+    (paths[3] / "candidate/pyvenv.cfg").unlink()
+    (paths[3] / "candidate/pyvenv.cfg").symlink_to(paths[1] / "candidate/pyvenv.cfg")
+    managed.clean_stages(checkout, checkout=True)
+    assert all(path.exists() for path in paths)
+    monkeypatch.setattr(time, "time", lambda: now)
+    managed.clean_stages(checkout, checkout=True)
+    assert not paths[0].exists()
+    assert all(path.exists() for path in paths[1:])
+
+
+def test_generated_health_logs_and_cache_links_do_not_accumulate_inactive_versions(
+    manager, repository, monkeypatch, tmp_path
+):
+    cache = tmp_path / "cached-package"
+    cache.write_text("shared package")
+
+    def build(release, **kwargs):
+        fake_build(manager, release, **kwargs)
+        os.link(cache, release / ".venv/package")
+
+    def health(release):
+        logs = release / "logs"
+        logs.mkdir(exist_ok=True)
+        (logs / str(len(list(logs.iterdir())))).touch()
+        return fake_health(manager, release)
+
+    monkeypatch.setattr(manager, "_build", build)
+    monkeypatch.setattr(manager, "_health", health)
+    first = stage(manager, repository)
+    activate(manager, first)
+    assert stage(manager, repository) == first
+    activate(manager, first)
+    for version in ("two", "three"):
+        git(repository, "commit", "--allow-empty", "-qm", version)
+        activate(manager, stage(manager, repository))
+    assert manager.prune(automatic=True) == [first]
+    assert cache.read_text() == "shared package"
+
+
+def test_launch_reports_missing_release_python(manager, repository, monkeypatch):
+    name = stage(manager, repository)
+    activate(manager, name)
+    (manager.release(name) / ".venv/bin/python").unlink()
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--root", str(manager.root), "launch"])
+    monkeypatch.setenv("DISPLAY", ":99")
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kwargs: calls.append(cmd))
+    with pytest.raises(SystemExit):
+        managed.main()
+    assert calls and "Python" in str(calls[0]) and "update" in str(calls[0])
+
+
+def test_interrupted_automatic_cleanup_preserves_later_user_changes(
+    manager, repository, monkeypatch
+):
+    _, second = two_releases(manager, repository)
+    activate(manager, second)
+    git(repository, "commit", "--allow-empty", "-qm", "third")
+    activate(manager, stage(manager, repository))
+
+    def interrupt(point):
+        if point == "cleanup-renamed":
+            raise OSError("interrupted")
+
+    monkeypatch.setattr(manager, "checkpoint", interrupt)
+    with manager.lock(), pytest.raises(OSError, match="interrupted"):
+        manager.prune(automatic=True)
+    (pending,) = manager.root.glob("removing-*")
+    user_file = pending / "user-file"
+    user_file.write_text("retain")
+    with manager.lock():
+        manager.recover()
+    assert not manager.cleanup.exists() and user_file.read_text() == "retain"

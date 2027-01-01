@@ -27,9 +27,14 @@ def camera_power_status(device: Any) -> PowerStatus:
     battery = _battery_percent(device)
     if external_power and not hardwired:
         if battery is not None:
+            attrs = _device_attrs(device) or {}
+            charging = (
+                attrs.get("battery_charging", _dict_value(attrs, "health").get("battery_charging"))
+                is True
+            )
             return PowerStatus(
-                _battery_icon_name(battery, charging=True),
-                f"Battery charging: {battery}%",
+                _battery_icon_name(battery, charging=charging),
+                f"Battery charging: {battery}%" if charging else f"Plugged in, {battery}%",
             )
         return PowerStatus("battery-missing-symbolic", "Battery: Unknown")
 

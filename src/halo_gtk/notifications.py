@@ -9,6 +9,7 @@ import time
 from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from html import escape
 from math import isfinite
 from typing import TYPE_CHECKING
 
@@ -376,8 +377,6 @@ def alarm_event_enabled(event: AlarmEvent, cfg: dict) -> bool:
 
 def send_alarm_notification(event: AlarmEvent) -> None:
     """Render a typed live observation; history never calls this function."""
-    from html import escape
-
     cfg = _config.load()
     if not alarm_event_enabled(event, cfg):
         return
@@ -401,7 +400,7 @@ def send_alarm_notification(event: AlarmEvent) -> None:
         detail += "\nUse the Ring app or keypad for critical response."
     send_notification(
         summary,
-        escape(detail[:2048]),
+        escape(detail[:2048], quote=False),
         "security-high-symbolic",
         target=AlarmNotificationTarget(
             event.generation, event.location_id, event.asset_id, event.zid, time.time() + 3600
@@ -678,7 +677,7 @@ def _ring_notification_text(
     context = context or {}
     cfg = cfg or _config.load()
     kind = _event_kind(event)
-    device_name = _event_device_name(event)
+    device_name = escape(_event_device_name(event), quote=False)
     if kind in {"ding", "motion"}:
         started = event_field(event, "now")
         if type(started) in (float, int, str):
@@ -687,6 +686,8 @@ def _ring_notification_text(
                 if 0 < timestamp <= time.time() - 60:
                     device_name += time.strftime(" · %Y-%m-%d %H:%M", time.localtime(timestamp))
     body = _custom_notification_body(kind, cfg) or context.get("description")
+    body = escape(body, quote=False) if isinstance(body, str) else ""
+    fallback = escape(str(kind), quote=False)
 
     if kind == "ding":
         return (
@@ -703,13 +704,13 @@ def _ring_notification_text(
     if _is_alarm_kind(kind):
         return (
             f"Alarm alert: {device_name}",
-            body or str(kind),
+            body or fallback,
             "security-high-symbolic",
         )
 
     return (
         f"Ring alert: {device_name}",
-        body or str(kind),
+        body or fallback,
         "security-high-symbolic",
     )
 

@@ -17,6 +17,8 @@ ICON_THEME_DIR="$DATA_HOME/icons/hicolor"
 SCHEMA_DIR="$DATA_HOME/glib-2.0/schemas"
 STAGE=""
 ENVIRONMENT=""
+SWAP_ATTEMPTED=0
+SWAPPED=0
 # The installer owns only this checkout's runtime, even from another activated venv.
 unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
 
@@ -151,17 +153,18 @@ finish_install() {
   if [[ -z "$STAGE" ]]; then
     exit "$result"
   fi
-  if ((result != 0)) && [[ -d "$STAGE/previous" ]]; then
-    # Keep the backup if restoring fails. Never overwrite another environment.
-    if [[ -e "$REPO_ROOT/.venv" && ! -e "$ENVIRONMENT" ]]; then
-      mv -T "$REPO_ROOT/.venv" "$ENVIRONMENT"
-    fi
-    if [[ -e "$REPO_ROOT/.venv" ]] || ! mv -T "$STAGE/previous" "$REPO_ROOT/.venv"; then
-      printf 'Restore the previous environment from %s\n' "$STAGE/previous" >&2
+  if ((result != 0 && SWAPPED)) && [[ -d "$ENVIRONMENT" ]]; then
+    if ! python3 -I "$REPO_ROOT/scripts/managed_install.py" checkout-swap "$STAGE" --restore; then
+      printf 'Restore the previous environment from %s\n' "$ENVIRONMENT" >&2
       exit 1
     fi
   fi
-  rm -rf -- "$STAGE"
+  if ((SWAP_ATTEMPTED)); then
+    python3 -I "$REPO_ROOT/scripts/managed_install.py" checkout-prune "$STAGE" ||
+      printf 'Checkout cleanup incomplete. Preserved %s\n' "$STAGE" >&2
+  else
+    rm -rf -- "$STAGE"
+  fi
   exit "$result"
 }
 
@@ -173,6 +176,7 @@ prepare_environment() {
     exit 1
   fi
 
+  python3 -I "$REPO_ROOT/scripts/managed_install.py" checkout-prune
   STAGE=$(mktemp -d "$REPO_ROOT/.halo-install.XXXXXXXX")
   trap finish_install EXIT
   ENVIRONMENT="$STAGE/candidate"
@@ -193,6 +197,12 @@ main() {
 
   require_command uv
   require_command python3
+  require_command flock
+  exec {install_lock}<"$REPO_ROOT"
+  if ! flock -n "$install_lock"; then
+    printf '%s\n' "Another checkout install is running. Retry after it finishes." >&2
+    exit 1
+  fi
 
   log "Checking locked dependency graph"
   uv --project "$REPO_ROOT" lock --check --offline
@@ -202,10 +212,9 @@ main() {
   prepare_environment
 
   stop_running_app
-  if [[ -d "$REPO_ROOT/.venv" ]]; then
-    mv -T "$REPO_ROOT/.venv" "$STAGE/previous"
-  fi
-  mv -T "$ENVIRONMENT" "$REPO_ROOT/.venv"
+  SWAP_ATTEMPTED=1
+  python3 -I "$REPO_ROOT/scripts/managed_install.py" checkout-swap "$STAGE"
+  SWAPPED=1
   "$REPO_ROOT/.venv/bin/python" -I "$REPO_ROOT/scripts/ci_import_check.py"
 
   log "Installing desktop launcher and assets"

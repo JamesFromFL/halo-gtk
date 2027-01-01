@@ -1,5 +1,6 @@
 """Devices cache rendering and visible-only Chime lifecycle."""
 
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -328,3 +329,71 @@ def test_index_covers_all_locations_and_deduplicates_beams(monkeypatch):
     DevicesPage._open_result(page, row, camera_entry)
     DevicesPage._open_result(page, row, sensor_entry)
     assert opened == [42, ("work", {"asset_id": "asset", "zid": "sensor"})]
+
+
+def test_chime_row_survives_updates_but_not_identity_changes(page):
+    page._render_chimes(account(device()))
+    original = page._chime_rows[0]
+    page._render_chimes(account(device(name="Renamed", can_write=False)))
+    assert page._chime_rows == [original]
+    assert original.title == "Renamed" and "Read only" in original.subtitle
+    assert len(original.signals) == 1
+    page._render_chimes(account(device(identity_epoch=3)))
+    assert original not in page._chime_rows and original not in page._chime_group.children
+
+
+def test_beams_status_refresh_reuses_current_light_row(page):
+    from halo_gtk.alarm.models import TriState
+
+    page._beams_session = page._session
+    page._beams_group = Widget()
+    page._beams_refresh = Widget()
+    page._beams_message = Widget()
+    page._beams_rows = []
+    page._open_beams = lambda *_: None
+    light = SimpleNamespace(
+        identity=("location", "asset", "light"),
+        device=SimpleNamespace(epoch=5, name="Lamp"),
+        location_name="Entry",
+        reported_on=TriState.ACTIVE,
+        reason=None,
+    )
+    snapshot = SimpleNamespace(generation=1, lights=(light,), truncated=False)
+    DevicesPage._render_beams(page, snapshot)
+    row = page._beams_rows[0]
+    light.reported_on = TriState.INACTIVE
+    DevicesPage._render_beams(page, snapshot)
+    assert page._beams_rows == [row] and "Reported Off" in row.subtitle
+
+
+@pytest.mark.skipif(
+    os.environ.get("HALO_NATIVE_LAYOUT_TESTS") != "1", reason="Requires isolated GTK display"
+)
+def test_native_inventory_refresh_keeps_focused_row():
+    from gi.repository import Adw, Gtk
+
+    from tests.test_keypad_native import settle
+
+    Adw.init()
+    window = Adw.Window()
+    group = Adw.PreferencesGroup()
+    page = SimpleNamespace(
+        _visible=False,
+        _chime_group=group,
+        _chime_rows=[],
+        _open_chime=lambda *_: None,
+        _refresh_button=Gtk.Button(),
+        _chime_message=Gtk.Label(),
+    )
+    try:
+        window.set_content(group)
+        DevicesPage._render_chimes(page, account(device()))
+        window.present()
+        settle()
+        row = page._chime_rows[0]
+        assert row.grab_focus()
+        DevicesPage._render_chimes(page, account(device(name="Renamed")))
+        settle()
+        assert window.get_focus() is row and row.get_title() == "Renamed"
+    finally:
+        window.destroy()

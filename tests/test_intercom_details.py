@@ -362,3 +362,26 @@ def test_open_media_child_keeps_existing_metadata_poll_without_any_release(conte
     dialog.retire()
     assert child_calls == ["retire", "close"]
     assert not context.scheduler.sources
+
+
+@pytest.mark.parametrize("poll", [False, True])
+def test_approval_expiry_explains_no_release_was_sent(context, poll):
+    dialog = shown(context)
+    dialog._confirm()
+    alert, intent = dialog._confirmation, dialog._approval
+    context.now[0] += 31
+    if poll:
+        dialog._changed(context.client.intercom_snapshot, {})
+        assert alert.closed
+    dialog._confirmed(alert, "release", intent)
+    assert intent.cancelled and not [c for c in context.client.calls if c[0] == "unlock"]
+    assert dialog._message.label == "Confirmation expired. Nothing was sent."
+
+
+def test_intercom_row_survives_status_change(context):
+    page = Page(context)
+    page._render_intercoms(snapshot())
+    original = page._intercom_rows[0]
+    page._render_intercoms(snapshot(device(connection="offline")))
+    assert page._intercom_rows == [original]
+    assert "offline" in original.subtitle and len(original.signals) == 1

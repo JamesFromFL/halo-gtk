@@ -148,3 +148,12 @@ def test_preferences_save_failure_does_not_claim_success(monkeypatch):
     monkeypatch.setattr(config, "save", lambda _: (_ for _ in ()).throw(OSError("full")))
     dialog._save()
     assert not closed and "Could not save" in messages[0]
+
+
+def test_quiet_hours_reload_the_desktop_time_zone(monkeypatch):
+    calls = []
+    monkeypatch.setattr(rules.time, "tzset", lambda: calls.append(True))
+    cfg = {"notification_rules": {"quiet_enabled": True, "quiet_start": 0, "quiet_end": 60}}
+    rules.allowed(cfg, None, "motion", now=3600)
+    rules.allowed(cfg, None, "motion", now=7200)
+    assert calls == [True, True]

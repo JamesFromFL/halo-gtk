@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -17,53 +16,48 @@ if str(SRC) not in sys.path:
 
 from halo_gtk.ring_client import init_client_from_cache  # noqa: E402
 
-_INTERESTING_KEY_PARTS = (
-    "answer",
-    "answered",
-    "miss",
-    "person",
-    "people",
-    "human",
-    "vehicle",
-    "car",
-    "package",
-    "parcel",
-    "motion",
-    "linked",
-    "source",
-    "cv",
-    "smart",
-    "detect",
-    "detection",
-    "kind",
-    "type",
-    "subtype",
-    "category",
-    "tags",
-    "label",
-    "event",
+_EVENT_FIELDS = frozenset(
+    {
+        "kind",
+        "type",
+        "answered",
+        "missed",
+        "detection_type",
+        "detection_types",
+        "cv_properties",
+        "person",
+        "human",
+        "vehicle",
+        "motion",
+        "package",
+        "other_motion",
+        "linked",
+        "smart_alert",
+        "event_type",
+    }
 )
-_SENSITIVE_KEY_PARTS = (
-    "id",
-    "name",
-    "time",
-    "created_at",
-    "description",
-    "url",
-    "token",
-    "authorization",
-    "auth",
-    "jwt",
-    "secret",
-    "password",
-    "share",
-    "recording",
-    "snapshot",
-    "address",
-    "latitude",
-    "longitude",
-    "lat",
-    "lng",
+_EVENT_VALUES = frozenset(
+    {
+        "ding",
+        "motion",
+        "human",
+        "person",
+        "vehicle",
+        "package",
+        "package_delivery",
+        "animal",
+        "pet",
+        "other_motion",
+        "other",
+        "unknown",
+        "linked",
+        "missed",
+        "answered",
+        "on",
+        "off",
+        "true",
+        "false",
+    }
 )
 _SCALAR_TYPES = (str, int, float, bool, type(None))
 
@@ -108,7 +102,7 @@ def _print_event(index: int, event: dict[str, Any], *, deep: bool) -> None:
     top_level = {
         key: _redacted_scalar(value)
         for key, value in event.items()
-        if key != "_device" and _is_interesting_key(key) and _is_safe_scalar_key(key, value)
+        if key in _EVENT_FIELDS and isinstance(value, _SCALAR_TYPES)
     }
     if top_level:
         print("  interesting_top_level:")
@@ -132,10 +126,10 @@ def _interesting_paths(value: Any, *, prefix: str = "", depth: int = 0) -> list[
     found: list[tuple[str, Any]] = []
     if isinstance(value, dict):
         for key, item in value.items():
-            if key == "_device" or _is_sensitive_key(key):
+            if key not in _EVENT_FIELDS:
                 continue
             path = f"{prefix}.{key}" if prefix else str(key)
-            if isinstance(item, _SCALAR_TYPES) and _is_interesting_key(key):
+            if isinstance(item, _SCALAR_TYPES):
                 found.append((path, item))
             elif isinstance(item, dict | list):
                 found.extend(_interesting_paths(item, prefix=path, depth=depth + 1))
@@ -143,47 +137,22 @@ def _interesting_paths(value: Any, *, prefix: str = "", depth: int = 0) -> list[
         for idx, item in enumerate(value[:20]):
             path = f"{prefix}[{idx}]"
             if isinstance(item, _SCALAR_TYPES):
-                if _is_interesting_key(prefix):
-                    found.append((path, item))
+                found.append((path, item))
             elif isinstance(item, dict | list):
                 found.extend(_interesting_paths(item, prefix=path, depth=depth + 1))
     return found
 
 
 def _safe_keys(event: dict[str, Any]) -> list[str]:
-    return [key for key in event if key != "_device" and not _is_sensitive_key(key)]
-
-
-def _is_safe_scalar_key(key: str, value: Any) -> bool:
-    return isinstance(value, _SCALAR_TYPES) and not _is_sensitive_key(key)
-
-
-def _is_interesting_key(key: str) -> bool:
-    lower = key.lower()
-    return any(part in lower for part in _INTERESTING_KEY_PARTS)
-
-
-def _is_sensitive_key(key: str) -> bool:
-    lower = key.lower()
-    return any(part in lower for part in _SENSITIVE_KEY_PARTS)
+    return [key for key in event if key in _EVENT_FIELDS]
 
 
 def _redacted_scalar(value: Any) -> str:
-    if isinstance(value, str):
-        if "://" in value:
-            return "<redacted-url>"
-        if len(value) > 120:
-            return value[:117] + "..."
-        return value
-    return _scalar(value)
-
-
-def _scalar(value: Any) -> str:
-    if isinstance(value, datetime):
-        return value.isoformat()
-    if isinstance(value, _SCALAR_TYPES):
+    if value is None or isinstance(value, bool):
         return str(value)
-    return f"<{type(value).__name__}>"
+    if isinstance(value, str) and value.casefold() in _EVENT_VALUES:
+        return value.casefold()
+    return "<redacted>"
 
 
 if __name__ == "__main__":

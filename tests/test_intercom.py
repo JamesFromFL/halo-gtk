@@ -549,3 +549,20 @@ async def test_reused_unlock_event_id_expires_after_the_replay_window(state):
         wall[0] += delta
         assert bool(service.observe_event(event(state, kind="intercom_unlock"))) is expected
     assert gateway.writes == 0
+
+
+@pytest.mark.asyncio
+async def test_intercom_approval_revision_ignores_display_metadata_only(state):
+    service, gateway, now, *_ = state
+    original = await ready(state)
+    now[0] += 6
+    gateway.inventory = inventory(description="Renamed", battery_life="47", firmware_version="2")
+    await service.refresh(force=True)
+    updated = service.snapshot.find_device(42)
+    assert (updated.name, updated.battery, updated.firmware) == ("Renamed", 47, "2")
+    assert updated.revision == original.revision
+    now[0] += 6
+    gateway.inventory["other"][0]["alerts"]["connection"] = "offline"
+    await service.refresh(force=True)
+    assert service.snapshot.find_device(42).revision != original.revision
+    await service.close()

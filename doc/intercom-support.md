@@ -10,7 +10,9 @@ Entrance release requires an explicit action followed by confirmation naming
 the current entrance. Cancel is the default. Confirmation is single-use and
 expires after 30 seconds across Linux suspend. It is checked against account,
 API ID, location, kind, hardware identity, revision and identity epoch before
-final HTTP admission. There is one client-local release operation and no queue.
+final HTTP admission. A change in display name, battery or firmware alone
+does not expire a confirmation. There is one release operation per client and
+no queue.
 
 The fixed RPC follows the pinned Python SDK: one PUT, unique UUID request,
 JSON-RPC unlock_door, door 0, default user -1. The reply has a separate bounded
@@ -48,8 +50,9 @@ shows the number of skipped alerts when discovery cannot confirm a handset
 or either the discovery or desktop notification queue fills.
 Delayed, malformed, wrong-kind and update events are discarded. No event,
 notification click, startup or refresh releases an entrance. Notifications
-respect the global and doorbell preferences; their sole action opens current
-Intercom details and never opens a camera or enriches camera media. Logout
+respect the global and doorbell preferences. **View Intercom** opens Halo and
+shows details only when the target still matches the account and handset within
+60 seconds. It never opens a camera or starts a call. Logout
 withdraws notifications for the retired account. Missing events do not imply
 that no calls or unlocks occurred.
 

@@ -60,9 +60,10 @@ def _connection_kind(attrs: dict) -> str:
 def _signal(attrs: dict) -> tuple[int, str] | None:
     """Use a derived strength only to choose the icon. Quote the original reading."""
     for key in ("rssi", "wifi_rssi", "latest_rssi", "latest_wifi_rssi", "latest_signal_strength"):
-        number = _number_from_value(_find_value(attrs, key))
-        if number is not None and -150 <= number < 0:
-            return max(0, min(100, round(2 * (number + 100)))), f"{number:g} dBm"
+        for value in _values(attrs, key):
+            number = _number_from_value(value)
+            if number is not None and -150 <= number < 0:
+                return max(0, min(100, round(2 * (number + 100)))), f"{number:g} dBm"
     for key in (
         "wifi_signal_percentage",
         "wifi_signal_percent",
@@ -76,9 +77,10 @@ def _signal(attrs: dict) -> tuple[int, str] | None:
         "wifi_rssi_percentage",
         "wifi_rssi_percent",
     ):
-        number = _number_from_value(_find_value(attrs, key))
-        if number is not None and 0 <= number <= 100:
-            return round(number), f"{number:g}%"
+        for value in _values(attrs, key):
+            number = _number_from_value(value)
+            if number is not None and 0 <= number <= 100:
+                return round(number), f"{number:g}%"
     category = _category_value(attrs)
     if category:
         level = _category_level(category)
@@ -123,9 +125,9 @@ def _category_value(value: Any) -> str | None:
         "signal_category",
         "connection_category",
     ):
-        found = _find_value(value, key)
-        if found is not None:
-            return str(found)
+        for found in _values(value, key):
+            if isinstance(found, str) and _category_level(found) is not None:
+                return found
     return None
 
 
@@ -164,19 +166,20 @@ def _safe_dict_attr(device: Any, attr_name: str) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _find_value(value: Any, key: str) -> Any:
-    if isinstance(value, dict):
-        if key in value and value[key] is not None:
-            return value[key]
-        for item_key, item_value in value.items():
-            if str(item_key).lower() == key:
-                return item_value
-            found = _find_value(item_value, key)
-            if found is not None:
-                return found
-    elif isinstance(value, list):
-        for item in value:
-            found = _find_value(item, key)
-            if found is not None:
-                return found
-    return None
+def _values(attrs: dict, key: str):
+    # Ignore other devices embedded in this camera's metadata.
+    health = attrs.get("_health_attrs")
+    for source in (
+        attrs,
+        attrs.get("health"),
+        health,
+        health.get("device_health") if isinstance(health, dict) else None,
+    ):
+        if isinstance(source, dict):
+            value = source.get(key)
+            if value is not None and (not isinstance(value, str) or value.strip()):
+                yield value
+
+
+def _find_value(attrs: dict, key: str) -> Any:
+    return next(_values(attrs, key), None)

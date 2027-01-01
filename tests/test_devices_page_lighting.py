@@ -36,7 +36,6 @@ for name in (
     "_lighting_retired",
     "_lighting_changed",
     "_render_lighting",
-    "_add_light_row",
     "_light_location_changed",
     "_open_light_group",
 ):
@@ -168,3 +167,14 @@ def test_search_opens_cached_other_location_without_switching_selected_list(
     page._open_light_group(None, 5, "garden", 3, "lights", 99, from_search=True)
     assert opened == [("garden", "lights")]
     assert page._light_selected_id == "home" and before == lighting.client.calls
+
+
+def test_lighting_updates_keep_location_dropdown_and_group_row(page, lighting):
+    page.refresh()
+    model = page._light_location.model
+    row = page._light_rows[0]
+    lighting.client.light_snapshot = snapshot(location(group(name="Renamed")))
+    page.refresh()
+    assert page._light_location.model is model
+    assert page._light_rows == [row] and row.title == "Renamed"
+    assert len(row.signals) == 1

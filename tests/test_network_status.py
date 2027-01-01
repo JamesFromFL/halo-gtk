@@ -99,3 +99,14 @@ def test_weak_and_stale_reports_do_not_claim_disconnect():
     assert network_status.camera_network_status(device).tooltip == "Online · Wi-Fi -105 dBm"
     device._attrs["stale"] = True
     assert network_status.camera_network_status(device).tooltip == "Last report out of date"
+
+
+@pytest.mark.parametrize("blank", [None, "", "  ", "unknown"])
+def test_empty_signal_does_not_hide_valid_device_health(blank):
+    device = _Device({"rssi": blank, "other_devices": [{"rssi": -20}]}, {"rssi": -73})
+    assert network_status.camera_network_status(device).tooltip == "Online · Wi-Fi -73 dBm"
+
+
+def test_signal_only_uses_camera_health_paths():
+    device = _Device({"linked": {"rssi": -20}, "health": {"rssi": -70}})
+    assert network_status.camera_network_status(device).tooltip == "Online · Wi-Fi -70 dBm"

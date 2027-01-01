@@ -79,13 +79,14 @@ def test_camera_power_status_prioritizes_external_power_over_battery_field():
     assert status.tooltip == "Plugged-In / Hardwired"
 
 
-def test_camera_power_status_uses_charging_battery_icon_for_battery_on_external_power():
+def test_camera_power_status_uses_charging_battery_icon_when_reported():
     status = power_status.camera_power_status(
         _Device(
             63,
             attrs={
                 "external_connection": True,
                 "battery_present": True,
+                "battery_charging": True,
             },
         )
     )
@@ -101,6 +102,7 @@ def test_camera_power_status_uses_available_icon_for_high_charging_battery():
             attrs={
                 "external_connection": True,
                 "battery_present": True,
+                "battery_charging": True,
             },
         )
     )
@@ -141,3 +143,14 @@ def test_nonfinite_battery_values_do_not_break_camera_cards(value):
     status = power_status.camera_power_status(_Device(value, attrs={"battery_present": True}))
 
     assert status.tooltip == "Battery: Unknown"
+
+
+def test_external_power_does_not_imply_battery_charging():
+    for health in ({}, {"battery_charging": False}):
+        status = power_status.camera_power_status(
+            _Device(
+                63, attrs={"external_connection": True, "battery_present": True, "health": health}
+            )
+        )
+        assert status.tooltip == "Plugged in, 63%"
+        assert status.icon_name == "battery-level-60-symbolic"

@@ -63,6 +63,10 @@ class InstallError(RuntimeError):
     """A handled failure with the current release preserved or recoverable."""
 
 
+class MissingRuntime(InstallError):
+    """A managed release can no longer execute its Python runtime."""
+
+
 class Busy(InstallError):
     """Activation or removal must wait for a running app/installer."""
 
@@ -141,6 +145,139 @@ def json_read(path: Path):
         return json.loads(read_regular(path))
     except (ValueError, OSError) as exc:
         raise InstallError(f"Cannot read installation metadata: {path}: {exc}") from exc
+
+
+# A private receipt is intentionally separate from ownership metadata. A
+# recognized directory can still contain changes that must survive an update.
+_RECEIPT = ".halo-cleanup.json"
+
+
+def _tree_stamp(root: Path) -> str:
+    """Notice replacements and edits without following environment symlinks."""
+    safe_directory(root, create=False)
+    info = root.lstat()
+    device = info.st_dev
+    checksum = hashlib.sha256(str((device, info.st_ino, info.st_mode)).encode())
+    for folder, dirs, files in os.walk(root, onerror=_walk_error):
+        dirs.sort()
+        for name in sorted(dirs + files):
+            path = Path(folder) / name
+            if path == root / _RECEIPT:
+                continue
+            info = path.lstat()
+            if (
+                info.st_dev != device
+                or info.st_uid != os.getuid()
+                or not (
+                    stat.S_ISREG(info.st_mode)
+                    or stat.S_ISDIR(info.st_mode)
+                    or stat.S_ISLNK(info.st_mode)
+                )
+            ):
+                raise InstallError("Unexpected entry in installer tree")
+            # uv can hard-link dependency files to its cache. Adding another
+            # release changes their ctime, but leaves their contents untouched.
+            stamp = info.st_ctime_ns
+            if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+                    stamp = hashlib.file_digest(stream, "sha256").hexdigest()
+            details = (
+                str(path.relative_to(root)),
+                info.st_dev,
+                info.st_ino,
+                info.st_mode,
+                info.st_size,
+                info.st_mtime_ns,
+                stamp,
+            )
+            checksum.update(json.dumps(details).encode())
+    return checksum.hexdigest()
+
+
+def _walk_error(error: OSError):
+    raise error
+
+
+def mark_tree(path: Path, purpose: str) -> None:
+    """Missing receipts only disable automatic cleanup."""
+    with contextlib.suppress(InstallError, OSError):
+        json_write(
+            path / _RECEIPT,
+            {
+                "purpose": purpose,
+                "stamp": _tree_stamp(path),
+                "created": time.time(),
+            },
+        )
+
+
+def _unchanged(path: Path, purpose: str, *, min_age=0) -> bool:
+    try:
+        safe_directory(path, create=False)
+        receipt = json_read(path / _RECEIPT)
+        return (
+            isinstance(receipt, dict)
+            and set(receipt) == {"created", "stamp", "purpose"}
+            and receipt.get("purpose") == purpose
+            and type(receipt.get("created")) in (int, float)
+            and time.time() - receipt["created"] >= min_age
+            and receipt.get("stamp") == _tree_stamp(path)
+        )
+    except (OSError, InstallError, OverflowError, RecursionError):
+        return False
+
+
+_CHECKOUT_STAGE = re.compile(r"\.halo-install\.[a-zA-Z0-9]{8}")
+
+
+def clean_stages(root: Path, *, checkout: bool = False, finished: Path | None = None) -> None:
+    """Called under the staging lock. Never remove an ambiguous old backup."""
+    pattern = _CHECKOUT_STAGE if checkout else re.compile(r"stage-[a-f0-9]{32}")
+    purpose = "checkout" if checkout else "stage"
+    for path in [finished] if finished else root.iterdir():
+        if path.parent != root or not pattern.fullmatch(path.name):
+            continue
+        if _unchanged(path, purpose, min_age=0 if finished else 86400):
+            shutil.rmtree(path)
+        elif finished:
+            print(f"Preserved an unverified checkout backup at {path}", file=sys.stderr)
+
+
+def checkout_swap(root: Path, stage: Path, *, restore=False) -> None:
+    """Exchange directories without a gap where the launcher points nowhere."""
+    import ctypes
+
+    if stage.parent != root or not _CHECKOUT_STAGE.fullmatch(stage.name):
+        raise InstallError("Unexpected checkout staging directory")
+    candidate = stage / "candidate"
+    live = root / ".venv"
+    safe_directory(candidate, create=False)
+    if not restore:
+        mark_tree(candidate, "environment")
+        mark_tree(stage, "checkout")
+    if not os.path.lexists(live):
+        candidate.rename(live)
+        mark_tree(stage, "checkout")
+        return
+    safe_directory(live, create=False)
+    if (live / "pyvenv.cfg").is_symlink() or not (live / "pyvenv.cfg").is_file():
+        raise InstallError("Refusing to replace an unrecognized environment")
+    owned = _unchanged(live, "environment")
+    libc = ctypes.CDLL(None, use_errno=True)
+    if not hasattr(libc, "renameat2"):
+        raise InstallError("Atomic checkout replacement requires Linux renameat2")
+    at_fdcwd, rename_exchange = -100, 2
+    if (
+        libc.renameat2(
+            at_fdcwd, os.fsencode(candidate), at_fdcwd, os.fsencode(live), rename_exchange
+        )
+        != 0
+    ):
+        code = ctypes.get_errno()
+        raise InstallError(f"Cannot exchange the checkout environment: {os.strerror(code)}")
+    # A pre-upgrade environment or one edited by its owner stays recoverable.
+    if owned and _unchanged(candidate, "environment"):
+        mark_tree(stage, "checkout")
 
 
 def file_snapshot(path: Path):
@@ -310,19 +447,41 @@ def default_root() -> Path:
     return (value if value.is_absolute() else home / ".local/share") / "halo-gtk/managed"
 
 
+_RUNTIME_MESSAGE = (
+    "Halo's Python runtime is unavailable. Run scripts/update.sh --managed "
+    "from your Halo checkout to rebuild it."
+)
+
+
+def _launcher_guard(python: str) -> str:
+    """Report a missing versioned interpreter even if the bootstrap can't run."""
+    return (
+        f"if [[ ! -x {shlex.quote(python)} ]]; then\n"
+        f"  message={shlex.quote(_RUNTIME_MESSAGE)}\n"
+        '  printf "%s\\n" "$message" >&2\n'
+        '  if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then\n'
+        '    timeout 3 notify-send "Halo could not start" "$message" 2>/dev/null ||\n'
+        '      timeout 12 zenity --error --title "Halo could not start" --text "$message"\n'
+        "  fi\n"
+        "  exit 1\n"
+        "fi\n"
+    )
+
+
 def launcher_managed_root(launcher: Path) -> Path | None:
     # Older launchers include the root, even after XDG_DATA_HOME changes.
     if launcher.is_symlink() or not launcher.is_file() or launcher.stat().st_size > MAX_FILE:
         return None
     lines = launcher.read_bytes().decode(errors="replace").splitlines()
-    if len(lines) != 2 or not lines[1].startswith("exec "):
+    if len(lines) < 2 or not lines[-1].startswith("exec "):
         return None
     try:
-        args = shlex.split(lines[1])
+        args = shlex.split(lines[-1])
     except ValueError:
         return None
     if (
         len(args) == 9
+        and (len(lines) == 2 or lines[1:-1] == _launcher_guard(args[1]).splitlines())
         and args[2] == "-I"
         and args[4] == "--root"
         and args[6:] == ["launch", "--", "$@"]
@@ -592,8 +751,13 @@ class Manager:
                         metadata.get("revision") == revision
                         and metadata.get("lock") == lock
                         and metadata.get("builder") == builder
-                        and self._health(candidate) == metadata["health"]
                     ):
+                        purpose = "activated" if _unchanged(candidate, "activated") else "staged"
+                        owned = purpose == "activated" or _unchanged(candidate, "staged")
+                        if self._health(candidate) != metadata["health"]:
+                            continue
+                        if owned:
+                            mark_tree(candidate, purpose)
                         completed = True
                         return candidate.name
                 except (InstallError, OSError, KeyError):
@@ -606,6 +770,7 @@ class Manager:
                 json_write(release / "candidate.json", {"format": FORMAT, "release": name})
                 os.rename(source, release / "source")
                 # No environment exists until source is at its final absolute path.
+                mark_tree(temporary, "stage")
                 self._build(release, uv=uv, python=python)
                 health = self._health(release)
                 json_write(
@@ -624,6 +789,7 @@ class Manager:
                     },
                 )
                 self.manifest(name)
+                mark_tree(release, "staged")
                 self.checkpoint("staged")
             completed = True
             return name
@@ -635,6 +801,7 @@ class Manager:
                 (temporary / "source.tar").unlink(missing_ok=True)
                 if (temporary / "source").exists():
                     shutil.rmtree(temporary / "source")
+                mark_tree(temporary, "stage")
 
     def _build(self, release: Path, *, uv: str, python: str):
         safe_directory(self.root / "build-cache")
@@ -721,9 +888,12 @@ class Manager:
                 raise InstallError("Managed bootstrap changed")
         else:
             atomic_write(bootstrap, contents)
+        python = str(Path(sys.executable).resolve())
         launcher = (
-            "#!/usr/bin/env bash\nexec "
-            + shlex.quote(str(Path(sys.executable).resolve()))
+            "#!/usr/bin/env bash\n"
+            + _launcher_guard(python)
+            + "exec "
+            + shlex.quote(python)
             + " -I "
             + shlex.quote(str(bootstrap))
             + " --root "
@@ -832,13 +1002,16 @@ class Manager:
             info = destination.lstat()
             if (info.st_dev, info.st_ino) != (receipt["device"], receipt["inode"]):
                 raise InstallError("Cleanup directory changed outside the transaction")
-            shutil.rmtree(destination)
-            sync_directory(self.root)
+            if receipt.get("automatic") and not _unchanged(destination, "activated"):
+                print(f"Preserved changed cleanup directory: {destination}", file=sys.stderr)
+            else:
+                shutil.rmtree(destination)
+                sync_directory(self.root)
         self.cleanup.unlink()
         sync_directory(self.root)
         return True
 
-    def _remove_releases(self, names, *, committed=False):
+    def _remove_releases(self, names, *, committed=False, automatic=False):
         if not isinstance(names, list) or len(set(names)) != len(names):
             raise InstallError("Invalid release cleanup journal")
         with contextlib.ExitStack() as stack:
@@ -855,7 +1028,11 @@ class Manager:
                     print(f"Keeping unmarked release entry: {name}", file=sys.stderr)
                     continue
                 self._candidate(name)
+                if automatic and not (path / "use.lock").is_file():
+                    raise Busy("Keeping an incomplete release")
                 stack.enter_context(self.lease(name))
+                if automatic and not _unchanged(path, "activated"):
+                    raise Busy("Keeping an edited, unactivated or unverified release")
                 paths.append(path)
             for path in paths:
                 # Rename while leased, then only clean the original directory
@@ -868,6 +1045,7 @@ class Manager:
                     self.cleanup,
                     {
                         "format": FORMAT,
+                        "automatic": automatic,
                         "destination": destination.name,
                         "device": info.st_dev,
                         "inode": info.st_ino,
@@ -897,7 +1075,7 @@ class Manager:
         if marker != {"format": FORMAT, "release": name}:
             raise InstallError("Release was not created by this installer")
 
-    def prune(self) -> list[str]:
+    def prune(self, *, automatic=False) -> list[str]:
         self.recover()
         protected = {self.pointer("current"), self.pointer("previous")}
         removed = []
@@ -905,13 +1083,15 @@ class Manager:
             if path.name in protected:
                 continue
             try:
-                self._remove_releases([path.name])
+                self._remove_releases([path.name], automatic=automatic)
             except Busy:
                 continue
             removed.append(path.name)
         return removed
 
-    def activate(self, name: str, *, replace_checkout: bool = False) -> None:
+    def activate(
+        self, name: str, *, replace_checkout: bool = False, backup_and_replace=False
+    ) -> None:
         self.recover()
         self.manifest(name)
         current = self.pointer("current")
@@ -920,19 +1100,33 @@ class Manager:
             if current and not repairing:
                 stack.enter_context(self.lease(current))
             stack.enter_context(self.lease(name))
-            self._health(self.release(name))
+            release = self.release(name)
+            owned = _unchanged(release, "staged") or _unchanged(release, "activated")
+            self._health(release)
             installed = self.installed()
             before = {key: file_snapshot(path) for key, path in self.assets.items()}
             if repairing and not installed:
                 raise InstallError("Missing installation metadata. Cannot repair safely.")
             if installed:
-                if any(
-                    value != installed["published"][key] and not (repairing and value is None)
+                changed = [
+                    key
                     for key, value in before.items()
-                ):
+                    if value != installed["published"][key] and not (repairing and value is None)
+                ]
+                if changed and not backup_and_replace:
+                    paths = ", ".join(str(self.assets[key]) for key in changed)
                     raise InstallError(
-                        "Managed desktop files were changed; refusing to overwrite them"
+                        f"Managed desktop files changed: {paths}. "
+                        f"Review the edits, then use activate {name} "
+                        "--backup-and-replace to back them up and replace them."
                     )
+                if changed:
+                    backup = Path(tempfile.mkdtemp(dir=self.root, prefix="desktop-backup-"))
+                    for key in changed:
+                        if before[key] is not None:
+                            restore_file(backup / self.assets[key].name, before[key])
+                    sync_directory(self.root)
+                    print(f"Saved previous desktop files to {backup}", file=sys.stderr)
             elif any(before.values()) and not replace_checkout:
                 raise InstallError(
                     "Existing desktop integration: use --replace-checkout explicitly"
@@ -941,6 +1135,8 @@ class Manager:
                 raise Busy("The checkout app is running; close it before migration")
             after = self.desired_assets()
             if repairing and before == after:
+                if owned:
+                    mark_tree(release, "activated")
                 return
             transaction = {
                 "format": FORMAT,
@@ -988,6 +1184,8 @@ class Manager:
                 self.recover()
                 raise
             self.recover()
+            if owned:
+                mark_tree(release, "activated")
 
     def rollback(self):
         self.recover()
@@ -1031,7 +1229,14 @@ class Manager:
                 stack.enter_context(self.lease(path.name))
             before = {key: file_snapshot(path) for key, path in self.assets.items()}
             if before != installed["published"]:
-                raise InstallError("Managed desktop files changed; refusing to remove them")
+                paths = ", ".join(
+                    str(self.assets[key])
+                    for key in before
+                    if before[key] != installed["published"][key]
+                )
+                raise InstallError(
+                    f"Managed desktop files changed: {paths}. Refusing to remove them."
+                )
             transaction = {
                 "format": FORMAT,
                 "operation": "uninstall",
@@ -1077,7 +1282,16 @@ class Manager:
     def _launch_lock(self):
         # Healthy launches can run concurrently with staging. Never upgrade
         # a shared lock in place or reverse the installer's lock order.
-        with self.lock(shared=True):
+        with contextlib.ExitStack() as stack:
+            deadline = time.monotonic() + 2
+            while True:
+                try:
+                    stack.enter_context(self.lock(shared=True))
+                    break
+                except Busy:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.1)
             if not self.journal.exists():
                 yield
                 return
@@ -1102,19 +1316,26 @@ class Manager:
                 GSETTINGS_SCHEMA_DIR=str(release / "assets/schemas"), PYTHONDONTWRITEBYTECODE="1"
             )
             python = str(release / ".venv/bin/python")
-            os.execve(python, [python, "-I", "-m", "halo_gtk", *arguments], env)
+            try:
+                os.execve(python, [python, "-I", "-m", "halo_gtk", *arguments], env)
+            except FileNotFoundError as exc:
+                raise MissingRuntime(_RUNTIME_MESSAGE) from exc
         finally:
             lease.__exit__(None, None, None)
 
 
-def _show_launch_error() -> None:
+def _show_launch_error(*, missing_runtime=False) -> None:
     """Keep path and exception details out of desktop notifications."""
     if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         return
     title = "Halo could not start"
     message = (
-        "Retry after updates finish. For details run python3 scripts/managed_install.py "
-        "status from your Halo checkout."
+        _RUNTIME_MESSAGE
+        if missing_runtime
+        else (
+            "Retry after updates finish. For details run python3 scripts/managed_install.py "
+            "status from your Halo checkout."
+        )
     )
     for command, timeout in (
         (["notify-send", title, message], 3),
@@ -1140,18 +1361,31 @@ def main():
         sub.add_argument("--uv", default="uv")
         sub.add_argument("--python", default=sys.executable)
         sub.add_argument("--replace-checkout", action="store_true")
+        if action != "stage":
+            sub.add_argument("--backup-and-replace", action="store_true")
+    commands.add_parser("checkout-prune").add_argument("finished", type=Path, nargs="?")
+    sub = commands.add_parser("checkout-swap")
+    sub.add_argument("stage", type=Path)
+    sub.add_argument("--restore", action="store_true")
     commands.add_parser("remove-checkout-autostart")
     sub = commands.add_parser("checkout-guard")
     sub.add_argument("operation", choices=("install", "update", "uninstall"))
     sub = commands.add_parser("activate")
     sub.add_argument("release")
     sub.add_argument("--replace-checkout", action="store_true")
+    sub.add_argument("--backup-and-replace", action="store_true")
     for action in ("status", "rollback", "uninstall", "prune"):
         commands.add_parser(action)
     sub = commands.add_parser("launch")
     sub.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     try:
+        if args.action == "checkout-prune":
+            clean_stages(Path(__file__).resolve().parents[1], checkout=True, finished=args.finished)
+            return
+        if args.action == "checkout-swap":
+            checkout_swap(Path(__file__).resolve().parents[1], args.stage, restore=args.restore)
+            return
         if args.action == "remove-checkout-autostart":
             remove_checkout_autostart()
             return
@@ -1174,12 +1408,28 @@ def main():
                 print("Validated staged release:", name, flush=True)
                 if args.action != "stage":
                     with manager.lock():
-                        manager.activate(name, replace_checkout=args.replace_checkout)
+                        manager.activate(
+                            name,
+                            replace_checkout=args.replace_checkout,
+                            backup_and_replace=args.backup_and_replace,
+                        )
+                        if args.action == "update":
+                            try:
+                                manager.prune(automatic=True)
+                                clean_stages(manager.root)
+                            except (InstallError, OSError) as exc:
+                                print(
+                                    f"Update succeeded. Cleanup incomplete: {exc}", file=sys.stderr
+                                )
                     print("Activated:", name)
                 return
             with manager.lock():
                 if args.action == "activate":
-                    manager.activate(args.release, replace_checkout=args.replace_checkout)
+                    manager.activate(
+                        args.release,
+                        replace_checkout=args.replace_checkout,
+                        backup_and_replace=args.backup_and_replace,
+                    )
                     print("Activated:", args.release)
                 elif args.action == "status":
                     print(json.dumps(manager.status(), indent=2))
@@ -1189,11 +1439,18 @@ def main():
                 elif args.action == "prune":
                     print("Removed inactive releases:", ", ".join(manager.prune()) or "none")
                 else:
+                    before = set((manager.root / "releases").iterdir())
                     manager.uninstall()
-                    print("Managed releases removed; settings, media and credentials preserved.")
+                    retained = set((manager.root / "releases").iterdir())
+                    print(
+                        f"Removed {len(before - retained)} managed releases. "
+                        "Settings, media and credentials preserved."
+                    )
+                    for item in sorted(retained):
+                        print(f"Retained release entry: {item.name!r}")
     except (InstallError, OSError, subprocess.TimeoutExpired) as exc:
         if args.action == "launch":
-            _show_launch_error()
+            _show_launch_error(missing_runtime=isinstance(exc, MissingRuntime))
         print(f"Managed installation: {exc}", file=sys.stderr)
         raise SystemExit(1) from exc
 

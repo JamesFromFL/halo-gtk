@@ -2,19 +2,23 @@
 
 The Devices page shows Chimes separately from cameras. Opening the page reads
 the Chime inventory; opening a device also reads its available Wi-Fi health.
-Refreshing a hidden page only reads cached state. There is no background Chime
-polling, and these reads do not start camera streams.
+While Chime details are visible, Halo refreshes the reports every 15 seconds
+without overlapping requests. Hidden pages only read cached state. Chime
+refreshes never start camera streams.
 
 ## Controls
 
 - **Volume:** recognized legacy Chime and Chime Pro models expose Ring's 0–11
   volume range when the account reports ownership, an explicit volume, and an
   online device. Moving the control stays local until Apply. Halo performs one
-  write, then reads the reported volume before calling it confirmed.
+  write, then reads the reported volume before calling it confirmed. Reload
+  keeps your draft. If settings change while you edit, reload and review the
+  new report before applying the draft.
 - **Sound tests:** Ring and Motion are separate explicit requests. Acceptance
   means Ring accepted the request; it does not prove playback or completion.
-  After an admitted request, volume and further tests stay locked until the user
-  confirms **No sound is playing**. The lock survives closing and reopening a
+  A definite refusal releases the controls. After acceptance or an uncertain
+  result, volume and further tests stay locked until the user confirms
+  **No sound is playing**. The lock survives closing and reopening a
   device dialog within the same running account session.
 - **Read-only details:** account-reported model, connection, volume and available
   firmware/health values remain distinct from missing or stale data. Missing

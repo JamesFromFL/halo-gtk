@@ -277,16 +277,21 @@ async def test_sound_gate_retained_until_exact_manual_ack_no_timer():
     "error,status",
     [
         (ChimeRestError("http-error", status=403, possibly_sent=True), Status.REJECTED),
+        (ChimeRestError("http-error", status=408, possibly_sent=True), Status.UNKNOWN),
         (ChimeRestError("request-timeout", possibly_sent=True), Status.UNKNOWN),
     ],
 )
-async def test_sound_uncertainty_and_rejection_never_replay_or_clear_gate(error, status):
+async def test_sound_never_replays_and_only_definite_refusal_clears_gate(error, status):
     service, gateway, _ = await ready()
     gateway.write_error = error
     result = await sound(service)
     assert result.status == status
     assert len(gateway.writes) == 1
-    assert service.snapshot.devices[0].sound_operation_id == result.operation_id
+    device = service.snapshot.devices[0]
+    if status == Status.REJECTED:
+        assert device.sound_operation_id is None and device.can_write
+    else:
+        assert device.sound_operation_id == result.operation_id and not device.can_write
     await service.close()
 
 
@@ -708,4 +713,32 @@ async def test_delayed_volume_confirmation_does_not_repeat_the_write(monkeypatch
     monkeypatch.setattr(asyncio, "sleep", delay)
     assert (await volume(service)).status == Status.REPORTED
     assert len(gateway.writes) == 1
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_snooze_countdown_only_invalidates_volume_when_state_changes():
+    service, gateway, clock = await ready(Gateway([row(do_not_disturb={"seconds_left": 60})]))
+    approval = intent_for(service)
+    clock.now += 10
+    gateway.payload["chimes"][0]["do_not_disturb"]["seconds_left"] = 50
+    await service.refresh(force=True)
+    assert service.snapshot.devices[0].snooze_seconds_left == 50
+    assert (await volume(service, intent=approval)).status == Status.REPORTED
+    approval = intent_for(service)
+    clock.now += 51
+    gateway.payload["chimes"][0]["do_not_disturb"]["seconds_left"] = 0
+    await service.refresh(force=True)
+    assert (await volume(service, intent=approval)).code == "device-changed"
+    assert len(gateway.writes) == 1
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_server_failure_keeps_test_sound_uncertain_and_locked():
+    service, gateway, _ = await ready()
+    gateway.receipt = RingWriteReceipt(503)
+    result = await sound(service)
+    assert result.status == Status.UNKNOWN and len(gateway.writes) == 1
+    assert service.snapshot.devices[0].sound_operation_id == result.operation_id
     await service.close()

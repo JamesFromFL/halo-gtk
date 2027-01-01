@@ -59,9 +59,11 @@ halo-gtk/managed/
   installation.json             original and published desktop files
   transaction.json              present only during an incomplete transaction
   manager-<digest>.py            versioned launcher bootstrap
+  desktop-backup-<id>/           outside edits saved on explicit request
   build-cache/                  private uv dependency cache
   releases/<commit>-<lock>-<nonce>/
     candidate.json              ownership marker, including failed candidates
+    .halo-cleanup.json          file inventory stamp for automatic cleanup
     source/                     archive of the selected committed revision
     .venv/                      created here, never relocated
     assets/schemas/              private compiled GSettings schema
@@ -121,7 +123,11 @@ replaced, then `previous` and `current` are switched. A second isolated health
 check must succeed before the journal is committed. Handled failures restore the
 old selection and original published files. Existing files require explicit
 `--replace-checkout` on first installation; later outside edits are preserved and
-cause a clear failure instead of being silently overwritten.
+cause an error naming the file. Review the changes before using
+`python3 scripts/managed_install.py activate RELEASE_ID --backup-and-replace`.
+This copies changed files to a private backup directory and prints its path
+before publishing replacements. Managed install and update accept the same
+option. Uninstall continues to refuse edited desktop files.
 
 `status`, staging and other modifying commands first recover an interrupted
 transaction. An uncommitted transaction restores its prior state; a committed
@@ -130,8 +136,11 @@ keeps its journal until owned-release cleanup finishes. If a desktop file was
 changed outside the transaction, recovery stops without overwriting that change.
 Malformed journals also fail closed. When a journal remains, the managed launcher
 takes the installer locks and attempts the same recovery before starting Halo.
-If launch still fails, the launcher reports details in the terminal and tries
-to show a desktop notice via notify-send or Zenity. Run
+The launcher waits up to two seconds for a busy activation lock. If launching
+still fails, it reports details in the terminal and tries to show a desktop
+notice via notify-send or Zenity. A missing system Python can trigger this
+notice even before the Python bootstrap runs. Rebuild with
+`scripts/update.sh --managed` after restoring the Python prerequisites. Run
 `python3 scripts/managed_install.py status` in a Halo checkout for details.
 
 Atomic replacement and fsync are used for publication, but this is not a claim of
@@ -160,7 +169,18 @@ otherwise it removes managed integration. A newly created autostart file is
 removed only when it exactly matches Halo's generated entry for this launcher,
 did not predate managed installation, and no original launcher is being restored.
 Custom or pre-existing autostart entries are preserved. Only release directories
-with installer ownership markers are deleted. User data and credentials remain.
+with installer ownership markers are deleted. The command lists retained
+entries and reports how many release directories it removed. User data
+and credentials remain.
+
+Successful managed updates keep the current and previous releases. Automatic
+cleanup uses exclusive leases and an inventory stamp to remove older,
+unchanged versions activated by this installer. It also removes marked,
+unchanged stage folders after a day. Unactivated candidates, edited or older
+unverified builds and unrecognized folders remain available for review.
+Explicit `prune` is broader and removes inactive owned candidates, including
+failed builds. Save any changes or logs you need before running it.
+
 The private lock, versioned bootstraps and dependency cache remain to preserve
 concurrent-operation safety and allow a later reinstall. Use the explicit `prune` command to reclaim unused release directories. The plain install, update and uninstall scripts detect managed ownership and print the command for that installation before changing any files.
 

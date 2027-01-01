@@ -542,7 +542,7 @@ class ChimeService:
             device.connection,
             device.location_id,
             device.firmware,
-            device.snooze_seconds_left,
+            None if device.snooze_seconds_left is None else device.snooze_seconds_left > 0,
             device.automatic_nightlight,
             device._hardware_id,
         )
@@ -700,15 +700,14 @@ class ChimeService:
     def _set_operation(self, api_id, identity_epoch, operation, *, sound_gate=False):
         device = self._snapshot.find_device(api_id)
         if device is not None and device.identity_epoch == identity_epoch:
-            self._replace_device(
-                replace(
-                    device,
-                    operation=operation,
-                    sound_operation_id=operation.operation_id
-                    if sound_gate
-                    else device.sound_operation_id,
-                )
-            )
+            gate = device.sound_operation_id
+            if sound_gate:
+                gate = operation.operation_id
+            elif (
+                operation.status == ChimeOperationStatus.REJECTED and gate == operation.operation_id
+            ):
+                gate = None
+            self._replace_device(replace(device, operation=operation, sound_operation_id=gate))
 
     async def _run_operation(self, api_id, expected_revision, intent, operation):
         current_task = asyncio.current_task()
@@ -812,12 +811,7 @@ class ChimeService:
                         code="session-changed",
                     )
                 elif not receipt.accepted:
-                    operation = replace(
-                        operation,
-                        status=ChimeOperationStatus.REJECTED,
-                        active=False,
-                        code="http-rejected",
-                    )
+                    raise ChimeRestError("http-rejected", status=receipt.status, possibly_sent=True)
                 elif operation.kind == "test-sound":
                     operation = replace(
                         operation,
@@ -867,7 +861,7 @@ class ChimeService:
                         )
         except ChimeRestError as exc:
             possibly_sent = admitted or exc.possibly_sent
-            rejected = exc.status is not None and 400 <= exc.status < 500
+            rejected = exc.status is not None and 400 <= exc.status < 500 and exc.status != 408
             operation = replace(
                 operation,
                 status=ChimeOperationStatus.REJECTED

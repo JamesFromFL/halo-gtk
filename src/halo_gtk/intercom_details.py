@@ -231,11 +231,12 @@ class IntercomDetails(Adw.Dialog):
         device = self._selected()
         if device is None:
             return
-        if self._approval is not None and (
+        expired = self._approval is not None and (
             device.revision != self._approval.revision
             or not _fresh(device)
             or light_group_monotonic_time() - self._approval.created_monotonic >= 30
-        ):
+        )
+        if expired:
             self._cancel_confirmation()
         self._device = device
         self._media_button.set_visible(device.kind == "intercom_handset_video")
@@ -290,6 +291,8 @@ class IntercomDetails(Adw.Dialog):
                     if key == "ack" and result
                     else ""
                 )
+        if expired:
+            self._message.set_label("Confirmation expired. Nothing was sent.")
         for row in self._event_rows:
             self._events.remove(row)
         self._event_rows = []
@@ -403,6 +406,8 @@ class IntercomDetails(Adw.Dialog):
             intent.cancel()
             if device is not None:
                 self._changed(self._session.current(), {})
+                if response == "release":
+                    self._message.set_label("Confirmation expired. Nothing was sent.")
             return
         client = self._session.client
         self._session.request(

@@ -88,7 +88,9 @@ def allowed(
         if now < expiry <= now + 2 * 3600:
             return False
     if rules["quiet_enabled"]:
-        local_time = local_time or datetime.fromtimestamp(now).astimezone()
+        if local_time is None:
+            time.tzset()
+            local_time = datetime.fromtimestamp(now).astimezone()
         minute = local_time.hour * 60 + local_time.minute
         start, end = rules["quiet_start"], rules["quiet_end"]
         if (start < end and start <= minute < end) or (
