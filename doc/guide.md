@@ -521,6 +521,9 @@ quiet hours are shared on this desktop. Earlier unassigned settings files remain
 in place. Review device rules and live selections when first using a profile.
 Sign in again if Halo cannot identify the active profile. **Earlier Favorites**
 in Settings opens the pre-profile archive without assigning it to an account.
+When moving or restoring Favorites, keep each archive folder together with
+its index, videos and thumbnails. Halo resolves earlier paths inside that
+archive and saves portable file names on the next change.
 
 Clear Cached Previews discards images in both camera grids and retained stills.
 Allowed previews can return on a later refresh. Saved clips stay intact.

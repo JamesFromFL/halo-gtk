@@ -458,3 +458,37 @@ def test_interrupted_removal_prunes_only_the_deleted_entry(monkeypatch, tmp_path
             favorites.remove_favorite(_event())
     assert favorites.index_entries() == [kept]
     assert Path(kept["video_path"]).read_bytes() == b"clip"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_moved_archive_uses_local_files_and_migrates_names(monkeypatch, tmp_path, legacy):
+    root = _redirect_favorites(monkeypatch, tmp_path)
+    _staged_download(monkeypatch)
+    entry = favorites.add_favorite(_event(), "synthetic", thumbnail_bytes=b"png")
+    if legacy:
+        (root / "index.json").write_text(json.dumps({"version": 1, "favorites": [entry]}))
+    moved = tmp_path / "restored" / "favorites"
+    moved.parent.mkdir()
+    root.rename(moved)
+    monkeypatch.setattr(favorites, "archive_directory", lambda: moved)
+    [event] = favorites.favorite_events()
+    assert Path(event["_local_video_path"]).read_bytes() == b"clip"
+    assert Path(event["_local_thumbnail_path"]).read_bytes() == b"png"
+    favorites.add_favorite({**_event(), "id": 203}, "synthetic")
+    stored = json.loads((moved / "index.json").read_text())
+    assert stored["favorites"][0]["video_path"] == Path(entry["video_path"]).name
+    assert stored["favorites"][0]["thumbnail_path"] == Path(entry["thumbnail_path"]).name
+    assert favorites.remove_favorite(event)
+
+
+@pytest.mark.parametrize(
+    "value", ["../lost.mp4", "/another/profile/videos/clip.mp4", "videos/clip.mp4", "a\0b"]
+)
+def test_migration_rejects_unsafe_media_paths(monkeypatch, tmp_path, value):
+    root = _redirect_favorites(monkeypatch, tmp_path)
+    root.mkdir(parents=True)
+    (root / "index.json").write_text(
+        json.dumps({"version": 1, "favorites": [{"favorite_id": "test", "video_path": value}]})
+    )
+    with pytest.raises(favorites.ArchiveError):
+        favorites.remove_favorite("test")

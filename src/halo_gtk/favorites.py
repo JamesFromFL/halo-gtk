@@ -385,7 +385,7 @@ def _write_favorite_locked(root, event, staging_path, thumbnail_bytes):
     # A journal moves the recovery boundary ahead of public filenames. A
     # completed video link without its final index can be recovered on reopen.
     journal = root / ".pending-add.json"
-    pending = {"entry": entry, "staged": staging_path.name}
+    pending = {"entry": _portable_entry(entry), "staged": staging_path.name}
     atomic_write_json(journal, pending, prefix=".pending-")
     if thumb:
         with thumb.open("xb") as out:
@@ -557,6 +557,7 @@ def _validate_file(folder: Path, value: Any) -> None:
     if (
         not isinstance(value, str)
         or not value
+        or "\0" in value
         or Path(value).parent != folder
         or Path(value).name in {"", ".", ".."}
         or str(Path(value)) != value
@@ -566,6 +567,32 @@ def _validate_file(folder: Path, value: Any) -> None:
         raise ArchiveError("File does not belong to this Favorites archive")
 
 
+def _portable_entry(entry: dict) -> dict:
+    row = entry.copy()
+    for field in ("video_path", "thumbnail_path"):
+        if row.get(field):
+            row[field] = Path(row[field]).name
+    return row
+
+
+def _local_path(folder: Path, value: Any) -> str:
+    if not isinstance(value, str) or not value or "\0" in value:
+        raise ArchiveError("Invalid Favorite path")
+    path = Path(value)
+    # Legacy absolute paths are identifiers only. Never visit the old
+    # location, and require the original archive and media folder names.
+    if value != path.name and (
+        not path.is_absolute()
+        or str(path) != value
+        or ".." in path.parts
+        or path.parent.parts[-2:] != folder.parts[-2:]
+    ):
+        raise ArchiveError("Unexpected Favorite path")
+    local = str(folder / path.name)
+    _validate_file(folder, local)
+    return local
+
+
 def _validate_entry(root: Path, entry) -> None:
     if (
         not isinstance(entry, dict)
@@ -573,9 +600,9 @@ def _validate_entry(root: Path, entry) -> None:
         or not entry["favorite_id"]
     ):
         raise ArchiveError("Invalid Favorite metadata")
-    _validate_file(root / "videos", entry.get("video_path"))
+    entry["video_path"] = _local_path(root / "videos", entry.get("video_path"))
     if entry.get("thumbnail_path"):
-        _validate_file(root / "thumbnails", entry["thumbnail_path"])
+        entry["thumbnail_path"] = _local_path(root / "thumbnails", entry["thumbnail_path"])
 
 
 def _read_index(root: Path) -> dict[str, Any]:
@@ -587,7 +614,7 @@ def _read_index(root: Path) -> dict[str, Any]:
         raise ArchiveError("Unreadable Favorites index") from exc
     if (
         not isinstance(data, dict)
-        or data.get("version") != 1
+        or data.get("version") not in (1, 2)
         or not isinstance(data.get("favorites"), list)
     ):
         raise ArchiveError("Unsupported Favorites index")
@@ -602,7 +629,7 @@ def _read_index(root: Path) -> dict[str, Any]:
 
 
 def _write_index(root: Path, entries: list[dict[str, Any]]) -> None:
-    payload = {"version": 1, "favorites": entries}
+    payload = {"version": 2, "favorites": [_portable_entry(row) for row in entries]}
     atomic_write_json(root / "index.json", payload, prefix=".index-")
     _invalidate_favorite_ids_cache()
 
