@@ -263,6 +263,7 @@ class AlarmDeviceSnapshot:
     mode: AlarmMode = AlarmMode.UNKNOWN
     phase: AlarmPhase = AlarmPhase.UNKNOWN
     signal: AlarmSignal = AlarmSignal.UNKNOWN
+    live_signal: AlarmSignal | None = None
     faulted_device_ids: tuple[str, ...] | None = None
     faulted_devices_valid: bool = True
     transition_deadline: float | None = None
@@ -399,12 +400,18 @@ class AlarmLocationSnapshot:
         """Current signals by source. Only an explicit NONE confirms a clear."""
         signals = {}
         for asset in self.assets:
-            if asset.stale or asset.connection is not AlarmConnectionStatus.ONLINE:
-                continue
             for device in asset.devices:
-                if device.stale or device.epoch != self.epoch:
+                if device.epoch != self.epoch or asset.epoch != self.epoch:
                     continue
                 key = (asset.asset_id, device.zid)
+                if (
+                    asset.stale
+                    or device.stale
+                    or asset.connection is not AlarmConnectionStatus.ONLINE
+                ):
+                    if device.live_signal is not None:
+                        signals[key] = device.live_signal
+                    continue
                 if device.signal not in (AlarmSignal.NONE, AlarmSignal.UNKNOWN):
                     signals[key] = device.signal
                 elif (

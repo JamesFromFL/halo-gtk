@@ -94,7 +94,8 @@ even if revocation's GTK callback has not run yet.
 `alarm/events.py` derives typed live observations, never events from a history
 page. Initial/reconnected inventories establish routine baselines. Valid current
 critical signals, including an explicitly alarming panel with unknown category,
-remain eligible even when unrelated inventory is incomplete. Stale values cannot
+remain eligible during cellular backup and inventory gaps when explicitly reported
+on the current connection. Commands still require a fresh online hub. Stale values cannot
 clear an incident; unknown gaps do not prove a clear. Repeated current signals
 deduplicate across reconnects while different signals remain visible.
 

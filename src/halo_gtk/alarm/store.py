@@ -134,6 +134,7 @@ class _DeviceState:
     revision: int
     epoch: int
     updated_at: float
+    live_signal: AlarmSignal | None = None
 
 
 @dataclass(slots=True)
@@ -644,6 +645,26 @@ def _lock_state(value: object) -> AlarmLockState:
     }.get(value, AlarmLockState.UNKNOWN)
 
 
+def _live_signal(patch, raw_type: str) -> AlarmSignal | None:
+    """Only evidence in this report may override an inventory gap."""
+    if not patch.keys() & {"alarmInfo", "alarmStatus", "co", "smoke", "components"}:
+        return None
+    data = {**patch, "deviceType": raw_type}
+    if raw_type == "security-panel":
+        if "alarmInfo" not in data and "alarmStatus" not in data:
+            return None
+        signal = _signal(data)
+        if signal is AlarmSignal.UNKNOWN and _phase(data) is not AlarmPhase.ALARMING:
+            return None
+        return signal
+    signal = _life_safety_signal(
+        _capabilities(data, raw_type),
+        _life_safety_tri(data, raw_type, field="smoke", direct_type="alarm.smoke"),
+        _life_safety_tri(data, raw_type, field="co", direct_type="alarm.co"),
+    )
+    return None if signal is AlarmSignal.UNKNOWN else signal
+
+
 def _normalize_device(
     location_id: str,
     asset: _AssetState,
@@ -768,6 +789,7 @@ def _normalize_device(
         mode=_mode(data.get("mode")),
         phase=phase,
         signal=signal,
+        live_signal=state.live_signal,
         faulted_device_ids=faulted_device_ids,
         faulted_devices_valid=faulted_devices_valid,
         transition_deadline=_deadline(data.get("transitionDelayEndTimestamp")),
@@ -1036,14 +1058,19 @@ class AlarmStateStore:
         for document in documents:
             data = _retained_device_patch(document)
             previous = asset.devices.get(document.zid)
+            live_signal = _live_signal(data, data.get("deviceType", ""))
             unchanged = (
-                previous is not None and previous.data == data and not device_metadata_changed
+                previous is not None
+                and previous.data == data
+                and not device_metadata_changed
+                and previous.live_signal == live_signal
             )
             if unchanged:
                 replacement[document.zid] = previous
             else:
                 replacement[document.zid] = _DeviceState(
                     data=data,
+                    live_signal=live_signal,
                     revision=(previous.revision + 1 if previous else 1),
                     epoch=location.epoch,
                     updated_at=now,
@@ -1093,9 +1120,25 @@ class AlarmStateStore:
             previous = asset.devices.get(document.zid)
             merged = dict(previous.data) if previous else {}
             merged.update(patch)
-            if previous is None or previous.data != merged or previous.epoch != location.epoch:
+            live_signal = _live_signal(patch, merged.get("deviceType", ""))
+            if previous is not None and not patch.keys() & {
+                "alarmInfo",
+                "alarmStatus",
+                "co",
+                "smoke",
+                "components",
+                "deviceType",
+            }:
+                live_signal = previous.live_signal
+            if (
+                previous is None
+                or previous.data != merged
+                or previous.epoch != location.epoch
+                or previous.live_signal != live_signal
+            ):
                 replacement[document.zid] = _DeviceState(
                     data=merged,
+                    live_signal=live_signal,
                     revision=(previous.revision + 1 if previous else 1),
                     epoch=location.epoch,
                     updated_at=now,
@@ -1177,6 +1220,7 @@ class AlarmStateStore:
             asset.stale
             and asset.inventory is AlarmInventoryStatus.STALE
             and asset.connection is connection
+            and not any(device.live_signal is not None for device in asset.devices.values())
         ):
             return False
         asset.stale = True
@@ -1191,6 +1235,7 @@ class AlarmStateStore:
     def _touch_devices(asset: _AssetState, now: float, *, epoch: int | None = None) -> None:
         for device in asset.devices.values():
             device.revision += 1
+            device.live_signal = None
             device.updated_at = now
             if epoch is not None:
                 device.epoch = epoch

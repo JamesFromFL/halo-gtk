@@ -896,15 +896,8 @@ class RingAlarmService:
         if message is None:
             return
         previous = self._store.snapshot.find_location(runtime.seed.location_id)
-        try:
-            self._store.apply_message(runtime.seed.location_id, message, runtime.epoch)
-        except AlarmStateBoundsError:
-            raise AlarmTransportError("retained-state-limit") from None
         retry_asset = None
         if isinstance(message, DeviceInfoDocUpdate) and message.incomplete:
-            # Deliver valid live signals before retiring the inventory. There
-            # is no await before invalidation, including for command admission.
-            self._publish()
             asset = previous.find_asset(message.asset_id) if previous is not None else None
             if asset is not None and not asset.stale:
                 retry_asset = message.asset_id
@@ -914,6 +907,10 @@ class RingAlarmService:
                     runtime.epoch,
                     connection=asset.connection,
                 )
+        try:
+            self._store.apply_message(runtime.seed.location_id, message, runtime.epoch)
+        except AlarmStateBoundsError:
+            raise AlarmTransportError("retained-state-limit") from None
         self._complete_inventory_waiter(runtime, message)
         if isinstance(message, SessionInfo):
             for session in message.sessions:

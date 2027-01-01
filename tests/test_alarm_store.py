@@ -1186,3 +1186,38 @@ def test_inventory_receipt_uses_monotonic_time_without_rewriting_semantic_age():
     store.begin_epoch("loc")
     assert store.snapshot.locations[0].assets[0].inventory_monotonic is None
     assert store.snapshot.locations[0].assets[0].power_observed_monotonic is None
+
+
+@pytest.mark.parametrize(
+    "connection", [AlarmConnectionStatus.ONLINE, AlarmConnectionStatus.CELLULAR_BACKUP]
+)
+@pytest.mark.parametrize("full", [True, False])
+def test_live_signals_remain_eligible_during_inventory_gap(connection, full):
+    from halo_gtk.alarm.events import AlarmEventReducer
+
+    store, epoch = _registered_store("base-station")
+    panel = _device("panel", "security-panel", mode="none")
+
+    def send(batch, *docs):
+        return store.apply_message("location-1", batch("base-station", docs), epoch)
+
+    send(DeviceInfoDocList, panel)
+    store.mark_asset_stale("location-1", "base-station", epoch, connection=connection)
+    emergency = _device("panel", "security-panel", mode="all", alarmInfo={"state": "burglar-alarm"})
+    smoke = _device("smoke", "alarm.smoke", alarmStatus="active")
+    report = send(DeviceInfoDocList if full else DeviceInfoDocUpdate, emergency, smoke)
+    location = report.find_location("location-1")
+    assert location.active_signals == {AlarmSignal.BURGLAR, AlarmSignal.FIRE}
+    assert not location.can_set_mode
+    if connection is not AlarmConnectionStatus.ONLINE or not full:
+        assert location.mode is AlarmMode.UNKNOWN
+    reducer = AlarmEventReducer()
+    assert any(e.critical for e in reducer.update(report))
+    assert not any(e.critical for e in reducer.update(report))
+    offline = store.mark_location_stale("location-1", epoch)
+    assert not offline.locations[0].active_signals
+    epoch = store.begin_epoch("location-1")
+    later = send(DeviceInfoDocUpdate, DeviceDocument("panel", {"zid": "panel", "mode": "all"}))
+    assert not later.locations[0].active_signals
+    repeated = send(DeviceInfoDocUpdate, emergency)
+    assert repeated.locations[0].active_signals == {AlarmSignal.BURGLAR}

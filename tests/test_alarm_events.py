@@ -294,3 +294,10 @@ def test_cellular_panel_does_not_mask_fresh_alarm_from_separate_online_hub():
     assert location.active_signals == {AlarmSignal.CARBON_MONOXIDE}
     (event,) = AlarmEventReducer().update(replace(value, locations=(location,)))
     assert event.critical and event.detail == "Carbon monoxide"
+    panel = replace(
+        panel, devices=(replace(panel.devices[0], live_signal=AlarmSignal.FIRE), *panel.devices[1:])
+    )
+    location = replace(location, assets=(panel, other))
+    assert location.active_signals == {AlarmSignal.FIRE, AlarmSignal.CARBON_MONOXIDE}
+    (event,) = AlarmEventReducer().update(replace(value, locations=(location,)))
+    assert event.critical and "Fire" in event.detail and "Carbon monoxide" in event.detail
