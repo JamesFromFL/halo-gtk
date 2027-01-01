@@ -37,10 +37,15 @@ uses a complete IDR to recover after loss. The existing aiortc packet handler
 continues to own NACKs, RTX unwrapping, RTCP PLI transmission and timestamp
 mapping. Other video codecs retain the generic buffer; audio is unchanged.
 
-Limits are 512 packets, 2 MiB combined for payload and depayloaded copies, and one
-second for an incomplete picture. The reorder window starts at 250 ms to allow
-repairs on slower links before a round-trip measurement is available. Every five
-seconds Halo checks RTCP reports and allows 1.5 times the longest valid RTT,
+The H.264 assembler retains up to 1,024 packets, with a 2 MiB combined limit
+for payload and depayloaded copies and one second for an incomplete picture.
+For example, a synthetic IDR with 1,172-byte FU-A payloads fits 895 packets.
+The next packet would exceed the byte limit. The first overflow of each type
+per buffer emits a debug message with the limit only.
+
+The reorder window starts at 250 ms to allow repairs on slower links before
+a round-trip measurement is available. Every five seconds Halo checks RTCP
+reports and allows 1.5 times the longest valid RTT,
 bounded to 100–250 ms. A poll without usable data retains the current window.
 The timestamp limit scales with that interval at 60 fps, including two boundary
 pictures. Gap time starts when the gap is observed, so a

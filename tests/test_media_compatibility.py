@@ -42,6 +42,7 @@ async def test_all_private_patches_install_and_large_idr_fits():
             packet._data = H264PayloadDescriptor.parse(packet.payload)[1]
             _, frame = jitter.add(packet)
             output = frame or output
+        assert jitter.capacity == 1024
         assert output is not None and len(output.data) == 5 + 159 * 1170
         variants = [
             (c.parameters.get("packetization-mode"), c.parameters.get("profile-level-id"))

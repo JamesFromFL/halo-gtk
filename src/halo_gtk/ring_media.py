@@ -178,11 +178,12 @@ def patch_aiortc_h264() -> bool:
         which removes packets until the timestamp changes — but SPS, PPS, and
         all 157 IDR fragments share the same RTP timestamp, so smart_remove
         wipes the ENTIRE keyframe.  The decoder never receives SPS+PPS+IDR and
-        every subsequent P-frame fails with AVERROR_INVALIDDATA. Keep 512 slots,
-        but also bound bytes, reordering time and pending frames. Accept complete
-        marker-ended pictures immediately, reject incomplete fragments and
-        request a clean keyframe after loss. Other video codecs retain aiortc's
-        generic 512-slot buffer; audio is untouched.
+        every subsequent P-frame fails with AVERROR_INVALIDDATA. Allow up to
+        1024 H.264 packets with separate limits for bytes, reordering time
+        and pending frames. Accept complete marker-ended pictures immediately,
+        reject incomplete fragments and request a clean keyframe after loss.
+        Other video codecs retain aiortc's generic 512-slot buffer. Audio is
+        unchanged.
 
     Patch 2 — SDP offer H264 codec variants
         Two additions to the CODECS["video"] list:

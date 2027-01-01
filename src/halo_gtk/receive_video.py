@@ -26,8 +26,11 @@ from halo_gtk.sdk_compat import VALIDATED, Adapter, checked_adapter
 _log = logging.getLogger(__name__)
 
 MAX_DECODE_BACKLOG = 12
-PACKET_CAPACITY = 512
+GENERIC_PACKET_CAPACITY = 512
+SEQUENCE_RESTART_DISTANCE = 512
 MAX_BUFFER_BYTES = 2 * 1024 * 1024  # payload plus aiortc's depayloaded copy
+# Allow a full budget of roughly 1 KiB fragments, still bounding tiny packets.
+PACKET_CAPACITY = MAX_BUFFER_BYTES // (2 * 1024)
 MIN_REORDER_GRACE_SECONDS = 0.100
 MAX_REORDER_GRACE_SECONDS = 0.250
 MAX_ASSEMBLY_SECONDS = 1.0
@@ -157,6 +160,7 @@ class H264JitterBuffer:
                 "reorder_timeouts",
                 "assembly_timeouts",
                 "byte_overflows",
+                "packet_overflows",
             ),
             0,
         )
@@ -252,14 +256,19 @@ class H264JitterBuffer:
                 return
             self._drop_oldest()
 
+    def _packet_overflow(self):
+        self._count("packet_overflows")
+        if self._counts["packet_overflows"] == 1:
+            _log.debug("H.264 receive buffer reached its %d-packet limit", self.capacity)
+
     def _window_exceeded(self):
+        if max(self._packets) - self._next >= self.capacity:
+            self._packet_overflow()
+            return True
         # Leave a full repair interval even at 60 fps, including both
         # the damaged picture and the one which revealed the gap.
         horizon = 2 + math.ceil(60 * self.grace)
-        return (
-            len({v[0].timestamp for v in self._packets.values()}) >= horizon
-            or max(self._packets) - self._next >= self.capacity
-        )
+        return len({v[0].timestamp for v in self._packets.values()}) >= horizon
 
     def _take(self, now):
         # This loop can discard dependent AUs during recovery; at most capacity
@@ -337,7 +346,9 @@ class H264JitterBuffer:
             0 < (packet.timestamp - self._latest_timestamp) % (2**32) < 2**31
         )
         restarted_sequence = (
-            self._high is not None and self._high - sequence >= self.capacity and timestamp_advanced
+            self._high is not None
+            and self._high - sequence >= min(self.capacity, SEQUENCE_RESTART_DISTANCE)
+            and timestamp_advanced
         )
         # A continuous sequence can also restart its 90 kHz video clock.
         # Modular distance excludes a normal wrap or a late repair packet.
@@ -394,6 +405,8 @@ class H264JitterBuffer:
         if size > self.max_bytes:
             self._discard_timestamp(packet.timestamp)
             return self._signal, None
+        if len(self._packets) >= self.capacity:
+            self._packet_overflow()
         while self._packets and (
             len(self._packets) >= self.capacity or self._bytes + size > self.max_bytes
         ):
@@ -432,16 +445,15 @@ class VideoJitterBuffer:
         # aiortc 1.15.0 populates this dictionary in place during receive().
         # Retaining the receiver would create a cycle holding buffered media.
         self._codecs = receiver._RTCRtpReceiver__codecs
-        self._capacity = PACKET_CAPACITY
         self.decoder_queue = _VideoDecodeQueue()
         self._waiting_for_vp8_keyframe = False
         self._h264 = H264JitterBuffer()
-        self._fallback = JitterBuffer(capacity=PACKET_CAPACITY, is_video=True)
+        self._fallback = JitterBuffer(capacity=GENERIC_PACKET_CAPACITY, is_video=True)
         self._kind = None
 
     @property
     def capacity(self):
-        return self._capacity
+        return self._h264.capacity if self._kind == "video/h264" else self._fallback.capacity
 
     def add(self, packet):
         codec = self._codecs.get(packet.payload_type)
@@ -449,7 +461,7 @@ class VideoJitterBuffer:
         if self._kind is not None and kind != self._kind:
             self._waiting_for_vp8_keyframe = False
             self._h264 = H264JitterBuffer(grace=self._h264.grace)
-            self._fallback = JitterBuffer(capacity=PACKET_CAPACITY, is_video=True)
+            self._fallback = JitterBuffer(capacity=GENERIC_PACKET_CAPACITY, is_video=True)
         self._kind = kind
         # The pinned receiver feeds at most one frame per add(). Discard
         # stale work before assembly so an incoming IDR can recover at once.

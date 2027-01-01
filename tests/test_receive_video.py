@@ -388,6 +388,7 @@ def test_other_codec_uses_generic_video_buffer_without_retaining_receiver():
     assert owner() is None
     assert jitter.add(packet(1, 100))[1] is None
     assert jitter.add(packet(2, 200))[1].timestamp == 100
+    assert jitter.capacity == 512
     assert jitter.snapshot() is None
     # Negotiation mutates the original map in place. A codec change drops any
     # old pending assembly; H.264 can then release a complete IDR immediately.
@@ -552,6 +553,52 @@ def test_large_complete_keyframe_within_packet_limit_accepts_both_representation
         assert jitter.buffered_bytes <= 2 * 1024 * 1024
     assert complete is not None and len(complete.data) == 5 + 480 * 1251
     assert jitter.buffered_bytes == 0
+
+
+@pytest.mark.parametrize("count", [513, 895, 896])
+def test_large_idr_reaches_the_byte_budget_before_the_packet_limit(count):
+    jitter = H264JitterBuffer(clock=lambda: 0.0)
+    # 1172 payload bytes and 1170 depayloaded bytes per packet, plus a
+    # five-byte Annex B prefix on the first fragment. Packet 896 exceeds 2 MiB.
+    for i in range(count):
+        header = 0x85 if i == 0 else 0x45 if i == count - 1 else 0x05
+        payload = bytes([0x7C, header, 0x80]) + b"x" * 1169
+        pli, frame = jitter.add(packet(i, 100, payload, marker=i == count - 1))
+        assert jitter.buffered_bytes <= 2 * 1024 * 1024
+        if i < count - 1:
+            assert not pli and frame is None
+    assert jitter.buffered_packets == 0
+    assert jitter.snapshot()["byte_overflows"] == int(count == 896)
+    assert jitter.snapshot()["packet_overflows"] == 0
+    if count < 896:
+        assert not pli and len(frame.data) == 5 + count * 1170
+    else:
+        assert pli and frame is None
+
+
+@pytest.mark.parametrize("sequences", [(0, 1, 2, 3, 4), (0, 4)])
+def test_video_packet_limit_counts_overflows_and_logs_once_without_payload(caplog, sequences):
+    import logging
+
+    caplog.set_level(logging.DEBUG, logger="halo_gtk.receive_video")
+    jitter = H264JitterBuffer(capacity=4)
+    for index in range(2):
+        for i in sequences:
+            header = 0x85 if i == 0 else 0x45 if i == 4 else 0x05
+            payload = bytes([0x7C, header, 0x80]) + b"private"
+            assert jitter.add(packet(5 * index + i, 100 + index, payload, marker=i == 4))[1] is None
+    assert jitter.snapshot()["packet_overflows"] == 2
+    assert jitter.snapshot()["byte_overflows"] == 0
+    assert len([msg for msg in caplog.messages if "4-packet limit" in msg]) == 1
+    assert "private" not in caplog.text
+    assert jitter.add(packet(10, 200))[1] is not None
+
+
+def test_video_sequence_restart_is_independent_of_large_idr_capacity():
+    jitter = H264JitterBuffer()
+    assert jitter.add(packet(600, 100))[1]
+    pli, frame = jitter.add(packet(0, 200))
+    assert pli and frame is not None
 
 
 def test_oversize_video_reports_byte_limit_without_logging_payload(caplog):
