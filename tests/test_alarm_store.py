@@ -547,7 +547,11 @@ def test_panel_preserves_distinct_emergency_signal(raw_state, signal):
     assert location.signal is signal
 
 
-def test_entry_delay_is_not_reported_as_an_active_alarm_signal():
+@pytest.mark.parametrize(
+    ("state", "phase"),
+    [("entry-delay", AlarmPhase.ENTRY_DELAY), ("exit-delay", AlarmPhase.EXIT_DELAY)],
+)
+def test_panel_delay_is_not_reported_as_an_active_alarm_signal(state, phase):
     store, epoch = _registered_store("base-station")
     snapshot = store.apply_message(
         "location-1",
@@ -558,7 +562,7 @@ def test_entry_delay_is_not_reported_as_an_active_alarm_signal():
                     "panel-1",
                     "security-panel",
                     mode="all",
-                    alarmInfo={"state": "entry-delay"},
+                    alarmInfo={"state": state},
                 ),
             ),
         ),
@@ -566,7 +570,7 @@ def test_entry_delay_is_not_reported_as_an_active_alarm_signal():
     )
     location = snapshot.find_location("location-1")
 
-    assert location.phase is AlarmPhase.ENTRY_DELAY
+    assert location.phase is phase
     assert location.triggered is TriState.INACTIVE
     assert location.signal is AlarmSignal.NONE
 
@@ -652,7 +656,7 @@ def test_uncategorized_active_panel_alarm_keeps_signal_unknown():
 
 @pytest.mark.parametrize(
     "alarm_info",
-    [None, {}, {"state": None}, {"state": "entry-delay"}],
+    [None, {}, {"state": None}, {"state": "entry-delay"}, {"state": "exit-delay"}],
 )
 def test_explicit_active_panel_status_dominates_conflicting_alarm_info(alarm_info):
     store, epoch = _registered_store("base-station")
@@ -1221,7 +1225,9 @@ def test_live_signals_remain_eligible_during_inventory_gap(connection, full):
     assert repeated.locations[0].active_signals == {AlarmSignal.BURGLAR}
 
 
-@pytest.mark.parametrize("state", ["future-state", "other", None, "", " ", "entry-delay", "idle"])
+@pytest.mark.parametrize(
+    "state", ["future-state", "other", None, "", " ", "entry-delay", "exit-delay", "idle"]
+)
 def test_explicit_unrecognized_panel_state_warns_once_without_guessing_an_alarm(state):
     from halo_gtk.alarm.events import AlarmEventReducer
 

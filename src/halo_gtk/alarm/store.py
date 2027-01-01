@@ -425,6 +425,8 @@ def _phase(data: Mapping[str, Any]) -> AlarmPhase:
         return AlarmPhase.ALARMING
     if alarm_state == "entry-delay":
         return AlarmPhase.ENTRY_DELAY
+    if alarm_state == "exit-delay":
+        return AlarmPhase.EXIT_DELAY
     if "alarmStatus" in data or (has_alarm_info and alarm_info is None):
         return AlarmPhase.UNKNOWN
     if alarm_info is not None and alarm_state not in _SAFE_ALARM_STATES:
@@ -458,7 +460,7 @@ def _signal(data: Mapping[str, Any]) -> AlarmSignal:
             return AlarmSignal.PANIC
     if data.get("alarmStatus") == "active":
         return AlarmSignal.UNKNOWN
-    if state == "entry-delay":
+    if state in ("entry-delay", "exit-delay"):
         return (
             AlarmSignal.NONE if data.get("deviceType") == "security-panel" else AlarmSignal.UNKNOWN
         )
