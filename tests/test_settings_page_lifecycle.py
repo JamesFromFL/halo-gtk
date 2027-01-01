@@ -24,10 +24,10 @@ def test_explicit_logout_stops_runtime_before_client_teardown(monkeypatch):
     page._set_account_buttons_sensitive = lambda _sensitive: None
     page._set_account_message = lambda _message: None
     page._stop_main_window_runtime_streams = lambda: order.append("stop-runtime")
-    page._logout_worker = lambda: order.append("logout-client")
+    page._logout_worker = lambda *_: order.append("logout-client")
     monkeypatch.setattr(settings_page.threading, "Thread", _ImmediateThread)
 
-    page._on_logout_clicked()
+    page._on_logout_confirmed(None, "logout", settings_page.get_client())
 
     assert order == ["stop-runtime", "logout-client"]
 
@@ -126,7 +126,7 @@ def test_grid_density_selection_is_persisted_and_refreshes_the_main_window(monke
     page._refreshing = False
     refreshed = []
     saved = []
-    page._refresh_main_window = lambda: refreshed.append(True)
+    page._refresh_main_window = lambda **kwargs: refreshed.append(kwargs["preferences"])
     monkeypatch.setattr(settings_page._config, "load", lambda: {"show_notifications": True})
     monkeypatch.setattr(settings_page._config, "save", lambda cfg: saved.append(cfg))
 

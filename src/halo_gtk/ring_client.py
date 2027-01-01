@@ -856,13 +856,19 @@ class RingClient:
             # Preserve the ordinary submission path for existing callers and
             # injected clients. The async preview scope still has its deadline.
             return self._run(coro)
+        # Queued calls have a separate per-job deadline after admission.
+        # Keep the ordinary client watchdog as the outer failsafe.
+        return self._run_cancellable(
+            coro, cancel_event, _DEFAULT_CALL_TIMEOUT if queued else _PREVIEW_CALL_TIMEOUT
+        )
+
+    def _run_cancellable(self, coro, cancel_event, timeout):
+        """Cancel a retired read on the Ring loop, freeing its worker slot."""
         if cancel_event.is_set():
             coro.close()
             return None
         future = self.submit(coro)
-        # Queued calls have a separate per-job deadline after admission.
-        # Keep the ordinary client watchdog as the outer failsafe.
-        deadline = time.monotonic() + (_DEFAULT_CALL_TIMEOUT if queued else _PREVIEW_CALL_TIMEOUT)
+        deadline = time.monotonic() + timeout
         while True:
             if cancel_event.is_set() or time.monotonic() >= deadline:
                 future.cancel()
@@ -2356,11 +2362,16 @@ class RingClient:
         url = await device.async_recording_url(event_id)
         return url if self.recording_target_current(device, generation) else None
 
-    def recording_url(self, device, event_id: int, generation: int) -> str | None:
+    def recording_url(
+        self, device, event_id: int, generation: int, cancel_event: threading.Event | None = None
+    ) -> str | None:
         """Return a playable recording URL for the original Ring session only."""
         if not self.recording_target_current(device, generation):
             return None
-        return self._run(self.async_recording_url(device, event_id, generation))
+        lookup = self.async_recording_url(device, event_id, generation)
+        if cancel_event is not None:
+            return self._run_cancellable(lookup, cancel_event, _DEFAULT_CALL_TIMEOUT)
+        return self._run(lookup)
 
     def is_event_active(self, event) -> bool:
         """Return whether a push event should still have an active live event."""

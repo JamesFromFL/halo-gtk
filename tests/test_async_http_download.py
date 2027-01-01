@@ -144,6 +144,7 @@ async def test_active_job_cancellation_closes_native_transport_and_removes_parti
     # Use plain loopback only to isolate active native transport cancellation.
     # HTTPS admission and TLS defaults remain separately covered above.
     monkeypatch.setattr(http_download, "_validated_https_url", lambda url: url)
+    monkeypatch.setattr(http_download, "_require_public", lambda address: None)
     received = asyncio.Event()
     disconnected = asyncio.Event()
 
@@ -212,3 +213,13 @@ async def test_incomplete_recording_keeps_existing_file(
         await http_download.async_download_https("https://example.test/clip", dest)
     assert dest.read_bytes() == b"old"
     assert not list(tmp_path.glob("*.part"))
+
+
+@pytest.mark.asyncio
+async def test_download_requests_identity_and_rejects_private_redirect(monkeypatch, tmp_path):
+    response = AsyncResponse(headers={"Location": "https://127.0.0.1/clip"}, status=302)
+    session, options = fake_session(monkeypatch, response)
+    with pytest.raises(http_download.DownloadError):
+        await http_download.async_download_https("https://example.test/clip", tmp_path / "x")
+    assert len(session.requests) == 1
+    assert options["headers"]["Accept-Encoding"] == "identity"

@@ -9,10 +9,12 @@ from pathlib import Path
 import gi
 
 gi.require_version("Adw", "1")
+gi.require_version("Gdk", "4.0")
 gi.require_version("Gst", "1.0")
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gdk, GLib, Gst, Gtk, Pango  # noqa: E402
 
+from halo_gtk.http_download import DownloadError, _validated_https_url  # noqa: E402
 from halo_gtk.zoom_view import ZOOM_MAX, ZOOM_MIN, ZOOM_STEP, ZoomPaintableView  # noqa: E402
 
 _log = logging.getLogger(__name__)
@@ -42,6 +44,7 @@ class RecordingPlayer(Gtk.Box):
         self._poll_id: int | None = None
         self._seek_id: int | None = None
         self._ended = False
+        self._buffering = self._wants_playback = False
         self._muted = False
         self._last_volume = 1.0
         self._fullscreen_window: Gtk.Window | None = None
@@ -71,6 +74,8 @@ class RecordingPlayer(Gtk.Box):
         video_sink = Gst.ElementFactory.make("gtk4paintablesink", "vsink")
         if video_sink is None:
             _log.warning("gtk4paintablesink not available")
+            # Never let playbin autoselect a separate video output.
+            self._player = None
             return
 
         video_sink.set_property("sync", True)
@@ -88,6 +93,7 @@ class RecordingPlayer(Gtk.Box):
             [
                 self._bus.connect("message::eos", self._on_eos),
                 self._bus.connect("message::error", self._on_bus_error),
+                self._bus.connect("message::buffering", self._on_buffering),
                 self._bus.connect("message::duration-changed", self._on_duration_changed),
                 self._bus.connect("message::async-done", self._on_async_done),
             ]
@@ -122,7 +128,7 @@ class RecordingPlayer(Gtk.Box):
             video_widget = self._video_view
         else:
             self._video_view = None
-            video_widget = Gtk.Label(label="Video unavailable")
+            video_widget = Gtk.Box()
 
         overlay.set_child(video_widget)
 
@@ -146,6 +152,7 @@ class RecordingPlayer(Gtk.Box):
         self._retry_btn.connect("clicked", self._retry_recording)
         message_box.append(self._retry_btn)
         overlay.add_overlay(message_box)
+        self._overlay, self._message_box = overlay, message_box
 
         # Playback progress.
         progress_row = Gtk.Box(
@@ -155,7 +162,9 @@ class RecordingPlayer(Gtk.Box):
             margin_start=12,
             margin_end=12,
         )
-        self.append(progress_row)
+        self._transport = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.append(self._transport)
+        self._transport.append(progress_row)
 
         self._scrubber = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 1.0, 0.001)
         self._scrubber.set_draw_value(False)
@@ -185,7 +194,7 @@ class RecordingPlayer(Gtk.Box):
             halign=Gtk.Align.CENTER,
             margin_bottom=6,
         )
-        self.append(ctrl_box)
+        self._transport.append(ctrl_box)
 
         def _btn(icon, tip, cb):
             b = Gtk.Button(icon_name=icon, tooltip_text=tip, css_classes=["flat"])
@@ -265,19 +274,26 @@ class RecordingPlayer(Gtk.Box):
 
     def load_url(self, url: str) -> None:
         """Load and begin playing *url*."""
-        self.load_uri(url)
+        try:
+            link = _validated_https_url(url)
+        except DownloadError:
+            self._loaded_uri = None
+            self.show_error("Recording playback requires a valid HTTPS link.")
+            return
+        self._load_uri(link)
 
     def load_file(self, path: Path) -> None:
         """Load and begin playing a local media file."""
-        self.load_uri(path.resolve().as_uri())
+        self._load_uri(path.resolve().as_uri())
 
-    def load_uri(self, uri: str) -> None:
+    def _load_uri(self, uri: str) -> None:
         """Load and begin playing *uri*."""
         self.stop()
         self._loaded_uri = uri
         if self._player is None:
             self.show_error("Recording playback is unavailable.")
             return
+        self._wants_playback = True
         self._player.set_property("uri", uri)
         if self._player.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
             self.show_error()
@@ -289,6 +305,7 @@ class RecordingPlayer(Gtk.Box):
 
     def stop(self) -> None:
         self._loaded_uri = None
+        self._buffering = self._wants_playback = False
         self._playback_generation += 1
         self._stop_poll()
         self._cancel_seek()
@@ -319,7 +336,7 @@ class RecordingPlayer(Gtk.Box):
         if self._on_retry is not None:
             self._on_retry()
         elif uri is not None:
-            self.load_uri(uri)
+            self._load_uri(uri)
 
     def deactivate(self) -> None:
         """Stop playback and close any detached fullscreen presentation."""
@@ -442,10 +459,9 @@ class RecordingPlayer(Gtk.Box):
     def _on_play_pause(self, *_) -> None:
         if self._player is None:
             return
-        # A flushing seek can temporarily put a playing pipeline in PAUSED.
-        _, state, pending = self._player.get_state(0)
-        target = state if pending == Gst.State.VOID_PENDING else pending
-        if target == Gst.State.PLAYING and not self._ended:
+        # Buffering and seeks can put a playing pipeline in PAUSED temporarily.
+        if self._wants_playback and not self._ended:
+            self._wants_playback = False
             self._player.set_state(Gst.State.PAUSED)
             self._play_btn.set_icon_name("media-playback-start-symbolic")
             self._stop_poll()
@@ -455,7 +471,9 @@ class RecordingPlayer(Gtk.Box):
                     self._retry_recording()
                     return
                 self._ended = False
-            self._player.set_state(Gst.State.PLAYING)
+            self._wants_playback = True
+            if not self._buffering:
+                self._player.set_state(Gst.State.PLAYING)
             self._play_btn.set_icon_name("media-playback-pause-symbolic")
             self._start_poll()
 
@@ -487,7 +505,19 @@ class RecordingPlayer(Gtk.Box):
             hexpand=True,
             vexpand=True,
         )
-        window.set_child(picture)
+        overlay = Gtk.Overlay(child=picture)
+        window.set_child(overlay)
+        self._overlay.remove_overlay(self._message_box)
+        overlay.add_overlay(self._message_box)
+        controls = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.END, css_classes=["background"]
+        )
+        self.remove(self._transport)
+        controls.append(self._transport)
+        leave = Gtk.Button(label="Exit fullscreen", halign=Gtk.Align.CENTER)
+        leave.connect("clicked", self._on_fullscreen_clicked)
+        controls.append(leave)
+        overlay.add_overlay(controls)
         window.connect("close-request", self._on_fullscreen_close)
 
         key_controller = Gtk.EventControllerKey.new()
@@ -499,7 +529,11 @@ class RecordingPlayer(Gtk.Box):
         window.fullscreen()
         window.present()
 
-    def _on_fullscreen_close(self, *_):
+    def _on_fullscreen_close(self, window):
+        window.get_child().remove_overlay(self._message_box)
+        self._overlay.add_overlay(self._message_box)
+        self._transport.get_parent().remove(self._transport)
+        self.insert_child_after(self._transport, self.get_first_child())
         self._fullscreen_window = None
         self.set_fullscreened(False)
         return False
@@ -582,6 +616,7 @@ class RecordingPlayer(Gtk.Box):
             return GLib.SOURCE_REMOVE
         self._stop_poll()
         self._ended = True
+        self._buffering = self._wants_playback = False
         self._player.set_state(Gst.State.PAUSED)
         self._display_position(1.0)
         self._update_time_label(self._duration_ns if self._duration_ns > 0 else 0)
@@ -589,6 +624,15 @@ class RecordingPlayer(Gtk.Box):
         if self._on_finished is not None:
             self._on_finished()
         return GLib.SOURCE_REMOVE
+
+    def _on_buffering(self, _bus, message) -> None:
+        if self._player is None or self._loaded_uri is None or self._ended:
+            return
+        buffering = message.parse_buffering() < 100
+        if self._buffering != buffering:
+            self._buffering = buffering
+            if self._wants_playback:
+                self._player.set_state(Gst.State.PAUSED if buffering else Gst.State.PLAYING)
 
     def _on_bus_error(self, bus, msg) -> None:
         if self._loaded_uri is not None and not self._retry_btn.get_visible():
@@ -602,6 +646,9 @@ class RecordingPlayer(Gtk.Box):
         ok, dur = self._player.query_duration(Gst.Format.TIME)
         if ok and 0 < dur < Gst.CLOCK_TIME_NONE:
             self._duration_ns = dur
+            self._scrubber.set_increments(
+                min(1, 5 * Gst.SECOND / dur), min(1, 30 * Gst.SECOND / dur)
+            )
             # Some servers only support sequential reads. playbin can accept
             # a seek on those streams without actually moving the playhead.
             query = Gst.Query.new_seeking(Gst.Format.TIME)

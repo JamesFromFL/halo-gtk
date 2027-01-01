@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
 import threading
 import uuid
 from pathlib import Path
@@ -317,7 +318,12 @@ def _write_json_file(config: dict[str, Any]) -> None:
     payload = _normalise_config(config)
     if "profiles" in config:
         payload["profiles"] = config["profiles"]
-    atomic_write_json(CONFIG_FILE, payload, prefix=".settings-")
+    path = CONFIG_FILE
+    if path.is_symlink():
+        path = path.resolve(strict=True)
+        if not path.is_file() or path.stat().st_uid != os.getuid():
+            raise OSError("The settings link must point to a user-owned regular file")
+    atomic_write_json(path, payload, prefix=".settings-")
 
 
 def _reset_gsettings(settings) -> None:

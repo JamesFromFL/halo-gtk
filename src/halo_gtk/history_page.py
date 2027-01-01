@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
-import re
 import threading
 import weakref
 from dataclasses import dataclass
@@ -234,10 +234,10 @@ class RecordingSelection:
             and self.client.recording_target_current(self.device, self.generation)
         )
 
-    def url(self):
+    def url(self, cancel_event=None):
         if self.device is None or self.event_id is None or not self.current():
             return None
-        return self.client.recording_url(self.device, self.event_id, self.generation)
+        return self.client.recording_url(self.device, self.event_id, self.generation, cancel_event)
 
     def matches(self, event: dict) -> bool:
         return (
@@ -246,6 +246,23 @@ class RecordingSelection:
             and self.local_path == event.get("_local_video_path")
             and self.current()
         )
+
+
+def _save_failure_message(error) -> str:
+    """Give a useful hint without displaying URLs, paths or exception details."""
+    if isinstance(error, TimeoutError):
+        return "Saving timed out. Try again."
+    if isinstance(error, PermissionError):
+        return "Access denied. Check recording and folder permissions."
+    if isinstance(error, FileNotFoundError):
+        return "The clip or destination folder is unavailable."
+    if isinstance(error, OSError) and error.errno in {errno.ENOSPC, errno.EDQUOT}:
+        return "Not enough storage space to save this clip."
+    if isinstance(error, favorites.ArchiveError):
+        return "Check the Favorites archive in Settings."
+    if isinstance(error, DownloadError):
+        return "A complete recording was unavailable. Check Activity and try again."
+    return "Could not save. Try again."
 
 
 def _dismiss_removal(page) -> None:
@@ -307,7 +324,7 @@ def _request_recording(page, selection: RecordingSelection, *, copy: bool) -> No
         deliver(ReadResult(ReadState.READY, Path(selection.local_path)))
         return
     reads = page._copy_reads if copy else page._playback_reads
-    reads.start(lambda _: selection.url(), deliver)
+    reads.start(selection.url, deliver)
 
 
 def _cancel_history_fetch(page) -> None:
@@ -1389,10 +1406,9 @@ class HistoryPage(Gtk.Box):
                 return await favorites.async_add_favorite(
                     event, url, thumbnail_bytes=thumbnail, control=job
                 )
-            dest = media_paths.video_dir(device_names.display_name(device))
-            event_kind = re.sub(r"[^A-Za-z0-9._-]+", "-", str(event.get("kind") or "event"))
-            stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-            name = f"{stamp}_{event_kind.strip('-.') or 'event'}.mp4"
+            camera = device_names.display_name(device)
+            dest = media_paths.video_dir(camera)
+            name = favorites.video_filename(event, download_camera=camera)
             path = await async_download_https(url, dest / name, replace_existing=False, control=job)
             return {"path": path, "open_after": media_paths.should_open_after_save()}
 
@@ -1479,11 +1495,7 @@ class HistoryPage(Gtk.Box):
             elif job.state == "cancelled":
                 window.show_toast("Save cancelled")
             else:
-                message = (
-                    "Saving timed out. Try again."
-                    if isinstance(job.error, TimeoutError)
-                    else "Could not save. Try again."
-                )
+                message = _save_failure_message(job.error)
                 if job.key[0] == "remove-favorite":
                     message = "Could not confirm deletion. Check Favorites."
                 window.show_toast(message)

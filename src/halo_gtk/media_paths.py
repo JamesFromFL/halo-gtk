@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import stat
 import tempfile
+import unicodedata
 from pathlib import Path
 
 import gi
@@ -16,6 +18,7 @@ from gi.repository import Gio, GioUnix  # noqa: E402
 
 from halo_gtk import config as _config  # noqa: E402
 from halo_gtk.atomic_io import install_unique  # noqa: E402
+from halo_gtk.media_staging import clean_folder, clear_staging, mark_staging  # noqa: E402
 
 DEFAULT_SNAPSHOT_DIR = Path.home() / "Pictures" / "halo-gtk"
 DEFAULT_VIDEO_DIR = Path.home() / "Videos" / "halo-gtk"
@@ -57,10 +60,11 @@ def copy_video(source: Path, directory: Path, control) -> Path:
         with (
             source.open("rb") as clip,
             tempfile.NamedTemporaryFile(
-                dir=directory, prefix=".halo-", suffix=".part", delete=False
+                dir=directory, prefix=".halo-gtk-save-", suffix=".part", delete=False
             ) as staged,
         ):
             temporary = Path(staged.name)
+            mark_staging(staged.fileno())
             info = os.fstat(clip.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
                 raise OSError("No saved video to copy")
@@ -73,6 +77,7 @@ def copy_video(source: Path, directory: Path, control) -> Path:
             staged.flush()
             os.fsync(staged.fileno())
         control.begin_commit()
+        clear_staging(temporary)
         return install_unique(temporary, directory / source.name)
     finally:
         if temporary is not None:
@@ -90,12 +95,14 @@ def write_unique_bytes(
     temp = None
     try:
         with tempfile.NamedTemporaryFile(
-            dir=directory, prefix=".halo-", suffix=".part", delete=False
+            dir=directory, prefix=".halo-gtk-save-", suffix=".part", delete=False
         ) as file:
             temp = Path(file.name)
+            mark_staging(file.fileno())
             _write_all(file, payload)
             file.flush()
             os.fsync(file.fileno())
+        clear_staging(temp)
         if publish is None:
             return install_unique(temp, destination)
         installed = None
@@ -136,8 +143,11 @@ def _camera_scoped_path(path: Path, camera_name: str | None, cfg: dict) -> Path:
 
 def _safe_folder_name(name: str) -> str:
     cleaned = re.sub(r"[\\/:\0]+", "-", name.strip())
+    cleaned = "".join(
+        char for char in cleaned if unicodedata.category(char) not in {"Cf", "Cc", "Cs"}
+    )
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
-    return cleaned or "Camera"
+    return cleaned.encode("utf-8")[:200].decode("utf-8", "ignore").rstrip(" .") or "Camera"
 
 
 def _validate_filename_parts(stem: str, suffix: str) -> None:
@@ -149,3 +159,26 @@ def _validate_filename_parts(stem: str, suffix: str) -> None:
 
 def _write_all(handle, payload: bytes) -> None:
     handle.write(payload)
+
+
+def clean_stale_media() -> None:
+    """Sweep only configured save locations and known local archive folders."""
+    from halo_gtk import favorites
+
+    cfg = _config.load()
+    for folder in {
+        _configured_path(cfg.get("snapshot_dir"), DEFAULT_SNAPSHOT_DIR),
+        _configured_path(cfg.get("video_dir"), DEFAULT_VIDEO_DIR),
+    }:
+        if not folder.is_absolute() or folder.is_symlink() or folder.parent == folder:
+            continue
+        clean_folder(folder)
+        if cfg.get("create_camera_subfolders"):
+            with contextlib.suppress(OSError):
+                for child in folder.iterdir():
+                    if child.is_dir():
+                        clean_folder(child)
+    with contextlib.suppress(OSError):
+        for archive in favorites.local_archive_roots():
+            if not os.path.lexists(archive / ".pending-add.json"):
+                clean_folder(archive / "videos")

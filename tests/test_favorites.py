@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import multiprocessing
@@ -10,6 +11,20 @@ from pathlib import Path
 import pytest
 
 from halo_gtk import favorites
+
+
+@pytest.fixture(autouse=True)
+def no_background_scans(monkeypatch):
+    # Cache dispatch is qualified separately in test_favorite_jobs.
+    monkeypatch.setattr(favorites, "request_reconcile", lambda **kwargs: None)
+
+
+def add_favorite(*args, **kwargs):
+    return asyncio.run(favorites.async_add_favorite(*args, **kwargs))
+
+
+def remove_favorite(*args, **kwargs):
+    return asyncio.run(favorites.async_remove_favorite(*args, **kwargs))
 
 
 class _Device:
@@ -45,7 +60,7 @@ def _add_favorite_in_process(root_value: str, event_id: int, simultaneous_reads)
     favorites.FAVORITES_INDEX = root / "index.json"
     original_read_index = favorites._read_index
 
-    def fake_download(_url, destination):
+    async def fake_download(_url, destination, **kwargs):
         Path(destination).write_bytes(b"video")
 
     def synchronized_read_index(root):
@@ -54,9 +69,10 @@ def _add_favorite_in_process(root_value: str, event_id: int, simultaneous_reads)
             simultaneous_reads.wait(timeout=1)
         return data
 
-    favorites.download_https = fake_download
+    favorites.async_download_https = fake_download
+    favorites.request_reconcile = lambda **kwargs: None
     favorites._read_index = synchronized_read_index
-    favorites.add_favorite(
+    add_favorite(
         {**_event(), "id": event_id},
         "https://example.test/video.mp4",
     )
@@ -65,18 +81,18 @@ def _add_favorite_in_process(root_value: str, event_id: int, simultaneous_reads)
 def test_add_favorite_downloads_clip_and_indexes_metadata(monkeypatch, tmp_path):
     _redirect_favorites(monkeypatch, tmp_path)
 
-    def fake_download(_url, destination):
+    async def fake_download(_url, destination, **kwargs):
         Path(destination).write_bytes(b"video")
 
-    monkeypatch.setattr(favorites, "download_https", fake_download)
+    monkeypatch.setattr(favorites, "async_download_https", fake_download)
 
-    entry = favorites.add_favorite(
+    entry = add_favorite(
         _event(),
         "https://example.test/video.mp4",
         thumbnail_bytes=b"png",
     )
 
-    assert favorites.is_favorited(_event()) is True
+    assert favorites.favorite_events()[0]["_favorite_id"] == "101-202"
     assert entry["favorite_id"] == "101-202"
     assert entry["camera_name"] == "Front Yard Floodlight Cam"
     assert entry["event_kind"] == "motion"
@@ -130,9 +146,8 @@ def test_favorite_events_shows_orphaned_clip_as_missing_metadata(monkeypatch, tm
     assert events[0]["_missing_metadata_filename"] == "orphan.mp4"
 
 
-def test_is_favorited_checks_index_not_media_presence(monkeypatch, tmp_path):
+def test_missing_media_hidden_while_id_stays_in_index(monkeypatch, tmp_path):
     root = _redirect_favorites(monkeypatch, tmp_path)
-    favorites._invalidate_favorite_ids_cache()
     root.mkdir(parents=True, exist_ok=True)
     favorites.FAVORITES_INDEX.write_text(
         '{"version": 1, "favorites": [{"favorite_id": "101-202", "video_path": "%s"}]}'
@@ -140,19 +155,18 @@ def test_is_favorited_checks_index_not_media_presence(monkeypatch, tmp_path):
         encoding="utf-8",
     )
 
-    # is_favorited() is the cheap per-row check: it reflects the index, and does
-    # not need media presence.
-    assert favorites.is_favorited(_event()) is True
+    assert not favorites.favorite_events()
+    assert favorites._read_index(root)["favorites"][0]["favorite_id"] == "101-202"
 
 
 def test_remove_favorite_deletes_indexed_files(monkeypatch, tmp_path):
     _redirect_favorites(monkeypatch, tmp_path)
 
-    def fake_download(_url, destination):
+    async def fake_download(_url, destination, **kwargs):
         Path(destination).write_bytes(b"video")
 
-    monkeypatch.setattr(favorites, "download_https", fake_download)
-    entry = favorites.add_favorite(
+    monkeypatch.setattr(favorites, "async_download_https", fake_download)
+    entry = add_favorite(
         _event(),
         "https://example.test/video.mp4",
         thumbnail_bytes=b"png",
@@ -160,7 +174,7 @@ def test_remove_favorite_deletes_indexed_files(monkeypatch, tmp_path):
     video_path = entry["video_path"]
     thumbnail_path = entry["thumbnail_path"]
 
-    assert favorites.remove_favorite("101-202") is True
+    assert remove_favorite("101-202") is True
 
     assert favorites.index_entries() == []
     assert not Path(video_path).exists()
@@ -170,7 +184,7 @@ def test_remove_favorite_deletes_indexed_files(monkeypatch, tmp_path):
 def test_concurrent_favorite_adds_preserve_both_index_entries(monkeypatch, tmp_path):
     _redirect_favorites(monkeypatch, tmp_path)
 
-    def fake_download(_url, destination):
+    async def fake_download(_url, destination, **kwargs):
         Path(destination).write_bytes(b"video")
 
     original_read_index = favorites._read_index
@@ -182,7 +196,7 @@ def test_concurrent_favorite_adds_preserve_both_index_entries(monkeypatch, tmp_p
             simultaneous_reads.wait(timeout=0.2)
         return data
 
-    monkeypatch.setattr(favorites, "download_https", fake_download)
+    monkeypatch.setattr(favorites, "async_download_https", fake_download)
     monkeypatch.setattr(favorites, "_read_index", synchronized_read_index)
     events = [
         {**_event(), "id": 202},
@@ -192,7 +206,7 @@ def test_concurrent_favorite_adds_preserve_both_index_entries(monkeypatch, tmp_p
 
     def add(event):
         try:
-            favorites.add_favorite(event, "https://example.test/video.mp4")
+            add_favorite(event, "https://example.test/video.mp4")
         except Exception as exc:  # noqa: BLE001
             errors.append(exc)
 
@@ -259,7 +273,7 @@ def test_remove_favorite_does_not_delete_paths_outside_managed_roots(monkeypatch
 
     original = favorites.FAVORITES_INDEX.read_bytes()
     with pytest.raises(favorites.ArchiveError):
-        favorites.remove_favorite("corrupt")
+        remove_favorite("corrupt")
     assert outside_video.read_bytes() == b"keep"
     assert outside_thumbnail.read_bytes() == b"keep"
     assert favorites.FAVORITES_INDEX.read_bytes() == original
@@ -273,14 +287,14 @@ def test_malformed_favorites_list_does_not_break_history(monkeypatch, tmp_path, 
 
     with pytest.raises(favorites.ArchiveError):
         favorites.index_entries()
-    assert favorites.is_favorited(_event()) is False
+    assert favorites.cached_is_favorited(_event()) is False
 
 
 def test_favorite_download_does_not_block_index_reads(monkeypatch, tmp_path):
     _redirect_favorites(monkeypatch, tmp_path)
     readers = []
 
-    def fake_download(_url, destination):
+    async def fake_download(_url, destination, **kwargs):
         reader = threading.Thread(target=favorites.index_entries, daemon=True)
         readers.append(reader)
         reader.start()
@@ -288,9 +302,9 @@ def test_favorite_download_does_not_block_index_reads(monkeypatch, tmp_path):
         assert not reader.is_alive(), "Network download must not hold the index lock"
         Path(destination).write_bytes(b"video")
 
-    monkeypatch.setattr(favorites, "download_https", fake_download)
+    monkeypatch.setattr(favorites, "async_download_https", fake_download)
     try:
-        entry = favorites.add_favorite(_event(), "https://example.test/video.mp4")
+        entry = add_favorite(_event(), "https://example.test/video.mp4")
     finally:
         for reader in readers:
             reader.join(timeout=1)
@@ -303,16 +317,14 @@ def test_same_name_cameras_never_overwrite_each_others_favorites(monkeypatch, tm
     _redirect_favorites(monkeypatch, tmp_path)
     event = _event()
     second_device = type("OtherDevice", (), {"id": 102, "name": _Device.name})()
-    monkeypatch.setattr(
-        favorites,
-        "download_https",
-        lambda url, destination: Path(destination).write_bytes(url.encode()),
-    )
 
-    first = favorites.add_favorite(event, "https://example.test/first")
-    second = favorites.add_favorite(
-        {**event, "_device": second_device}, "https://example.test/second"
-    )
+    async def download(url, destination, **kwargs):
+        destination.write_bytes(url.encode())
+
+    monkeypatch.setattr(favorites, "async_download_https", download)
+
+    first = add_favorite(event, "https://example.test/first")
+    second = add_favorite({**event, "_device": second_device}, "https://example.test/second")
 
     assert first["video_path"] != second["video_path"]
     assert Path(first["video_path"]).read_bytes() == b"https://example.test/first"
@@ -322,26 +334,29 @@ def test_same_name_cameras_never_overwrite_each_others_favorites(monkeypatch, tm
 def test_failed_favorite_download_cleans_staging_file(monkeypatch, tmp_path):
     _redirect_favorites(monkeypatch, tmp_path)
 
-    def fail_download(_url, destination):
+    async def fail_download(_url, destination, **kwargs):
         Path(destination).write_bytes(b"partial")
         raise OSError("network failed")
 
-    monkeypatch.setattr(favorites, "download_https", fail_download)
+    monkeypatch.setattr(favorites, "async_download_https", fail_download)
 
     with pytest.raises(OSError, match="network failed"):
-        favorites.add_favorite(_event(), "https://example.test/video.mp4")
+        add_favorite(_event(), "https://example.test/video.mp4")
 
     assert list(favorites.FAVORITE_VIDEOS_DIR.iterdir()) == []
 
 
 def _staged_download(monkeypatch):
-    monkeypatch.setattr(favorites, "download_https", lambda url, path: path.write_bytes(b"clip"))
+    async def download(url, path, **kwargs):
+        path.write_bytes(b"clip")
+
+    monkeypatch.setattr(favorites, "async_download_https", download)
 
 
 def test_index_failure_after_publication_recovers_metadata_on_next_scan(monkeypatch, tmp_path):
     root = _redirect_favorites(monkeypatch, tmp_path)
     _staged_download(monkeypatch)
-    favorites.add_favorite(_event(), "synthetic")
+    add_favorite(_event(), "synthetic")
     with monkeypatch.context() as patch:
 
         def fail(*args):
@@ -349,7 +364,7 @@ def test_index_failure_after_publication_recovers_metadata_on_next_scan(monkeypa
 
         patch.setattr(favorites, "_write_index", fail)
         with pytest.raises(OSError, match="disk full"):
-            favorites.add_favorite({**_event(), "id": 203}, "synthetic", thumbnail_bytes=b"png")
+            add_favorite({**_event(), "id": 203}, "synthetic", thumbnail_bytes=b"png")
         assert (root / ".pending-add.json").is_file()
 
     events = favorites.favorite_events()
@@ -368,7 +383,7 @@ def test_incomplete_thumbnail_never_publishes_clip(monkeypatch, tmp_path):
 
     monkeypatch.setattr(favorites.os, "link", fail)
     with pytest.raises(OSError, match="write failed"):
-        favorites.add_favorite(_event(), "synthetic", thumbnail_bytes=b"png")
+        add_favorite(_event(), "synthetic", thumbnail_bytes=b"png")
     assert favorites.favorite_events() == []
     assert not list((root / "videos").iterdir())
     assert not list((root / "thumbnails").iterdir())
@@ -378,7 +393,7 @@ def test_incomplete_thumbnail_never_publishes_clip(monkeypatch, tmp_path):
 def test_unreadable_index_must_not_be_overwritten(monkeypatch, tmp_path, invalid):
     root = _redirect_favorites(monkeypatch, tmp_path)
     _staged_download(monkeypatch)
-    entry = favorites.add_favorite(_event(), "synthetic")
+    entry = add_favorite(_event(), "synthetic")
     index = root / "index.json"
     if invalid:
         index.write_text("{")
@@ -392,7 +407,7 @@ def test_unreadable_index_must_not_be_overwritten(monkeypatch, tmp_path, invalid
 
     monkeypatch.setattr(Path, "read_text", deny)
     with pytest.raises(OSError):
-        favorites.add_favorite({**_event(), "id": 203}, "synthetic")
+        add_favorite({**_event(), "id": 203}, "synthetic")
     assert index.read_bytes() == original
     assert list((root / "videos").iterdir()) == [Path(entry["video_path"])]
 
@@ -400,7 +415,7 @@ def test_unreadable_index_must_not_be_overwritten(monkeypatch, tmp_path, invalid
 def test_remove_error_is_visible_and_preserves_metadata(monkeypatch, tmp_path):
     _redirect_favorites(monkeypatch, tmp_path)
     _staged_download(monkeypatch)
-    entry = favorites.add_favorite(_event(), "synthetic")
+    entry = add_favorite(_event(), "synthetic")
     unlink = Path.unlink
 
     def fail(path, *args, **kwargs):
@@ -410,7 +425,7 @@ def test_remove_error_is_visible_and_preserves_metadata(monkeypatch, tmp_path):
 
     monkeypatch.setattr(Path, "unlink", fail)
     with pytest.raises(PermissionError):
-        favorites.remove_favorite(_event())
+        remove_favorite(_event())
     assert favorites.index_entries() == [entry]
 
 
@@ -426,30 +441,30 @@ def test_bound_archives_separate_overlapping_ids_and_preserve_unassigned(monkeyp
     _staged_download(monkeypatch)
     client = SimpleNamespace(_history_profile="a" * 32, is_authenticated=True)
     monkeypatch.setattr(ring_client, "get_client", lambda: client)
-    first = favorites.add_favorite(_event(), "synthetic")
+    first = add_favorite(_event(), "synthetic")
     assert len(favorites.favorite_events()) == 1
     local = favorites.favorite_events()[0]
     client._history_profile = "b" * 32
-    assert not favorites.is_favorited(_event())
+    assert not favorites.cached_is_favorited(_event())
     assert favorites.favorite_events() == []
-    second = favorites.add_favorite(_event(), "synthetic")
+    second = add_favorite(_event(), "synthetic")
     with pytest.raises(favorites.ArchiveError):
-        favorites.remove_favorite(local)
+        remove_favorite(local)
     assert first["video_path"] != second["video_path"]
     assert Path(first["video_path"]).is_file() and Path(second["video_path"]).is_file()
     client._history_profile = None
     assert not favorites.archive_available()
     assert favorites.favorite_events() == []
     with pytest.raises(favorites.ArchiveError):
-        favorites.add_favorite(_event(), "synthetic")
+        add_favorite(_event(), "synthetic")
     assert legacy.read_bytes() == b"legacy"
 
 
 def test_interrupted_removal_prunes_only_the_deleted_entry(monkeypatch, tmp_path):
     _redirect_favorites(monkeypatch, tmp_path)
     _staged_download(monkeypatch)
-    favorites.add_favorite(_event(), "synthetic")
-    kept = favorites.add_favorite({**_event(), "id": 203}, "synthetic")
+    add_favorite(_event(), "synthetic")
+    kept = add_favorite({**_event(), "id": 203}, "synthetic")
 
     def interrupt(*args):
         raise OSError("interrupted")
@@ -457,7 +472,7 @@ def test_interrupted_removal_prunes_only_the_deleted_entry(monkeypatch, tmp_path
     with monkeypatch.context() as patch:
         patch.setattr(favorites, "_write_index", interrupt)
         with pytest.raises(OSError, match="interrupted"):
-            favorites.remove_favorite(_event())
+            remove_favorite(_event())
     assert favorites.index_entries() == [kept]
     assert Path(kept["video_path"]).read_bytes() == b"clip"
 
@@ -466,7 +481,7 @@ def test_interrupted_removal_prunes_only_the_deleted_entry(monkeypatch, tmp_path
 def test_moved_archive_uses_local_files_and_migrates_names(monkeypatch, tmp_path, legacy):
     root = _redirect_favorites(monkeypatch, tmp_path)
     _staged_download(monkeypatch)
-    entry = favorites.add_favorite(_event(), "synthetic", thumbnail_bytes=b"png")
+    entry = add_favorite(_event(), "synthetic", thumbnail_bytes=b"png")
     if legacy:
         (root / "index.json").write_text(json.dumps({"version": 1, "favorites": [entry]}))
     moved = tmp_path / "restored" / "favorites"
@@ -476,11 +491,11 @@ def test_moved_archive_uses_local_files_and_migrates_names(monkeypatch, tmp_path
     [event] = favorites.favorite_events()
     assert Path(event["_local_video_path"]).read_bytes() == b"clip"
     assert Path(event["_local_thumbnail_path"]).read_bytes() == b"png"
-    favorites.add_favorite({**_event(), "id": 203}, "synthetic")
+    add_favorite({**_event(), "id": 203}, "synthetic")
     stored = json.loads((moved / "index.json").read_text())
     assert stored["favorites"][0]["video_path"] == Path(entry["video_path"]).name
     assert stored["favorites"][0]["thumbnail_path"] == Path(entry["thumbnail_path"]).name
-    assert favorites.remove_favorite(event)
+    assert remove_favorite(event)
 
 
 @pytest.mark.parametrize(
@@ -493,14 +508,14 @@ def test_migration_rejects_unsafe_media_paths(monkeypatch, tmp_path, value):
         json.dumps({"version": 1, "favorites": [{"favorite_id": "test", "video_path": value}]})
     )
     with pytest.raises(favorites.ArchiveError):
-        favorites.remove_favorite("test")
+        remove_favorite("test")
 
 
 def test_bad_row_isolated_until_explicit_rebuild_with_backup(monkeypatch, tmp_path):
     root = _redirect_favorites(monkeypatch, tmp_path)
     _staged_download(monkeypatch)
-    first = favorites.add_favorite(_event(), "synthetic")
-    second = favorites.add_favorite({**_event(), "id": 203}, "synthetic")
+    first = add_favorite(_event(), "synthetic")
+    second = add_favorite({**_event(), "id": 203}, "synthetic")
     index = root / "index.json"
     data = json.loads(index.read_text())
     data["favorites"][1]["thumbnail_path"] = "../unrelated.png"
@@ -511,7 +526,7 @@ def test_bad_row_isolated_until_explicit_rebuild_with_backup(monkeypatch, tmp_pa
     assert len(favorites.favorite_events()) == 2
     assert favorites.archive_read_failed()
     with pytest.raises(favorites.ArchiveError):
-        favorites.remove_favorite(first["favorite_id"])
+        remove_favorite(first["favorite_id"])
     assert index.read_bytes() == damaged
     assert favorites.rebuild_index(root) == 3
     [backup] = root.glob("index-backup-*.json")
@@ -520,7 +535,7 @@ def test_bad_row_isolated_until_explicit_rebuild_with_backup(monkeypatch, tmp_pa
     assert favorites.index_entries() == [first]
     assert Path(second["video_path"]).read_bytes() == b"clip"
     assert favorites.rebuild_index(root) == 0
-    assert favorites.remove_favorite(first["favorite_id"])
+    assert remove_favorite(first["favorite_id"])
 
 
 def test_rebuild_never_overwrites_unknown_versions_or_another_account(monkeypatch, tmp_path):
@@ -540,13 +555,13 @@ def test_rebuild_never_overwrites_unknown_versions_or_another_account(monkeypatc
 def test_missing_metadata_survives_add_and_remove_of_another_clip(monkeypatch, tmp_path):
     root = _redirect_favorites(monkeypatch, tmp_path)
     _staged_download(monkeypatch)
-    entry = favorites.add_favorite(_event(), "synthetic")
+    entry = add_favorite(_event(), "synthetic")
     path = Path(entry["video_path"])
     path.rename(root / "offline.mp4")
-    second = favorites.add_favorite({**_event(), "id": 203}, "synthetic")
+    second = add_favorite({**_event(), "id": 203}, "synthetic")
     with pytest.raises(favorites.ArchiveError):
-        favorites.add_favorite(_event(), "synthetic")
-    assert favorites.remove_favorite(second["favorite_id"])
+        add_favorite(_event(), "synthetic")
+    assert remove_favorite(second["favorite_id"])
     assert not favorites.favorite_events()
     (root / "offline.mp4").rename(path)
     assert favorites.index_entries() == [entry]

@@ -262,3 +262,23 @@ async def test_switch_while_download_in_progress_never_publishes(monkeypatch, ar
         await favorites.async_add_favorite({"id": 202, "device_id": 101}, "synthetic")
     assert not list(archive.rglob("*.mp4"))
     assert not list(archive.rglob("index.json"))
+
+
+@pytest.mark.asyncio
+async def test_async_edits_trigger_cache_refresh_only_after_publication(archive, monkeypatch):
+    snapshots = []
+
+    async def download(url, path, *, control, publish):
+        assert not publish
+        path.write_bytes(b"video")
+
+    def reconcile(*, force):
+        assert force
+        snapshots.append(favorites.favorite_events())
+
+    monkeypatch.setattr(favorites, "async_download_https", download)
+    monkeypatch.setattr(favorites, "request_reconcile", reconcile)
+    row = await favorites.async_add_favorite({"id": 5, "device_id": 6}, "synthetic")
+    assert await favorites.async_remove_favorite(row["favorite_id"])
+    assert snapshots[0][0]["_favorite_id"] == "6-5" and snapshots[1] == []
+    assert not hasattr(favorites, "add_favorite") and not hasattr(favorites, "remove_favorite")

@@ -362,10 +362,17 @@ need several pages to reach an older match. Local clips offer **Show in Folder**
 and **Copy Local Path**.
 
 Activity provides recording playback with previous/next navigation, scrubbing,
-volume, fullscreen, and screenshots. You can copy an available recording URL,
+volume, fullscreen, and screenshots. Focus the seek bar and press the arrow
+keys to move five seconds at a time. Fullscreen keeps the playback controls
+and retry option available. You can copy an available recording URL,
 download a clip or keep it as a local Favorite. Use the Ring app to delete a
 cloud recording. Changing camera privacy leaves historical recordings and files
 you already saved intact.
+
+New clip names include the camera and local event time when available.
+Halo leaves existing files in place. On startup it checks the current media
+folders for interrupted saves. It can clean up temporary files over a day old
+when file attributes identify Halo as the writer and the process has exited.
 
 Progress appears below the window header. Select **Cancel** to stop an
 active or queued save before Halo finishes writing the file.
@@ -379,7 +386,8 @@ Recording previews use verified HTTPS and a bounded child process for download,
 decode, and conversion. Preview inputs are limited to 8 MiB of recording body
 data and 4 MiB of image data; output is at most 1280×720 PNG. Slow, oversized,
 unsupported, or canceled previews fall back to an available bounded snapshot.
-Full recording saves have a separate 512 MiB limit and one-hour job budget.
+Full recording saves require a public HTTPS destination and have a separate
+512 MiB limit and one-hour job budget.
 Save jobs can continue across navigation and offer cancellation. These process
 limits are not a complete security sandbox.
 
@@ -512,7 +520,10 @@ Halo warns once at startup, including in background mode. Without a known
 copy, only critical alarm alerts remain enabled. Settings writes pause
 to protect the original file. Restore it and select **Retry**, or use **Reset**
 in Settings. Reset keeps a malformed file with an .unreadable suffix and
-restores defaults, including notification preferences.
+restores defaults for all accounts, including notification preferences.
+**Delete All Layouts** applies to the current profile and moves a damaged
+layouts file aside for recovery. Confirming **Log Out** stops streams and
+alerts and clears the saved Ring session. Your local clips remain available.
 
 ### Current camera privacy
 

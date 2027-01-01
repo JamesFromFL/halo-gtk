@@ -124,14 +124,31 @@ def _existing(path):
     return data["layouts"]
 
 
-def save_layouts(layouts: list[dict[str, Any]]) -> None:
-    """Persist custom layouts, discarding malformed records."""
-    path = profile.device_file(LAYOUTS_FILE, writing=True)
+def _validate_existing(path):
     previous = _existing(path)
     if any(not _valid_layout(item) for item in previous) or len(
         {item["id"].strip() for item in previous}
     ) != len(previous):
         raise ValueError("Repair the saved layouts before editing them.")
+
+
+def delete_all_layouts() -> None:
+    """Only an explicit reset can set unreadable data aside."""
+    global _unreadable
+    path = profile.device_file(LAYOUTS_FILE, writing=True)
+    try:
+        _validate_existing(path)
+    except (ValueError, RecursionError):
+        path.rename(path.with_name(f"{path.name}.{uuid.uuid4().hex}.unreadable"))
+    else:
+        save_layouts([])
+    _unreadable = None
+
+
+def save_layouts(layouts: list[dict[str, Any]]) -> None:
+    """Persist custom layouts after validating the existing file."""
+    path = profile.device_file(LAYOUTS_FILE, writing=True)
+    _validate_existing(path)
     normalised = [
         layout for layout in (_normalise_layout(item) for item in layouts) if layout is not None
     ]

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import contextlib
+import ipaddress
 import os
+import socket
 import tempfile
 import time
 from pathlib import Path
@@ -11,14 +12,12 @@ from typing import Protocol
 from urllib.parse import urljoin, urlsplit
 
 import aiohttp
-import requests
 from yarl import URL
 
 from halo_gtk.atomic_io import install_unique
+from halo_gtk.media_staging import clear_staging, mark_staging
 from halo_gtk.recording_validation import valid_recording
 
-DOWNLOAD_TIMEOUT = (10, 30)
-DOWNLOAD_CHUNK_BYTES = 1024 * 1024
 MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
 MAX_REDIRECTS = 5
 _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
@@ -65,6 +64,8 @@ async def async_download_https(
             timeout=timeout,
             cookie_jar=aiohttp.DummyCookieJar(),
             auto_decompress=False,
+            headers={"Accept-Encoding": "identity"},
+            connector=aiohttp.TCPConnector(socket_factory=_public_socket),
             trust_env=False,
         ) as session:
             for _ in range(MAX_REDIRECTS + 1):
@@ -93,11 +94,12 @@ async def async_download_https(
                     with tempfile.NamedTemporaryFile(
                         "wb",
                         dir=destination.parent,
-                        prefix=f".{destination.stem}-",
+                        prefix=".halo-gtk-save-",
                         suffix=".part",
                         delete=False,
                     ) as file:
                         temporary = Path(file.name)
+                        mark_staging(file.fileno())
                         downloaded = 0
                         async for chunk in response.content.iter_chunked(64 * 1024):
                             if control is not None:
@@ -124,6 +126,8 @@ async def async_download_https(
                 control.begin_commit()
             else:
                 control.checkpoint()
+        if publish:
+            clear_staging(temporary)
         if replace_existing:
             os.replace(temporary, destination)
             installed = destination
@@ -136,47 +140,6 @@ async def async_download_https(
             temporary.unlink(missing_ok=True)
 
 
-def download_https(
-    url: str,
-    destination: Path,
-    *,
-    max_bytes: int = MAX_DOWNLOAD_BYTES,
-    replace_existing: bool = True,
-) -> Path:
-    """Stream an HTTPS URL to *destination* with bounded, atomic file behavior."""
-    current_url = _validated_https_url(url)
-    destination = Path(destination)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-
-    for _redirect_count in range(MAX_REDIRECTS + 1):
-        with requests.get(
-            current_url,
-            stream=True,
-            timeout=DOWNLOAD_TIMEOUT,
-            allow_redirects=False,
-        ) as response:
-            status_code = int(getattr(response, "status_code", 200))
-            if status_code in _REDIRECT_STATUSES:
-                location = response.headers.get("Location")
-                if not location:
-                    raise DownloadError("Recording redirect did not include a destination")
-                current_url = _validated_https_url(urljoin(current_url, location))
-                continue
-
-            response.raise_for_status()
-            _require_complete(status_code, response.headers)
-            _validated_https_url(getattr(response, "url", current_url))
-            _validate_declared_size(response.headers.get("Content-Length"), max_bytes)
-            return _write_response_atomically(
-                response,
-                destination,
-                max_bytes,
-                replace_existing=replace_existing,
-            )
-
-    raise DownloadError("Recording download exceeded the redirect limit")
-
-
 def _require_complete(status, headers):
     if status != 200 or "Content-Range" in headers:
         raise DownloadError("A complete recording is required")
@@ -187,6 +150,19 @@ def _require_complete(status, headers):
 def _check_media(path: Path) -> None:
     if not valid_recording(path):
         raise DownloadError("The downloaded file is incomplete or is not a video recording")
+
+
+def _require_public(address):
+    address = getattr(address, "ipv4_mapped", None) or address
+    if not address.is_global or address.is_multicast:
+        raise DownloadError("Recording downloads require a public address")
+
+
+def _public_socket(address_info):
+    """Check the actual destination after DNS resolution, on every connection."""
+    family, kind, proto, _, address = address_info
+    _require_public(ipaddress.ip_address(address[0]))
+    return socket.socket(family, kind, proto)
 
 
 def _validated_https_url(url: str) -> str:
@@ -206,6 +182,12 @@ def _validated_https_url(url: str) -> str:
         or any(ord(character) <= 32 or ord(character) == 127 for character in value)
     ):
         raise DownloadError("Recording downloads require an HTTPS URL with a host")
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        pass  # Hostnames are checked by the connector after resolution.
+    else:
+        _require_public(literal)
     return value
 
 
@@ -218,48 +200,3 @@ def _validate_declared_size(value: str | None, max_bytes: int) -> None:
         return
     if declared_size > max_bytes:
         raise DownloadError("Recording exceeds the download size limit")
-
-
-def _write_response_atomically(
-    response,
-    destination: Path,
-    max_bytes: int,
-    *,
-    replace_existing: bool,
-) -> Path:
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            "wb",
-            dir=destination.parent,
-            prefix=f".{destination.stem}-",
-            suffix=".part",
-            delete=False,
-        ) as tmp:
-            tmp_path = Path(tmp.name)
-            downloaded = 0
-            for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_BYTES):
-                if not chunk:
-                    continue
-                downloaded += len(chunk)
-                if downloaded > max_bytes:
-                    raise DownloadError("Recording exceeds the download size limit")
-                tmp.write(chunk)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        total = response.headers.get("Content-Length")
-        if total is not None and str(downloaded) != total:
-            raise DownloadError("Recording download did not match its declared size")
-        _check_media(tmp_path)
-        if replace_existing:
-            os.replace(tmp_path, destination)
-            installed_path = destination
-        else:
-            installed_path = install_unique(tmp_path, destination)
-        tmp_path = None
-        return installed_path
-    except BaseException:
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                tmp_path.unlink()
-        raise

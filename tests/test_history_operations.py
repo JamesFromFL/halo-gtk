@@ -262,7 +262,8 @@ def test_rapid_play_and_copy_coalesce_without_late_clipboard_writes(monkeypatch,
     workers, ui = recording_steps
     fetched = []
 
-    def lookup(device, event_id, generation):
+    def lookup(device, event_id, generation, cancel):
+        assert not cancel.is_set()
         fetched.append(event_id)
         return f"clip-{event_id}"
 

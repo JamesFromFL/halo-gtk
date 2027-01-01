@@ -738,6 +738,13 @@ class RingWindow(Adw.ApplicationWindow):
         remove_connection_state_callback(self._on_listener_state)
         Adw.ApplicationWindow.do_unroot(self)
 
+    def refresh_camera_settings(self) -> None:
+        if self._active_page_name in {"dashboard", "cameras"}:
+            self.refresh()
+        else:
+            self._sync_appearance()
+        self.enforce_live_monitoring_limits()
+
     def enforce_live_monitoring_limits(self) -> None:
         self._cameras_page.enforce_live_monitoring_limits()
 

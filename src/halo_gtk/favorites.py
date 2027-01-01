@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import fcntl
 import json
 import os
@@ -21,7 +22,8 @@ from typing import Any
 
 from halo_gtk import device_names, storage_paths
 from halo_gtk.atomic_io import atomic_write_json
-from halo_gtk.http_download import async_download_https, download_https
+from halo_gtk.http_download import async_download_https
+from halo_gtk.media_staging import clear_staging, mark_staging
 from halo_gtk.secret_store import valid_history_profile
 
 DATA_DIR = storage_paths.data_dir()
@@ -30,12 +32,6 @@ FAVORITE_VIDEOS_DIR = FAVORITES_DIR / "videos"
 FAVORITE_THUMBNAILS_DIR = FAVORITES_DIR / "thumbnails"
 FAVORITES_INDEX = FAVORITES_DIR / "index.json"
 
-# Cache the set of favorited ids (keyed by index mtime) for the cheap per-row
-# is_favorited() check while building history lists. No media presence check here.
-# Invalidated whenever the index is rewritten.
-_ids_lock = threading.Lock()
-_cached_ids: set[str] | None = None
-_cached_ids_key: tuple[str, float | None] | None = None
 _index_lock = threading.RLock()
 _async_locks = weakref.WeakKeyDictionary()
 _async_locks_guard = threading.Lock()
@@ -235,41 +231,6 @@ def favorite_id_for_event(event: dict[str, Any]) -> str | None:
     return f"{device_id}-{event_id}"
 
 
-def is_favorited(event: dict[str, Any]) -> bool:
-    """Return whether *event* has a local favorite archive (cheap index check)."""
-    favorite_id = favorite_id_for_event(event)
-    if favorite_id is None:
-        return False
-    return favorite_id in _favorited_ids()
-
-
-def _favorited_ids() -> set[str]:
-    """Cache indexed IDs per profile without pruning missing media."""
-    global _cached_ids, _cached_ids_key
-    root = archive_directory()
-    if root is None:
-        return set()
-    index = root / "index.json"
-    try:
-        key = (str(index), index.stat().st_mtime_ns)
-        with _ids_lock:
-            if _cached_ids is not None and _cached_ids_key == key:
-                return set(_cached_ids)
-            ids = {entry["favorite_id"] for entry in _read_index(root)["favorites"]}
-            _cached_ids = ids
-            _cached_ids_key = key
-            return set(ids)
-    except OSError:
-        return set()
-
-
-def _invalidate_favorite_ids_cache() -> None:
-    global _cached_ids, _cached_ids_key
-    with _ids_lock:
-        _cached_ids = None
-        _cached_ids_key = None
-
-
 def index_entries() -> list[dict[str, Any]]:
     """List playable entries without dropping records for unavailable media."""
     root = archive_directory()
@@ -323,24 +284,6 @@ def favorite_events() -> list[dict[str, Any]]:
         return sorted(indexed + orphaned, key=_event_sort_key, reverse=True)
 
 
-def add_favorite(
-    event: dict[str, Any],
-    recording_url: str,
-    *,
-    thumbnail_bytes: bytes | None = None,
-) -> dict[str, Any]:
-    """Download *recording_url* into the local archive and index it."""
-    root = _require_archive()
-    staging_path = _new_staging_path(root, event)
-    try:
-        download_https(recording_url, staging_path)
-        with _index_transaction(root):
-            _check_owner(root)
-            return _write_favorite_locked(root, event, staging_path, thumbnail_bytes)
-    finally:
-        staging_path.unlink(missing_ok=True)
-
-
 async def async_add_favorite(event, recording_url, *, thumbnail_bytes=None, control=None):
     """App-owned archive save with cancellable transport and a final index fence."""
     root = _require_archive()
@@ -371,6 +314,7 @@ def _stage_clip(root: Path) -> Path:
     with tempfile.NamedTemporaryFile(
         dir=root / "videos", prefix=".download-", suffix=".part", delete=False
     ) as temporary:
+        mark_staging(temporary.fileno())
         return Path(temporary.name)
 
 
@@ -383,7 +327,7 @@ def _write_favorite_locked(root, event, staging_path, thumbnail_bytes):
             if not _file_present(Path(item["video_path"])):
                 raise ArchiveError("The archived clip is unavailable")
             return item
-    video_path = root / "videos" / _video_filename(event)
+    video_path = root / "videos" / video_filename(event)
     thumb = root / "thumbnails" / f"{video_path.stem}.png" if thumbnail_bytes else None
     if _file_present(video_path) or (thumb and _file_present(thumb)):
         raise FileExistsError("An archive file already exists at this location")
@@ -415,11 +359,32 @@ def _publish_clip(root, staging_path, entries, entry, thumbnail):
                     shutil.copyfileobj(source, out)
             else:
                 out.write(thumbnail)
-    os.link(staging_path, video_path)
+    _publish_video(staging_path, video_path)
     staging_path.unlink()
     _write_index(root, [*entries, entry])
     journal.unlink()
     return entry
+
+
+def _publish_video(staged: Path, video: Path) -> None:
+    clear_staging(staged)
+    try:
+        os.link(staged, video)
+        return
+    except OSError as exc:
+        if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOSYS):
+            raise
+    # FAT and some network shares have no hard links. Keep exclusive creation.
+    with staged.open("rb") as source:
+        fd = os.open(video, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as output:
+                shutil.copyfileobj(source, output)
+                output.flush()
+                os.fsync(output.fileno())
+        except BaseException:
+            video.unlink(missing_ok=True)
+            raise
 
 
 def _recover_add(root: Path, entries: list[dict]) -> None:
@@ -462,14 +427,6 @@ def _removal_id(event_or_id):
     return (event_or_id if isinstance(event_or_id, str) else event_or_id.get("_favorite_id")) or (
         favorite_id_for_event(event_or_id) if isinstance(event_or_id, dict) else None
     )
-
-
-def remove_favorite(event_or_id: dict[str, Any] | str) -> bool:
-    """Remove a favorite from the index and delete its archived files."""
-    root = _require_archive()
-    with _index_transaction(root):
-        _check_owner(root)
-        return _remove_favorite_locked(root, event_or_id)
 
 
 async def async_remove_favorite(event_or_id, *, control=None):
@@ -698,7 +655,6 @@ def rebuild_index(root: Path) -> int:
 def _write_index(root: Path, entries: list[dict[str, Any]]) -> None:
     payload = {"version": 2, "favorites": [_portable_entry(row) for row in entries]}
     atomic_write_json(root / "index.json", payload, prefix=".index-")
-    _invalidate_favorite_ids_cache()
 
 
 def _entry_to_event(entry: dict[str, Any]) -> dict[str, Any]:
@@ -741,6 +697,9 @@ def _event_sort_key(event: dict[str, Any]) -> datetime:
 
 def _event_created_at(event: dict[str, Any]) -> datetime:
     created_at = event.get("created_at")
+    if isinstance(created_at, str):
+        with contextlib.suppress(ValueError):
+            created_at = datetime.fromisoformat(created_at)
     if isinstance(created_at, datetime):
         return created_at if created_at.tzinfo else created_at.replace(tzinfo=UTC)
     return datetime.now(tz=UTC)
@@ -773,12 +732,14 @@ def _event_camera_name(event: dict[str, Any]) -> str:
     )
 
 
-def _video_filename(event: dict[str, Any]) -> str:
-    created = _event_created_at(event).strftime("%Y-%m-%d_%H-%M-%S")
-    camera = _safe_filename(_event_camera_name(event))
-    kind = _safe_filename(str(event.get("kind") or "event"))
-    event_id = _safe_filename(str(event.get("id") or "unknown"))
-    device_id = _safe_filename(str(_event_device_id(event)))
+def video_filename(event: dict[str, Any], *, download_camera: str | None = None) -> str:
+    created = _event_created_at(event).astimezone().strftime("%Y-%m-%d_%H-%M-%S")
+    camera = _safe_filename(download_camera or _event_camera_name(event))[:110]
+    kind = _safe_filename(str(event.get("kind") or "event"))[:32]
+    if download_camera is not None:
+        return f"{created}_{camera}_{kind}.mp4"
+    event_id = _safe_filename(str(event.get("id") or "unknown"))[:32]
+    device_id = _safe_filename(str(_event_device_id(event)))[:32]
     return f"{created}_{device_id}_{camera}_{kind}_{event_id}.mp4"
 
 
@@ -811,16 +772,20 @@ def local_clip(path: Path) -> Path:
     return path
 
 
-def local_clips() -> list[tuple[str, Path]]:
-    """Only for the local picker. Never merge these rows into Activity."""
+def local_archive_roots() -> list[Path]:
     if not _local_root(FAVORITES_DIR):
-        raise ArchiveError("Invalid Favorites directory")
+        return []
     profiles = FAVORITES_DIR / "profiles"
     roots = [FAVORITES_DIR]
     if not profiles.is_symlink() and profiles.is_dir():
-        roots.extend(sorted(profiles.iterdir()))
+        roots.extend(path for path in sorted(profiles.iterdir()) if _local_root(path))
+    return roots
+
+
+def local_clips() -> list[tuple[str, Path]]:
+    """Only for the local picker. Never merge these rows into Activity."""
     clips = []
-    for root in roots:
+    for root in local_archive_roots():
         videos = root / "videos"
         if not _local_root(root) or videos.is_symlink() or not videos.is_dir():
             continue
@@ -868,6 +833,6 @@ def copy_local_clip(path: Path, target: Path) -> None:
                 entry = dict(row, video_path=str(video), thumbnail_path=str(image) if image else "")
                 _publish_clip(target, staged, entries, entry, thumb)
             else:
-                os.link(staged, video)
+                _publish_video(staged, video)
     finally:
         staged.unlink(missing_ok=True)

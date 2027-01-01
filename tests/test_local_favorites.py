@@ -1,5 +1,6 @@
 """Explicit local archive access stays separate from account-bound Activity."""
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -12,8 +13,17 @@ def archives(monkeypatch, tmp_path):
     client = SimpleNamespace(is_authenticated=True, _history_profile="a" * 32)
     monkeypatch.setattr(ring_client, "get_client", lambda: client)
     monkeypatch.setattr(favorites, "FAVORITES_DIR", tmp_path / "favorites")
-    monkeypatch.setattr(favorites, "download_https", lambda _, path: path.write_bytes(b"clip"))
-    favorites.add_favorite({"id": 5, "device_id": 3}, "synthetic", thumbnail_bytes=b"image")
+
+    async def download(_, path, **kwargs):
+        path.write_bytes(b"clip")
+
+    monkeypatch.setattr(favorites, "async_download_https", download)
+    monkeypatch.setattr(favorites, "request_reconcile", lambda **kwargs: None)
+    asyncio.run(
+        favorites.async_add_favorite(
+            {"id": 5, "device_id": 3}, "synthetic", thumbnail_bytes=b"image"
+        )
+    )
     original = favorites.archive_directory()
     client.is_authenticated = False
     return client, original
@@ -35,7 +45,7 @@ def test_local_picker_can_open_signed_out_but_never_auto_binds(archives):
     assert (target / "thumbnails" / (clip.stem + ".png")).read_bytes() == b"image"
     with pytest.raises(FileExistsError):
         favorites.copy_local_clip(clip, target)
-    assert favorites.remove_favorite("3-5")
+    assert asyncio.run(favorites.async_remove_favorite("3-5"))
     assert clip.read_bytes() == b"clip"
     assert source != target
 

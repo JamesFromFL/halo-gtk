@@ -992,7 +992,7 @@ class SettingsPage(Gtk.Box):
         if autostart.is_supported() and autostart.is_enabled():
             if not self._save_autostart_config(cfg, previous):
                 return
-        elif not self._save_config(cfg):
+        elif not self._save_config(cfg, "background_service", "autostart_background"):
             return
         self.refresh()
         self._apply_app_settings()
@@ -1037,7 +1037,7 @@ class SettingsPage(Gtk.Box):
             return
         cfg = _config.load()
         cfg["show_tray_icon"] = switch.get_active()
-        if not self._save_config(cfg):
+        if not self._save_config(cfg, "show_tray_icon"):
             return
         self._apply_app_settings()
 
@@ -1046,15 +1046,15 @@ class SettingsPage(Gtk.Box):
             return
         cfg = _config.load()
         cfg["camera_grid_density_preset"] = "dense" if combo.get_selected() == 1 else "balanced"
-        if not self._save_config(cfg):
+        if not self._save_config(cfg, "camera_grid_density_preset"):
             return
-        self._refresh_main_window()
+        self._refresh_main_window(preferences=True)
 
     def _on_live_monitoring_allow_six_toggled(self, switch: Gtk.Switch, _pspec) -> None:
         if self._refreshing:
             return
         if self._save_bool_setting("live_monitoring_allow_six_streams", switch):
-            self._refresh_main_window()
+            self._refresh_main_window(preferences=True)
 
     def _on_notifications_toggled(self, switch: Gtk.Switch, _pspec) -> None:
         if self._save_bool_setting("show_notifications", switch):
@@ -1065,7 +1065,7 @@ class SettingsPage(Gtk.Box):
             return
         cfg = _config.load()
         cfg["custom_notification_messages"] = switch.get_active()
-        if not self._save_config(cfg):
+        if not self._save_config(cfg, "custom_notification_messages"):
             return
         self.refresh()
 
@@ -1133,7 +1133,7 @@ class SettingsPage(Gtk.Box):
             return False
         cfg = _config.load()
         cfg[config_key] = switch.get_active()
-        saved = self._save_config(cfg)
+        saved = self._save_config(cfg, config_key)
         if saved and config_key in {
             "show_notifications",
             "notify_doorbell",
@@ -1144,10 +1144,13 @@ class SettingsPage(Gtk.Box):
             notifications.apply_camera_notification_preferences(cfg)
         return saved
 
-    def _save_config(self, cfg: dict) -> bool:
-        """Persist before applying side effects; restore controls on failure."""
+    def _save_config(self, cfg: dict, *keys: str) -> bool:
+        """Merge only this edit so a concurrent background save survives."""
+        changes = {key: cfg[key] for key in keys}
+        if "_profile" in cfg:
+            changes["_profile"] = cfg["_profile"]
         return save_preferences(
-            lambda: _config.save(cfg), self._show_save_error, restore=self.refresh
+            lambda: _config.update(changes), self._show_save_error, restore=self.refresh
         )
 
     def _show_save_error(self, message: str) -> None:
@@ -1166,7 +1169,7 @@ class SettingsPage(Gtk.Box):
                 else "Could not update login startup. Check folder permissions and try again."
             )
             return False
-        if self._save_config(cfg):
+        if self._save_config(cfg, *(key for key in cfg if cfg[key] != previous.get(key))):
             return True
         try:
             autostart.set_enabled(enabled_before, background=previous["autostart_background"])
@@ -1218,7 +1221,7 @@ class SettingsPage(Gtk.Box):
             if path:
                 cfg = _config.load()
                 cfg[config_key] = path
-                if self._save_config(cfg):
+                if self._save_config(cfg, config_key):
                     self.refresh()
 
     def _on_camera_subfolders_toggled(self, switch: Gtk.Switch, _pspec) -> None:
@@ -1226,14 +1229,14 @@ class SettingsPage(Gtk.Box):
             return
         cfg = _config.load()
         cfg["create_camera_subfolders"] = switch.get_active()
-        self._save_config(cfg)
+        self._save_config(cfg, "create_camera_subfolders")
 
     def _on_open_folder_after_save_toggled(self, switch: Gtk.Switch, _pspec) -> None:
         if self._refreshing:
             return
         cfg = _config.load()
         cfg["open_folder_after_save"] = switch.get_active()
-        self._save_config(cfg)
+        self._save_config(cfg, "open_folder_after_save")
 
     def _on_local_favorites_clicked(self, *_args) -> None:
         from halo_gtk.local_favorites import LocalFavoritesDialog
@@ -1290,13 +1293,16 @@ class SettingsPage(Gtk.Box):
         cfg["video_dir"] = str(media_paths.DEFAULT_VIDEO_DIR)
         cfg["create_camera_subfolders"] = False
         cfg["open_folder_after_save"] = False
-        if self._save_config(cfg):
+        if self._save_config(
+            cfg, "snapshot_dir", "video_dir", "create_camera_subfolders", "open_folder_after_save"
+        ):
             self.refresh()
 
     def _on_delete_live_monitoring_layouts_clicked(self, *_args) -> None:
         dialog = Adw.AlertDialog(
             heading="Delete all saved Live View layouts?",
-            body="This removes every saved custom camera layout.",
+            body="This removes the current profile’s custom camera layouts. "
+            "An unreadable layout file will be moved aside for recovery.",
         )
         dialog.add_response("cancel", "No")
         dialog.add_response("delete", "Yes")
@@ -1310,13 +1316,13 @@ class SettingsPage(Gtk.Box):
         if response != "delete" or owner is not get_client():
             return
         if not save_preferences(
-            lambda: live_layouts.save_layouts([]),
+            live_layouts.delete_all_layouts,
             self._set_live_monitoring_message,
             subject="camera layouts",
         ):
             return
         self._set_live_monitoring_message("Deleted all saved custom layouts.")
-        self._refresh_main_window()
+        self._refresh_main_window(preferences=True)
 
     def _set_live_monitoring_message(self, message: str) -> None:
         self._live_monitoring_message_row.set_subtitle(GLib.markup_escape_text(message))
@@ -1451,8 +1457,8 @@ class SettingsPage(Gtk.Box):
         dialog = Adw.AlertDialog(
             heading="Reset settings?",
             body=(
-                "This restores Halo settings to defaults. Your saved Ring session and saved"
-                " media files are not removed."
+                "This restores defaults for all accounts on this desktop, including camera "
+                "selections and notification rules. Saved Ring sessions and media stay in place."
             ),
         )
         dialog.add_response("cancel", "Cancel")
@@ -1491,7 +1497,7 @@ class SettingsPage(Gtk.Box):
 
         self.refresh()
         self._apply_app_settings()
-        self._refresh_main_window()
+        self._refresh_main_window(preferences=True)
         self._set_advanced_message(
             "Settings reset, but login startup could not be disabled. Check its permissions."
             if startup_error
@@ -1598,6 +1604,21 @@ class SettingsPage(Gtk.Box):
             self._set_account_message(f"Could not open browser: {exc}")
 
     def _on_logout_clicked(self, *_args) -> None:
+        dialog = Adw.AlertDialog(
+            heading="Log out of Ring?",
+            body="Halo will stop live streams and alerts and clear the saved Ring session. "
+            "Local Favorites and settings stay on this desktop.",
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("logout", "Log Out")
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog.connect("response", self._on_logout_confirmed, get_client())
+        dialog.present(self)
+
+    def _on_logout_confirmed(self, _dialog, response, owner) -> None:
+        if response != "logout" or owner is not get_client():
+            return
         # logout_client() tears down the asyncio loop + FCM listener and can block
         # for several seconds; run it off the GTK main thread so the UI never freezes.
         self._set_account_buttons_sensitive(False)
@@ -1607,15 +1628,15 @@ class SettingsPage(Gtk.Box):
             return
         self._set_account_message("Logging out of Ring...")
         self._stop_main_window_runtime_streams()
-        threading.Thread(target=self._logout_worker, daemon=True).start()
+        threading.Thread(target=self._logout_worker, args=(False, owner), daemon=True).start()
 
-    def _logout_worker(self, retry_cleanup: bool = False) -> None:
+    def _logout_worker(self, retry_cleanup: bool = False, owner=None) -> None:
         error: str | None = None
         try:
             if retry_cleanup:
                 retry_credential_cleanup()
             else:
-                logout_client()
+                logout_client(expected_client=owner)
         except Exception as exc:
             _log.warning("Failed to log out of Ring: %s", exc)
             error = "Check that your secret service is available, then try again."
@@ -1645,12 +1666,16 @@ class SettingsPage(Gtk.Box):
         self._account_message_row.set_subtitle(GLib.markup_escape_text(message))
         self._account_message_row.set_visible(True)
 
-    def _refresh_main_window(self) -> None:
+    def _refresh_main_window(self, *, preferences=False) -> None:
         app = Gtk.Application.get_default()
         if app is None:
             return
         for win in app.get_windows():
             if win is self.get_root():
+                continue
+            if preferences:
+                if hasattr(win, "refresh_camera_settings"):
+                    win.refresh_camera_settings()
                 continue
             if hasattr(win, "refresh"):
                 win.refresh()

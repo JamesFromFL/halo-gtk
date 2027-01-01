@@ -296,13 +296,19 @@ def test_native_recording_seeks_change_frames_and_do_not_leak_to_next_clip(tmp_p
 
         view._on_fullscreen_clicked()
         _wait_until(lambda: view._fullscreen_window.get_mapped())
-        picture = view._fullscreen_window.get_child()
+        assert bar.get_root() is view._fullscreen_window
+        assert view._play_btn.get_root() is view._fullscreen_window
+        assert view._placeholder.get_root() is view._fullscreen_window
+        assert view._retry_btn.get_root() is view._fullscreen_window
+        picture = view._fullscreen_window.get_child().get_child()
         _wait_until(lambda: picture.get_width() > 0 and _displayed_pixel(picture)[2] > 150)
         bar.set_value(0.15)
         _wait_until(lambda: _displayed_pixel(picture)[0] > 150)
         assert abs(view._get_position_ns() - 300_000_000) < 50_000_000
         view._on_fullscreen_clicked()
         _wait_until(lambda: view._fullscreen_window is None)
+        assert bar.get_root() is window
+        assert view._placeholder.get_root() is window
         view._on_play_pause()
         bar.set_value(0.6)
         _wait_until(lambda: view._get_position_ns() > 1_200_000_000)

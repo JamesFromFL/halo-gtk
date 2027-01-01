@@ -72,6 +72,9 @@ class RingApplication(Adw.Application):
     def do_startup(self) -> None:
         Adw.Application.do_startup(self)
         from halo_gtk.local_alarm_history import prune_expired_profiles
+        from halo_gtk.media_paths import clean_stale_media
+
+        threading.Thread(target=clean_stale_media, daemon=True, name="media-cleanup").start()
 
         threading.Thread(target=prune_expired_profiles, daemon=True, name="history-expiry").start()
         # Initialise GStreamer for live camera feed playback.
