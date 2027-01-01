@@ -866,3 +866,59 @@ def test_legacy_interrupted_uninstall_preserves_unmarked_remnants(
         assert directory.exists()
         assert manager.status()["current"] is None
     assert "Keeping unmarked release" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("phase", ["current", "committed"])
+def test_launcher_recovers_update_before_acquiring_release_lease(
+    manager, repository, monkeypatch, tmp_path, phase
+):
+    old, new = two_releases(manager, repository)
+
+    class Interrupted(BaseException):
+        pass
+
+    def fail(point):
+        if point == phase:
+            raise Interrupted()
+
+    monkeypatch.setattr(manager, "checkpoint", fail)
+    with pytest.raises(Interrupted):
+        activate(manager, new)
+    result = tmp_path / "launch.json"
+    env = {
+        **os.environ,
+        "HOME": str(manager.home),
+        "XDG_CONFIG_HOME": str(manager.home / ".config"),
+        "HALO_TEST_RESULT": str(result),
+    }
+    with manager.lock(staging=True), pytest.raises(managed.Busy):
+        manager.launch([])
+    assert manager.journal.exists()
+    subprocess.run([manager.assets["launcher"]], env=env, check=True, timeout=10)
+    expected = new if phase == "committed" else old
+    assert not manager.journal.exists()
+    assert manager.pointer("current") == expected
+    assert json.loads(result.read_text())["schema"] == str(
+        manager.release(expected) / "assets/schemas"
+    )
+
+
+def test_desktop_launch_failure_gets_a_private_bounded_notice(manager, monkeypatch):
+    managed.json_write(manager.journal, {"unexpected": "sensitive"})
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--root", str(manager.root), "launch"])
+    monkeypatch.setenv("DISPLAY", ":99")
+    calls = []
+
+    def notify(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        raise OSError("no notification service")
+
+    monkeypatch.setattr(subprocess, "run", notify)
+    with pytest.raises(SystemExit) as exc:
+        managed.main()
+    assert exc.value.code == 1 and manager.journal.exists()
+    assert calls and "notify-send" in calls[0][0][0]
+    for cmd, options in calls:
+        assert "Halo" in " ".join(cmd) and "status" in " ".join(cmd)
+        assert "sensitive" not in str(cmd) and str(manager.root) not in str(cmd)
+        assert 0 < options["timeout"] <= 15

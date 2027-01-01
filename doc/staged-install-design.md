@@ -126,8 +126,11 @@ transaction. An uncommitted transaction restores its prior state; a committed
 transaction retains the new release. Recovery is idempotent. A partial uninstall
 keeps its journal until owned-release cleanup finishes. If a desktop file was
 changed outside the transaction, recovery stops without overwriting that change.
-Malformed journals also fail closed. The launcher refuses an unresolved journal
-and explains how to run recovery.
+Malformed journals also fail closed. When a journal remains, the managed launcher
+takes the installer locks and attempts the same recovery before starting Halo.
+If launch still fails, the launcher reports details in the terminal and tries
+to show a desktop notice via notify-send or Zenity. Run
+`python3 scripts/managed_install.py status` in a Halo checkout for details.
 
 Atomic replacement and fsync are used for publication, but this is not a claim of
 power-loss durability across every filesystem. Process interruption at each

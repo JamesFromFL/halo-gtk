@@ -1063,11 +1063,21 @@ class Manager:
         # The journal remains until deletion succeeds; interrupted cleanup retries.
         self.recover()
 
+    @contextlib.contextmanager
+    def _launch_lock(self):
+        # Healthy launches can run concurrently with staging. Never upgrade
+        # a shared lock in place or reverse the installer's lock order.
+        with self.lock(shared=True):
+            if not self.journal.exists():
+                yield
+                return
+        with self.lock(staging=True), self.lock():
+            self.recover()
+            yield
+
     def launch(self, arguments: list[str]) -> None:
         # The installer lock closes the pointer-read/lease-acquire race.
-        with self.lock(shared=True):
-            if self.journal.exists():
-                raise InstallError("Interrupted installation; run managed status to recover first")
+        with self._launch_lock():
             name = self.pointer("current")
             if name is None:
                 raise InstallError("No managed release is active")
@@ -1085,6 +1095,26 @@ class Manager:
             os.execve(python, [python, "-I", "-m", "halo_gtk", *arguments], env)
         finally:
             lease.__exit__(None, None, None)
+
+
+def _show_launch_error() -> None:
+    """Keep path and exception details out of desktop notifications."""
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return
+    title = "Halo could not start"
+    message = (
+        "Retry after updates finish. For details run python3 scripts/managed_install.py "
+        "status from your Halo checkout."
+    )
+    for command, timeout in (
+        (["notify-send", title, message], 3),
+        (["zenity", "--error", "--title", title, "--text", message, "--timeout=10"], 12),
+    ):
+        try:
+            subprocess.run(command, check=True, timeout=timeout, capture_output=True)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        break
 
 
 def main():
@@ -1152,6 +1182,8 @@ def main():
                     manager.uninstall()
                     print("Managed releases removed; settings, media and credentials preserved.")
     except (InstallError, OSError, subprocess.TimeoutExpired) as exc:
+        if args.action == "launch":
+            _show_launch_error()
         print(f"Managed installation: {exc}", file=sys.stderr)
         raise SystemExit(1) from exc
 
