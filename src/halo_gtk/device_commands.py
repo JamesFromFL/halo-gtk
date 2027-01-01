@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import threading
-import time
 import weakref
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
@@ -17,7 +16,7 @@ gi.require_version("GLib", "2.0")
 
 from gi.repository import GLib  # noqa: E402
 
-from halo_gtk.camera_privacy import CAMERA_FAMILIES  # noqa: E402
+from halo_gtk.camera_privacy import CAMERA_FAMILIES, privacy_time  # noqa: E402
 from halo_gtk.ring_json import RingJsonError  # noqa: E402
 
 _COMMAND_STATE_RECONCILE_SECONDS = 30.0
@@ -114,7 +113,7 @@ class DeviceCommandState:
     to a replacement client that happens to expose the same device id.
     """
 
-    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, *, clock: Callable[[], float] = privacy_time) -> None:
         self._clock = clock
         self._lock = threading.RLock()
         self._clients: dict[int, _ClientState] = {}
@@ -149,7 +148,16 @@ class DeviceCommandState:
                     return state.siren_active_until > now
                 state.siren_active_until = None
                 state.siren_expires_at = None
-            return reported_siren_active(device)
+            return self._reported_siren_active(client, device)
+
+    def _reported_siren_active(self, client, device):
+        sample = _siren_sample(client, device)
+        if sample is None:
+            return False
+        received, remaining = sample
+        if type(received) in (float, int) and type(remaining) in (float, int):
+            return remaining > 0 and self._clock() - received < remaining
+        return reported_siren_active(device)
 
     def record_light_success(self, client, device, enabled: bool) -> None:
         with self._lock:
@@ -225,7 +233,7 @@ class DeviceCommandState:
                     raise RingJsonError("siren-superseded")
                 if (
                     duration
-                    and reported_siren_active(device)
+                    and self._reported_siren_active(client, device)
                     and (state.siren_sample != _siren_sample(client, device))
                 ):
                     raise RingJsonError("siren-already-active")

@@ -453,3 +453,25 @@ async def test_siren_rechecks_current_camera_before_send(monkeypatch, change):
     transport._auth._session.request = request
     with pytest.raises(RingJsonError, match="camera-unavailable|already-active"):
         await state.camera_siren(client, camera, 30, 8)
+
+
+@pytest.mark.asyncio
+async def test_expired_inventory_siren_allows_a_new_confirmed_activation(monkeypatch):
+    from tests.test_alarm_rest import Response
+
+    sent = []
+
+    async def endpoint(request):
+        sent.append(str(request.url))
+        return Response()
+
+    client, device, _ = siren_fixture(monkeypatch, endpoint)
+    client._last_device_update_at = 100
+    device.siren = 5
+    now = [104]
+    state = device_commands.DeviceCommandState(clock=lambda: now[0])
+    assert state.siren_active(client, device)
+    now[0] = 105
+    assert not state.siren_active(client, device)
+    await state.camera_siren(client, device, 30, 8)
+    assert len(sent) == 1 and "siren_on" in sent[0]
