@@ -40,6 +40,7 @@ import asyncio
 import concurrent.futures
 import contextlib
 import logging
+import math
 import threading
 import time
 from collections import OrderedDict
@@ -2517,14 +2518,18 @@ class RingClient:
             # image through our streaming cap instead of SDK resp.read().
             async with asyncio.timeout(8):
                 payload = {"doorbot_ids": [device.id]}
-                await self._ring.async_query(
+                first = await self._ring.async_query(
                     SNAPSHOT_TIMESTAMP_ENDPOINT, method="POST", json=payload
                 )
                 session = active_session_for_device(device)
                 if session is not None:
                     return await stream_preview(session)
-                requested = time.time()
-                for _attempt in range(2):
+                # Compare Ring observations to each other. Local wall-clock
+                # skew cannot establish whether this snapshot advanced.
+                baseline = first.json()["timestamps"][0]["timestamp"]
+                if type(baseline) not in (int, float) or not math.isfinite(baseline):
+                    raise ValueError("Invalid snapshot timestamp")
+                for _attempt in range(5):
                     await asyncio.sleep(1)
                     if not self._preview_is_current():
                         return None
@@ -2537,7 +2542,8 @@ class RingClient:
                     session = active_session_for_device(device)
                     if session is not None:
                         return await stream_preview(session)
-                    if response.json()["timestamps"][0]["timestamp"] / 1000 > requested:
+                    stamp = response.json()["timestamps"][0]["timestamp"]
+                    if type(stamp) in (int, float) and math.isfinite(stamp) and stamp > baseline:
                         if not self._preview_is_current():
                             return None
                         data = await _bounded_snapshot_bytes(

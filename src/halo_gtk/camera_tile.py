@@ -367,8 +367,8 @@ class CameraTile(Gtk.Frame):
         else:
             self._live_controls = None
 
-        # Start the 1-second tick; it is a no-op while the timer label is hidden.
-        self._timer_source_id = GLib.timeout_add_seconds(1, self._update_timer)
+        self.connect("map", self._start_timer)
+        self.connect("unmap", self._stop_timer)
 
         # Hover state.
         motion = Gtk.EventControllerMotion()
@@ -527,6 +527,14 @@ class CameraTile(Gtk.Frame):
 
     def cleanup(self) -> None:
         self.stop_live_monitoring()
+        self._stop_timer()
+
+    def _start_timer(self, *_args) -> None:
+        if self._timer_source_id is None:
+            self._update_timer()
+            self._timer_source_id = GLib.timeout_add_seconds(1, self._update_timer)
+
+    def _stop_timer(self, *_args) -> None:
         if self._timer_source_id is not None:
             GLib.source_remove(self._timer_source_id)
             self._timer_source_id = None
@@ -745,36 +753,17 @@ class CameraTile(Gtk.Frame):
             "audio-volume-high-symbolic" if volume > 0 else "audio-volume-muted-symbolic"
         )
         self._volume_btn.set_tooltip_text("Mute" if volume > 0 else "Unmute")
+        self._volume_scale.handler_block_by_func(self._on_volume_changed)
         self._volume_scale.set_value(volume)
+        self._volume_scale.handler_unblock_by_func(self._on_volume_changed)
         if self._live_session is not None:
             self._live_session.set_volume(volume)
 
     def _on_volume_toggled(self, btn: Gtk.ToggleButton) -> None:
-        if btn.get_active():
-            restored = self._previous_volume if self._previous_volume > 0 else 1.0
-            self._volume = restored
-            self._volume_scale.set_value(restored)
-            btn.set_icon_name("audio-volume-high-symbolic")
-            btn.set_tooltip_text("Mute")
-        else:
-            self._previous_volume = max(self._volume_scale.get_value(), 0.05)
-            self._volume = 0.0
-            self._volume_scale.set_value(0.0)
-            btn.set_icon_name("audio-volume-muted-symbolic")
-            btn.set_tooltip_text("Unmute")
-        if self._live_session is not None:
-            self._live_session.set_volume(self._volume)
+        self._set_volume_state(self._previous_volume if btn.get_active() else 0.0)
 
     def _on_volume_changed(self, scale: Gtk.Scale) -> None:
-        self._volume = scale.get_value()
-        if self._live_session is not None:
-            self._live_session.set_volume(self._volume)
-        if self._volume > 0 and hasattr(self, "_volume_btn"):
-            self._volume_btn.handler_block_by_func(self._on_volume_toggled)
-            self._volume_btn.set_active(True)
-            self._volume_btn.handler_unblock_by_func(self._on_volume_toggled)
-            self._volume_btn.set_icon_name("audio-volume-high-symbolic")
-            self._volume_btn.set_tooltip_text("Mute")
+        self._set_volume_state(scale.get_value())
 
     def _on_light_toggled(self, btn: Gtk.ToggleButton) -> None:
         self._refresh_light_icon()

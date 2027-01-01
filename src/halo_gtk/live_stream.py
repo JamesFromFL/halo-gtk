@@ -62,7 +62,7 @@ VIDEO_SOURCE = (
 )
 AUDIO_SOURCE = (
     "appsrc name=asrc format=time is-live=true do-timestamp=false block=false "
-    "max-buffers=0 max-bytes=0 max-time=500000000 leaky-type=downstream "
+    "max-buffers=0 max-bytes=0 max-time=100000000 leaky-type=downstream "
 )
 
 
@@ -179,6 +179,14 @@ class _StreamResources:
     async def close_for_client(self):
         await self.cleanup()
         await self.cleanup_complete.wait()
+
+
+def _video_rgb(frame):
+    # AVColorSpace 2 is unspecified. Preserve explicit matrices and the
+    # decoder's standard-definition fallback.
+    if getattr(frame, "colorspace", None) == 2 and getattr(frame, "height", 0) >= 720:
+        return frame.to_ndarray(format="rgb24", threads=1, src_colorspace="ITU709")
+    return frame.to_ndarray(format="rgb24", threads=1)
 
 
 def _audio_sink_description() -> str:
@@ -440,16 +448,24 @@ class LiveStreamView(Gtk.Box):
             return
         try:
             if self._audio_pipeline is not None:
-                self._vol_element.set_property("volume", self._requested_volume)
+                self._apply_listening_volume()
             elif getattr(self, "_audio_startup", None) is None:
                 self._audio_startup = AudioStartup(
-                    f"{AUDIO_SOURCE}! queue max-size-time=500000000 max-size-buffers=0 "
+                    f"{AUDIO_SOURCE}! queue max-size-time=100000000 max-size-buffers=0 "
                     "max-size-bytes=0 leaky=downstream ! audioconvert ! audioresample "
                     f"! volume name=vol ! {_audio_sink_description()}"
                 )
                 GLib.timeout_add(20, self._finish_audio_start, resources, self._audio_startup)
         except (GLib.Error, RuntimeError):
             self._audio_unavailable()
+
+    def _apply_listening_volume(self):
+        element = getattr(self, "_vol_element", None)
+        if element is not None and self._resources is not None:
+            # Reduce speaker feedback while talking without altering the
+            # saved listening level or filtering the microphone.
+            gain = 0.25 if getattr(self._resources, "talkback_requested", False) else 1.0
+            element.set_property("volume", self._requested_volume * gain)
 
     def _finish_audio_start(self, resources, startup):
         if startup is not self._audio_startup:
@@ -463,7 +479,7 @@ class LiveStreamView(Gtk.Box):
         try:
             pipeline = self._audio_pipeline = startup.claim()
             self._vol_element = pipeline.get_by_name("vol")
-            self._vol_element.set_property("volume", self._requested_volume)
+            self._apply_listening_volume()
             bus = pipeline.get_bus()
             bus.add_signal_watch()
             self._audio_watch = (
@@ -590,6 +606,7 @@ class LiveStreamView(Gtk.Box):
                     resources, generation
                 ):
                     return GLib.SOURCE_REMOVE
+                self._apply_listening_volume()
                 callback = resources.talkback_callback
                 if callback is not None:
                     callback(state)
@@ -721,10 +738,11 @@ class LiveStreamView(Gtk.Box):
                     await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type="answer"))
                 except Exception as exc:
                     if is_current_stream():
+                        _log.debug("Ring stream answer failed (%s)", type(exc).__name__)
                         await self._terminate_resources(
                             resources,
                             "failed",
-                            f"Failed to apply Ring stream answer: {exc}",
+                            "Could not negotiate camera video. Try again.",
                         )
                 finally:
                     retain_aiortc_connect_tasks(
@@ -774,7 +792,7 @@ class LiveStreamView(Gtk.Box):
                         self._terminate_resources(
                             resources,
                             "failed",
-                            f"Stream error {msg.error_code}: {msg.error_message}",
+                            "Ring ended the stream. Select Play to retry.",
                         ),
                         "Ring stream error cleanup",
                     )
@@ -868,11 +886,9 @@ class LiveStreamView(Gtk.Box):
             terminal_message = "Stream startup cancelled"
             raise
         except Exception as exc:
-            terminal_message = f"Failed to connect: {exc}"
+            terminal_message = "Could not connect to the camera. Try again."
             if self._is_current_resources(resources):
-                _log.warning(
-                    "Stream start failed for %s: %s", device_names.ring_name(resources.device), exc
-                )
+                _log.warning("Stream start failed (%s)", type(exc).__name__)
         finally:
             if start_task is not None:
                 resources.tasks.discard(start_task)
@@ -1033,6 +1049,21 @@ class LiveStreamView(Gtk.Box):
         resources.renew_at = now + _RING_RENEW_INTERVAL
         try:
             await resources.device.keep_alive_webrtc_stream(resources.session_id)
+            # The SDK pinger uses wall time. After a clock jump it can exit
+            # normally while the owned connection is still active.
+            ping = getattr(stream, "ping_task", None)
+            if (
+                ping is not None
+                and ping.done()
+                and not ping.cancelled()
+                and ping.exception() is None
+                and stream.is_alive
+                and self._is_current_resources(resources)
+                and self._privacy_current(resources)
+                and resources.device._webrtc_streams.get(resources.session_id) is stream
+                and getattr(stream, "websocket", None) is not None
+            ):
+                stream.ping_task = asyncio.create_task(stream.pinger())
         except Exception as exc:
             _log.warning("Could not renew camera heartbeat (%s)", type(exc).__name__)
 
@@ -1131,7 +1162,7 @@ class LiveStreamView(Gtk.Box):
                         decoded_age_seconds=time.monotonic() - received_at,
                     )
                 dropped = 0
-                rgb = frame.to_ndarray(format="rgb24", threads=1)
+                rgb = _video_rgb(frame)
                 # Conversion can release the GIL while Stop or a replacement
                 # view retires this generation on GTK's thread.
                 if not self._is_current_resources(resources):
@@ -1212,9 +1243,9 @@ class LiveStreamView(Gtk.Box):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            _log.debug("Video frame error: %s", exc)
+            _log.debug("Video frame error (%s)", type(exc).__name__)
             terminal_state = "failed"
-            terminal_message = f"Video stream failed: {exc}"
+            terminal_message = "Video interrupted. Select Play to retry."
         finally:
             probe.close()
             receiver.cancel()
@@ -1426,8 +1457,8 @@ class LiveStreamView(Gtk.Box):
 
     def _on_gst_message(self, _bus, message) -> None:
         if message.type == Gst.MessageType.ERROR:
-            err, debug = message.parse_error()
-            _log.warning("GStreamer error from %s: %s (%s)", message.src.name, err, debug)
+            err, _debug = message.parse_error()
+            _log.warning("GStreamer error (%s)", type(err).__name__)
             resources = self._resources
             if resources is not None and self._is_current_resources(resources):
                 self._submit(
@@ -1435,7 +1466,7 @@ class LiveStreamView(Gtk.Box):
                     self._terminate_resources(
                         resources,
                         "failed",
-                        f"Media pipeline failed: {err}",
+                        "Video playback failed. Select Play to retry.",
                     ),
                     "GStreamer failure cleanup",
                 )

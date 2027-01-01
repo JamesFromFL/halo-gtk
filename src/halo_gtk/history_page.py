@@ -81,12 +81,20 @@ def _event_sort_key(event: dict) -> datetime:
     return _normalized_event_datetime(event.get("created_at")) or _MIN_UTC_DATETIME
 
 
+def _event_day(event: dict):
+    stamp = _normalized_event_datetime(event.get("created_at"))
+    return stamp.astimezone().date() if stamp else None
+
+
 def _event_datetime_label(dt: object) -> str:
     dt = _normalized_event_datetime(dt)
     if dt is None:
         return ""
     local_dt = dt.astimezone()
-    return local_dt.strftime("%A, %B %d").replace(" 0", " ") + ", " + clock_label(local_dt)
+    date_text = local_dt.strftime("%A, %B %d").replace(" 0", " ")
+    if local_dt.year != datetime.now().year:
+        date_text += f", {local_dt.year}"
+    return date_text + ", " + clock_label(local_dt)
 
 
 def _event_list_time_parts(dt: object) -> tuple[str, str]:
@@ -102,6 +110,8 @@ def _event_list_time_parts(dt: object) -> tuple[str, str]:
         date_label = "Yesterday"
     else:
         date_label = local_dt.strftime("%a, %b %d").replace(" 0", " ")
+        if local_dt.year != today.year:
+            date_label += f", {local_dt.year}"
     return date_label, _time_label(local_dt)
 
 
@@ -191,7 +201,7 @@ def _merge_favorite_events(remote_events: list[dict], local_events: list[dict]) 
             merged.append(event)
         else:
             merged[index] = event
-    return merged
+    return sorted(merged, key=_event_sort_key, reverse=True)
 
 
 # ---------------------------------------------------------------------------
@@ -469,7 +479,7 @@ class HistoryPage(Gtk.Box):
         self._list_stack = Gtk.Stack(vexpand=True, hhomogeneous=False, vhomogeneous=False)
         event_sidebar.append(self._list_stack)
         self._list_stack.add_named(scroll, "events")
-        self._timeline = TimelineModel()
+        self._timeline = TimelineModel(day_key=_event_day)
         factory = Gtk.SignalListItemFactory()
         factory.connect("bind", self._bind_event_item)
         factory.connect("unbind", self._unbind_event_item)
@@ -493,6 +503,8 @@ class HistoryPage(Gtk.Box):
         self._list_stack.set_visible_child_name("empty")
         self._paging_actions = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         event_sidebar.append(self._paging_actions)
+        self._paging_spinner = Gtk.Spinner(visible=False, tooltip_text="Loading events")
+        event_sidebar.append(self._paging_spinner)
 
         filter_sidebar = self._build_filter_sidebar()
         self._sidebar_stack.add_named(filter_sidebar, "filters")
@@ -676,7 +688,7 @@ class HistoryPage(Gtk.Box):
         if split_view.get_collapsed() and not split_view.get_show_content():
             # Compact Back hides the player without leaving Activity. Retire
             # pending links too, so a delayed response cannot restart sound.
-            _invalidate_playback(self)
+            self._reset_current_event()
             self._player.deactivate()
 
     def _build_filter_sidebar(self) -> Gtk.Box:
@@ -900,6 +912,8 @@ class HistoryPage(Gtk.Box):
 
         _cancel_history_fetch(self)
         self._history_loading = True
+        if append:
+            self._set_paging_busy(True)
         backend_kind = self._backend_history_kind()
         older_than = dict(self._history_older_than_by_device) if append else None
 
@@ -916,7 +930,7 @@ class HistoryPage(Gtk.Box):
 
         def deliver(outcome):
             if outcome.state is not ReadState.READY:
-                self._show_fetch_error(outcome.message, generation, client)
+                self._show_fetch_error(outcome.message, generation, client, append=append)
             elif outcome.value is not None:
                 self._populate_events(outcome.value, append, generation, client)
 
@@ -931,6 +945,8 @@ class HistoryPage(Gtk.Box):
             return GLib.SOURCE_REMOVE
         devices, events = page.devices, page.events
         self._history_loading = False
+        if append:
+            self._set_paging_busy(False)
         if not append:
             self._events = []
             self._history_seen_keys.clear()
@@ -984,14 +1000,34 @@ class HistoryPage(Gtk.Box):
 
         self._fill_event_rows()
         if self._pending_event_id is not None:
-            self._pending_event_id = None
-            if self._history_failed_device_ids:
-                self._show_save_toast("Camera history unavailable. Retry to check this event.")
-            elif self._history_exhausted:
-                self._show_save_toast("This event is no longer available in camera history.")
-            else:
-                self._show_save_toast("Event not on this page. Load older events to look further.")
+            self._explain_missing_notification(generation, client)
         return GLib.SOURCE_REMOVE
+
+    def _explain_missing_notification(self, generation, client):
+        pending, self._pending_event_id = self._pending_event_id, None
+        camera = next(iter(self._selected_history_device_ids() or ()), None)
+        newest = max(
+            (event for device, event in self._history_seen_keys if device == camera), default=None
+        )
+        if self._history_failed_device_ids:
+            self._show_save_toast("Camera history unavailable. Retry to check this event.")
+        elif camera is not None and (newest is None or int(pending) > newest):
+
+            def retry():
+                if (
+                    client is get_client()
+                    and generation == self._history_request_generation
+                    and not self._alarm_history_active
+                ):
+                    self.show_event_by_id(camera, pending)
+
+            self._show_save_toast(
+                "This event may not be available yet.", button_label="Retry", callback=retry
+            )
+        elif self._history_exhausted:
+            self._show_save_toast("This event is no longer available in camera history.")
+        else:
+            self._show_save_toast("Event not on this page. Load older events to look further.")
 
     def _fill_event_rows(self) -> None:
         if getattr(self, "_alarm_history_active", False):
@@ -1058,13 +1094,14 @@ class HistoryPage(Gtk.Box):
                 view.scroll_to(index, Gtk.ListScrollFlags(0), None)
 
     def _bind_event_item(self, _factory, item):
-        position = item.get_position()
-        before = self._timeline.store.get_item(position - 1) if position else None
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, can_target=False)
-        header = self._event_date_header(item.get_item(), before)
-        if header is not None:
-            box.append(header)
         event = item.get_item()
+        header = self._event_date_header(event, None)
+        box.append(header)
+        header.set_visible(event.starts_day)
+        item._header_handler = event.connect(
+            "notify::starts-day", lambda row, _: header.set_visible(row.starts_day)
+        )
         row = self._make_event_row(event._event_data)
         box.append(row)
         item.set_child(box)
@@ -1085,6 +1122,7 @@ class HistoryPage(Gtk.Box):
     @staticmethod
     def _unbind_event_item(_factory, item):
         item.get_item().disconnect(item._current_handler)
+        item.get_item().disconnect(item._header_handler)
         item.set_child(None)
 
     def _make_event_row(self, event: dict) -> Gtk.Box:
@@ -1220,13 +1258,24 @@ class HistoryPage(Gtk.Box):
         row.set_child(actions)
         return row
 
-    def _show_fetch_error(self, message: str, generation: int | None = None, client=None) -> bool:
+    def _set_paging_busy(self, busy: bool):
+        self._paging_actions.set_sensitive(not busy)
+        self._paging_spinner.set_visible(busy)
+        self._paging_spinner.set_spinning(busy)
+
+    def _show_fetch_error(
+        self, message: str, generation: int | None = None, client=None, *, append=False
+    ) -> bool:
         if (client is not None and client is not get_client()) or (
             generation is not None and generation != self._history_request_generation
         ):
             return GLib.SOURCE_REMOVE
         self._history_loading = False
         self._pending_event_id = None
+        if append:
+            self._set_paging_busy(False)
+            self._show_save_toast("Could not load more events. Try again.")
+            return GLib.SOURCE_REMOVE
         self._retry_button.set_visible(True)
         self._list_placeholder.set_title("Failed to load events")
         self._list_placeholder.set_description(message)
@@ -1812,6 +1861,7 @@ class HistoryPage(Gtk.Box):
     # ------------------------------------------------------------------
 
     def _clear_event_list(self) -> None:
+        self._set_paging_busy(False)
         self._retry_button.set_visible(False)
         self._timeline.update([])
         self._paging_actions.remove_all()

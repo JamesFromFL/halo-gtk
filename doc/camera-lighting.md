@@ -33,9 +33,10 @@ shown. A conflicting or malformed duplicate `light_settings` surface makes it
 unknown. Manual timer fields do not establish an indefinite hold, a motion policy,
 or an observed On state. Halo does not write these timer fields.
 
-When an accepted On request is unconfirmed, the toggle retains the explicitly
-labelled requested value so the user can issue an explicit Off request. The label
-continues to distinguish the request from the actual reported state.
+The toggle appears on only when Ring reports On. When the state is unknown
+or a request remains unconfirmed, selecting the light opens a choice of
+**Turn On** or **Turn Off**. The label identifies pending and accepted
+requests separately from the observed state.
 
 Verification uses synthetic transport/SDK fixtures and isolated native GTK renders.
 It proves local parsing, bounds, cancellation and ordering, not live Ring acceptance

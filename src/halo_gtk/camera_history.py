@@ -65,13 +65,22 @@ async def read_camera_page(
                     return
                 async with asyncio.timeout(_HISTORY_CAMERA_TIMEOUT):
                     raw = await device.async_history(**kwargs)
-            rows = raw[:raw_limit]
-            oldest = min((int(event["id"]) for event in rows), default=None)
-            matched = [
-                dict(event, _device=device)
-                for event in rows
-                if wanted is None or normalized_event_kind(event) == wanted
-            ]
+            oldest = None
+            matched = []
+            for event in raw[:raw_limit]:
+                event_id = event.get("id") if isinstance(event, dict) else None
+                if (
+                    isinstance(event_id, str)
+                    and event_id.isascii()
+                    and event_id.isdigit()
+                    and len(event_id) <= 20
+                ):
+                    event_id = int(event_id)
+                if type(event_id) is not int or event_id <= 0:
+                    continue
+                oldest = event_id if oldest is None else min(oldest, event_id)
+                if wanted is None or normalized_event_kind(event) == wanted:
+                    matched.append(dict(event, _device=device))
         except Exception as exc:
             page.failed.add(device_id)
             _log.debug("Camera history fetch failed (%s)", type(exc).__name__)

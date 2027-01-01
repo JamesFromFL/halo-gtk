@@ -339,7 +339,17 @@ class H264JitterBuffer:
         restarted_sequence = (
             self._high is not None and self._high - sequence >= self.capacity and timestamp_advanced
         )
-        if self._identity is not None and (self._identity != identity or restarted_sequence):
+        # A continuous sequence can also restart its 90 kHz video clock.
+        # Modular distance excludes a normal wrap or a late repair packet.
+        restarted_time = (
+            self._high is not None
+            and sequence == self._high + 1
+            and self._latest_timestamp is not None
+            and 2 * 90000 <= (self._latest_timestamp - packet.timestamp) % (2**32) < 2**31
+        )
+        if self._identity is not None and (
+            self._identity != identity or restarted_sequence or restarted_time
+        ):
             self._count("discarded_aus", len({v[0].timestamp for v in self._packets.values()}))
             self._packets.clear()
             self._bytes = 0

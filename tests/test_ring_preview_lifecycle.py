@@ -61,7 +61,10 @@ async def test_retired_session_drops_finished_recording_result(monkeypatch):
 async def test_fresh_snapshot_uses_timestamp_sequence_and_bounded_fetch(monkeypatch):
     client = RingClient()
     query = AsyncMock(
-        return_value=SimpleNamespace(json=lambda: {"timestamps": [{"timestamp": 10**20}]})
+        side_effect=[
+            SimpleNamespace(json=lambda stamp=stamp: {"timestamps": [{"timestamp": stamp}]})
+            for stamp in (1000, 1001)
+        ]
     )
     client._ring = SimpleNamespace(auth=object(), async_query=query)
     fetch = AsyncMock(return_value=b"image bytes")
@@ -296,3 +299,23 @@ def test_cancelable_snapshot_budget_starts_after_admission(monkeypatch):
     finally:
         timer.join()
         client.stop()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_uses_ring_clock_and_accepts_delayed_progress(monkeypatch):
+    client = RingClient()
+    device = SimpleNamespace(id=1, name="fixture")
+    grant(client, device)
+    times = iter([1000, 1000, 1000, 1000, 1001])
+    query = AsyncMock(
+        side_effect=lambda *_args, **_kwargs: SimpleNamespace(
+            json=lambda: {"timestamps": [{"timestamp": next(times)}]}
+        )
+    )
+    client._ring = SimpleNamespace(async_query=query, auth=object())
+    monkeypatch.setattr(ring_client.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(ring_client, "_bounded_snapshot_bytes", AsyncMock(return_value=b"fresh"))
+    monkeypatch.setattr(client._preview, "normalize_image", AsyncMock(return_value=b"normalized"))
+    monkeypatch.setattr(client, "_async_cached_snapshot_bytes", AsyncMock(return_value=b"old"))
+    assert await client._async_snapshot_bytes(device) == b"normalized"
+    assert query.await_count == 5

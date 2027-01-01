@@ -318,3 +318,35 @@ async def test_battery_stream_requires_current_keep_watching(monkeypatch, action
     assert resources.closed.done() and view._resources is None
     actions[0]()
     assert view._resources is None
+
+
+@pytest.mark.asyncio
+async def test_renew_restarts_only_completed_current_sdk_pinger():
+    device = FakeDevice()
+    stream = SimpleNamespace(is_alive=True, websocket=object(), pinger=AsyncMock())
+    stream.ping_task = asyncio.create_task(asyncio.sleep(0))
+    await stream.ping_task
+    device._webrtc_streams = {"owned": stream}
+    device.keep_alive_webrtc_stream = AsyncMock()
+    resources = _StreamResources(
+        1, device, LoopClient(), "owned", sdk_stream=stream, renew_at=60, ring_session_started=True
+    )
+    view = make_bare_view(resources)
+    await view._renew_heartbeat(resources, 60)
+    await view._renew_heartbeat(resources, 120)
+    await stream.ping_task
+    stream.pinger.assert_awaited_once()
+    stream.is_alive = False
+    await view._renew_heartbeat(resources, 180)
+    stream.pinger.assert_awaited_once()
+    await resources.cleanup()
+
+
+@pytest.mark.parametrize(
+    ("height", "tag", "expected"),
+    [(720, 2, "ITU709"), (1080, 2, "ITU709"), (480, 2, None), (720, 5, None), (1080, 1, None)],
+)
+def test_video_conversion_defaults_only_untagged_hd_to_bt709(height, tag, expected):
+    frame = SimpleNamespace(height=height, colorspace=tag, to_ndarray=Mock(return_value="rgb"))
+    assert live_stream._video_rgb(frame) == "rgb"
+    assert frame.to_ndarray.call_args.kwargs.get("src_colorspace") == expected

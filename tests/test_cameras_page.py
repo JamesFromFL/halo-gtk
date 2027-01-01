@@ -304,7 +304,7 @@ def test_saved_layout_restores_live_selection_without_discarding_missing_members
     page._on_select_saved_live_layout(None, "patio")
 
     assert page._current_live_camera_ids() == [3]
-    assert page._current_live_layout_payload() == ("small", [3, 2, 1], [3, 99])
+    assert page._current_live_layout_payload() == ("small", [3, 2, 99, 1], [3, 99])
     assert populated == [page._devices]
 
 

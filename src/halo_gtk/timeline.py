@@ -4,6 +4,7 @@ from gi.repository import Gio, GObject, Gtk
 
 
 class TimelineItem(GObject.Object):
+    starts_day = GObject.Property(type=bool, default=False)
     current = GObject.Property(type=bool, default=False)
 
     def __init__(self, event):
@@ -12,7 +13,8 @@ class TimelineItem(GObject.Object):
 
 
 class TimelineModel:
-    def __init__(self):
+    def __init__(self, *, day_key=None):
+        self._day_key = day_key
         self.store = Gio.ListStore.new(TimelineItem)
         self.selection = Gtk.SingleSelection.new(self.store)
         self.selection.set_autoselect(False)
@@ -32,6 +34,13 @@ class TimelineModel:
             return
         retained = {id(item._event_data): item for item in old[prefix:]}
         tail = [retained.get(id(event)) or TimelineItem(event) for event in events[prefix:]]
+        # Reused list items can acquire a new predecessor without a GTK rebind.
+        if self._day_key is not None:
+            previous = self._day_key(events[prefix - 1]) if prefix else None
+            for index, item in enumerate(tail, prefix):
+                current = self._day_key(item._event_data)
+                item.starts_day = index == 0 or current != previous
+                previous = current
         self._items = old[:prefix] + tail
         self.store.splice(prefix, len(old) - prefix, tail)
         if self._current is not None and self.current_index() is None:

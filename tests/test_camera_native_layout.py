@@ -910,3 +910,96 @@ def test_only_active_camera_wall_sessions_resume_muted_after_expiry(
         page._event_client = None
         page._privacy_watch.close()
         page._clear_grid()
+
+
+def test_overview_uses_saved_wall_positions_and_keeps_legacy_fallback(
+    isolated_native_ui, monkeypatch
+):
+    from halo_gtk import cameras_page
+
+    devices = [SimpleNamespace(id=i, family="doorbots", name=f"Camera {i}") for i in range(1, 6)]
+    client = grant(SimpleNamespace(all_devices=devices, is_authenticated=True), *devices)
+    monkeypatch.setattr(ring_client, "get_client", lambda: client)
+    monkeypatch.setattr(cameras_page, "get_client", lambda: client)
+    cfg = config.defaults()
+    cfg["camera_order"] = [1, 4, 3, 2, 5]
+    cfg["live_monitoring_camera_order"] = [5, 3, 2, 1, 4]
+    monkeypatch.setattr(config, "load", lambda: cfg)
+    page = CamerasPage(lambda *_: None, embedded=True)
+    page._event_client = client
+    monkeypatch.setattr(page, "_queue_snapshot_load", lambda *_a, **_k: None)
+    try:
+        page._populate_devices(devices)
+        assert list(page._cards) == [5, 3, 2]
+        cfg["live_monitoring_camera_order"] = []
+        monkeypatch.setattr(page._inventory_reads, "start", lambda *_: None)
+        page.refresh()
+        page._populate_devices(devices)
+        assert list(page._cards) == [1, 4, 3]
+    finally:
+        page._event_client = None
+        page._privacy_watch.close()
+        page._clear_grid()
+
+
+def test_wall_retains_missing_device_positions_and_stops_unmapped_clocks(
+    isolated_native_ui, monkeypatch
+):
+    from halo_gtk import cameras_page
+
+    devices = [SimpleNamespace(id=i, family="doorbots", name=f"Camera {i}") for i in range(1, 4)]
+    client = grant(SimpleNamespace(all_devices=devices, is_authenticated=True), *devices)
+    monkeypatch.setattr(ring_client, "get_client", lambda: client)
+    monkeypatch.setattr(cameras_page, "get_client", lambda: client)
+    cfg = config.defaults()
+    cfg["live_monitoring_camera_order"] = [1, 2, 3]
+    monkeypatch.setattr(config, "load", lambda: cfg.copy())
+    monkeypatch.setattr(config, "save", lambda saved: cfg.update(saved))
+    page = CamerasPage(
+        lambda *_: None,
+        show_monitoring_controls=True,
+        camera_order_config_key="live_monitoring_camera_order",
+    )
+    monkeypatch.setattr(page, "_queue_snapshot_load", lambda *_a, **_k: None)
+    window = Gtk.Window(child=page)
+    try:
+        page._populate_devices([devices[0], devices[2]])
+        assert page._order == [1, 2, 3]
+        page._on_reorder(3, 1)
+        page._save_camera_order()
+        assert cfg["live_monitoring_camera_order"] == [3, 2, 1]
+        page._populate_devices(devices)
+        assert page._order == [3, 2, 1]
+        tile = page._cards[2]
+        assert tile._timer_source_id is None
+        window.present()
+        _settle()
+        assert tile._timer_source_id is not None
+        page.set_visible(False)
+        assert tile._timer_source_id is None
+    finally:
+        page._clear_grid()
+        window.destroy()
+
+
+def test_tile_zero_volume_mutes_and_toggle_restores_previous_level(isolated_native_ui, monkeypatch):
+    from halo_gtk import cameras_page
+
+    camera = SimpleNamespace(id=1, family="doorbots", name="Camera")
+    client = grant(SimpleNamespace(all_devices=[camera], is_authenticated=True), camera)
+    monkeypatch.setattr(ring_client, "get_client", lambda: client)
+    monkeypatch.setattr(cameras_page, "get_client", lambda: client)
+    page = CamerasPage(lambda *_: None, show_monitoring_controls=True)
+    monkeypatch.setattr(page, "_queue_snapshot_load", lambda *_a, **_k: None)
+    try:
+        page._populate_devices([camera])
+        tile = page._cards[1]
+        tile._volume_scale.set_value(0.65)
+        tile._volume_scale.set_value(0)
+        assert not tile._volume_btn.get_active()
+        assert tile._volume_btn.get_tooltip_text() == "Unmute"
+        tile._volume_btn.set_active(True)
+        assert tile._volume_scale.get_value() == pytest.approx(0.65)
+    finally:
+        page._privacy_watch.close()
+        page._clear_grid()

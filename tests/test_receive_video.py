@@ -526,3 +526,34 @@ def test_oversize_video_reports_byte_limit_without_logging_payload(caplog):
         assert jitter.add(packet(i, i * 100, b"\x65\x80" + b"private" * 50))[1] is None
     assert len([msg for msg in caplog.messages if "300" in msg]) == 1
     assert "private" not in caplog.text
+
+
+def test_large_timestamp_restart_with_contiguous_sequence_requires_new_idr():
+    jitter = H264JitterBuffer()
+    assert jitter.add(packet(1, 900000))[1]
+    assert jitter.add(packet(2, 903000, b"\x61\x80p"))[1]
+    pli, frame = jitter.add(packet(3, 100, b"\x61\x80p"))
+    assert pli and frame is None
+    assert jitter.add(packet(4, 3100))[1].timestamp == 3100
+    assert jitter.add(packet(5, 6100, b"\x61\x80p"))[1]
+
+
+def test_periodic_half_percent_loss_recovers_at_eighty_ms_without_frozen_gops():
+    now = [0.0]
+    jitter = H264JitterBuffer(clock=lambda: now[0])
+    timeline = []
+    for sequence in range(1800 * 4):
+        index, part = divmod(sequence, 4)
+        due = index / 30 + part * 0.001
+        if sequence % 200 == 1:
+            due += 0.081
+        payload = b"\x65\x80k" if index % 60 == 0 else b"\x61\x80p"
+        timeline.append((due, packet(sequence, index * 3000, payload, marker=part == 3)))
+    completed = []
+    for due, value in sorted(timeline, key=lambda event: event[0]):
+        now[0] = due
+        pli, frame = jitter.add(value)
+        assert not pli
+        if frame is not None:
+            completed.append(frame.timestamp)
+    assert completed == list(range(0, 1800 * 3000, 3000))

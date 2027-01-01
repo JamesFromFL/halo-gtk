@@ -59,6 +59,7 @@ def test_retry_only_shown_for_active_history_failure():
     page = SimpleNamespace(
         _history_request_generation=3,
         _retry_button=Mock(),
+        _set_paging_busy=Mock(),
         _list_placeholder=Mock(),
         _list_stack=Mock(),
         _timeline=Mock(),

@@ -295,7 +295,9 @@ The Cameras page shows every camera in your Ring inventory. Choose **Live Camera
 to select which cameras stream together, then choose **Start Live**. The other cameras
 continue to show available snapshots according to Ring privacy settings. Stop
 monitoring to change the live group. Saved layouts restore the live selection
-along with camera order and density.
+along with camera order and density. Overview uses the first three cameras
+in the saved wall order. Move a camera into those positions and save the
+wall to feature it on Overview.
 
 Automatic preview requests pause while the page is hidden or the window is
 minimized. Visible pages check again about every 30 seconds, or every five
@@ -322,7 +324,8 @@ permission. The wall and focused view reuse compatible sessions where possible.
 running on the wall. **Stop** ends that camera in both views and releases
 talkback. **Stop All** ends the other monitored streams too.
 
-Hold the microphone button to talk and release it to stop. With the button
+Hold the microphone button to talk and release it to stop. Halo lowers the
+camera playback volume while you talk to reduce echo. With the button
 focused, hold Space to talk. Moving focus away ends transmission. Halo allows
 three seconds for a local sound device to start. Mute and unmute to retry if
 the local audio output disconnects. Video continues while

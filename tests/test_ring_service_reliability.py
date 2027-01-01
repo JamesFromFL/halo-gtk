@@ -94,6 +94,8 @@ def active_history_page(client):
     page._selected_device_index = 0
     page._device_options = []
     page._active_filter_keys = set()
+    page._paging_actions = Mock()
+    page._paging_spinner = Mock()
     page._clear_event_list = Mock()
     page._rebuild_device_filter = Mock()
     page._fill_event_rows = Mock()

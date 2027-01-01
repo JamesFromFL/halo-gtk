@@ -169,7 +169,7 @@ class CamerasPage(Gtk.Box):
         # device_id → CameraTile
         self._cards: dict[int, CameraTile] = {}
         self._devices: list = []
-        # device_id → GLib source_id for 30-second fallback refresh.
+        # device_id → GLib source_id for fallback refresh.
         self._refresh_timers: dict[int, int] = {}
         # Images, receipt times and permission leases must be retained and evicted together.
         self._snapshot_cache: dict[int, camera_privacy.CameraPreview] = {}
@@ -213,6 +213,8 @@ class CamerasPage(Gtk.Box):
         if self._size_mode not in _SIZE_MODES:
             self._size_mode = default_size
         self._order: list[int] = cfg.get(self._camera_order_config_key, [])
+        if getattr(self, "_embedded", False):
+            self._order = cfg.get("live_monitoring_camera_order") or self._order
         selected_ids = cfg.get("live_monitoring_camera_ids")
         self._live_camera_ids: set[int] | None = None if selected_ids is None else set(selected_ids)
         self._legacy_hidden_ids = set(cfg.get("live_monitoring_hidden_camera_ids", []))
@@ -979,13 +981,13 @@ class CamerasPage(Gtk.Box):
             for device in sorted(self._devices, key=lambda d: device_names.display_name(d))
         ]
 
-    def _complete_order(self, order: list[int] | None = None) -> list[int]:
+    def _complete_order(self, order: list[int] | None = None, *, keep_missing=False) -> list[int]:
         available = self._available_device_ids()
         base_order = self._order if order is None else order
         ordered: list[int] = []
         seen: set[int] = set()
         for device_id in base_order:
-            if device_id not in available or device_id in seen:
+            if (not keep_missing and device_id not in available) or device_id in seen:
                 continue
             ordered.append(device_id)
             seen.add(device_id)
@@ -1142,7 +1144,7 @@ class CamerasPage(Gtk.Box):
         if self._size_mode not in _SIZE_MODES:
             self._size_mode = live_layouts.DEFAULT_LAYOUT_SIZE
 
-        self._order = self._complete_order(layout.get("order", []))
+        self._order = self._complete_order(layout.get("order", []), keep_missing=True)
         # Saved layouts used "visible" for their live stream membership.
         self._live_camera_ids = set(layout.get("visible", []))
         self._set_size_button_state()
@@ -1171,7 +1173,7 @@ class CamerasPage(Gtk.Box):
 
     def _restore_wall(self):
         self._load_wall_preferences()
-        self._order = self._complete_order()
+        self._order = self._complete_order(keep_missing=True)
         self._set_size_button_state()
         self._rebuild_grid()
         self._rebuild_live_camera_selection(self._devices)
@@ -1180,7 +1182,9 @@ class CamerasPage(Gtk.Box):
     def _persist_live_monitoring_state(self, *, default_order: bool = False) -> bool:
         cfg = _cfg.load()
         cfg[self._grid_size_config_key] = self._size_mode
-        cfg[self._camera_order_config_key] = [] if default_order else self._complete_order()
+        cfg[self._camera_order_config_key] = (
+            [] if default_order else self._complete_order(keep_missing=True)
+        )
         cfg["live_monitoring_camera_ids"] = (
             None if self._live_camera_ids is None else sorted(self._live_camera_ids)
         )
@@ -1191,7 +1195,7 @@ class CamerasPage(Gtk.Box):
         selected = self._current_live_camera_ids()
         if self._live_camera_ids is not None:
             selected.extend(sorted(self._live_camera_ids.difference(selected)))
-        return self._size_mode, self._complete_order(), selected
+        return self._size_mode, self._complete_order(keep_missing=True), selected
 
     def _on_save_live_layout(self, *_args) -> None:
         if self._is_default_live_layout():
@@ -1428,7 +1432,8 @@ class CamerasPage(Gtk.Box):
 
     def _on_reorder(self, src_id: int, dst_id: int) -> None:
         """Move the tile for *src_id* to the position of *dst_id*."""
-        self._order = _reorder_ids(self._order, set(self._cards), src_id, dst_id)
+        visible = iter(_reorder_ids(self._order, set(self._cards), src_id, dst_id))
+        self._order = [next(visible) if key in self._cards else key for key in self._order]
         self._rebuild_grid()
 
     def _move_camera_by(self, device_id: int, offset: int) -> None:
@@ -1442,10 +1447,7 @@ class CamerasPage(Gtk.Box):
         if getattr(self, "_embedded", False):
             return
         cfg = _cfg.load()
-        if self._show_monitoring_controls:
-            cfg[self._camera_order_config_key] = self._complete_order()
-        else:
-            cfg[self._camera_order_config_key] = [did for did in self._order if did in self._cards]
+        cfg[self._camera_order_config_key] = self._complete_order(keep_missing=True)
         if self._save_wall(lambda: _cfg.save(cfg), restore=self._restore_wall):
             self._refresh_live_layout_state()
 
@@ -1459,6 +1461,9 @@ class CamerasPage(Gtk.Box):
         self._refresh_density_control_labels()
         client = get_client()
         same_account = self._preference_generation == getattr(client, "_published_generation", None)
+        if same_account and self._embedded:
+            # Overview follows the most recently saved camera wall order.
+            self._load_wall_preferences()
         if not same_account:
             # Discard an unfinished drag before changing account profiles.
             self._layout_editing = False
@@ -1551,7 +1556,6 @@ class CamerasPage(Gtk.Box):
             self._status_page.set_visible(True)
             self._scroll.set_visible(False)
             self._obscured_previews.clear()
-            self._order = []
             self._monitoring_active = False
             self._rebuild_live_camera_selection([])
             self._show_empty_monitoring_inspector()
@@ -1611,7 +1615,7 @@ class CamerasPage(Gtk.Box):
             else:
                 self._queue_snapshot_load(device, restart_timer=True)
 
-        self._order = [device.id for device in ordered]
+        self._order = self._complete_order(keep_missing=True)
         self._rebuild_grid()
         self._rebuild_live_camera_selection(ordered)
         self._refresh_live_layout_state()

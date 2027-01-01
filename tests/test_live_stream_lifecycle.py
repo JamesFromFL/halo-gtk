@@ -377,7 +377,7 @@ async def test_start_failure_closes_partial_ring_and_peer_sessions(monkeypatch):
     assert device.closed_sessions == ["session-7"]
     assert peer_connections[0].close_calls == 1
     assert len(idle_calls) == 1
-    assert idle_calls[0][1:] == (7, "failed", "Failed to connect: negotiation failed")
+    assert idle_calls[0][1:] == (7, "failed", "Could not connect to the camera. Try again.")
 
 
 @pytest.mark.asyncio

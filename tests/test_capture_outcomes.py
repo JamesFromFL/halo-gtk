@@ -254,8 +254,8 @@ def test_native_audio_source_keeps_its_separate_latency_budget():
             buffer.pts = index * 20_000_000
             buffer.duration = 20_000_000
             source.emit("push-buffer", buffer)
-        assert source.get_property("current-level-time") <= 500_000_000
-        assert source.get_property("current-level-bytes") <= 25 * 960 * 2
+        assert source.get_property("current-level-time") <= 100_000_000
+        assert source.get_property("current-level-bytes") <= 5 * 960 * 2
     finally:
         pipeline.set_state(Gst.State.NULL)
 
@@ -376,3 +376,22 @@ def test_unmute_returns_before_blocked_output_and_mute_discards_late_start(monke
         view._stop_audio_output()
     assert closed.wait(0.5)
     assert not timers[0]() and view._audio_appsrc is None
+
+
+def test_talk_reduces_playback_and_restores_the_latest_volume(monkeypatch):
+    from tests.test_live_stream_lifecycle import FakeDevice, LoopClient, make_bare_view
+
+    resources = _StreamResources(1, FakeDevice(), LoopClient(), "fixture")
+    view = make_bare_view(resources)
+    volumes = []
+    view._audio_pipeline = object()
+    view._vol_element = SimpleNamespace(set_property=lambda _, v: volumes.append(v))
+    monkeypatch.setattr(live_stream.GLib, "idle_add", lambda callback: callback())
+    view._submit = lambda _client, coro, _label: (coro.close(), True)[1]
+    view.set_volume(0.8)
+    view.start_talking()
+    assert 0 < volumes[-1] < 0.8
+    view.set_volume(0.4)
+    assert 0 < volumes[-1] < 0.4
+    view.stop_talking()
+    assert volumes[-1] == 0.4
