@@ -46,7 +46,7 @@ dependencies = [
 #
 # These are GObject introspection libraries that must come from pacman.
 # Create the venv with system site-packages so `gi` is visible:
-#   uv venv --system-site-packages && uv sync
+#   See doc/guide.md for the frozen two-step sync.
 # ---------------------------------------------------------------------------
 
 [project.scripts]
@@ -79,6 +79,13 @@ dev = [
 ]
 audit = [
     "pip-audit==2.10.1",
+]
+# Build Halo (including editable installs) and the source-only http-ece.
+# Bootstrap only hashed wheels before allowing any source build.
+build = [
+    { include-group = "packaging" },
+    "editables==0.6",
+    "setuptools==84.2.1",
 ]
 packaging = [
     "hatchling==1.31.0",

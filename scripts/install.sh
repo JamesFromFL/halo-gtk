@@ -178,7 +178,8 @@ prepare_environment() {
   ENVIRONMENT="$STAGE/candidate"
   export UV_PROJECT_ENVIRONMENT="$ENVIRONMENT"
   uv venv --system-site-packages --relocatable "$ENVIRONMENT"
-  uv --project "$REPO_ROOT" sync --frozen --no-dev
+  uv --project "$REPO_ROOT" sync --frozen --only-group build --no-build
+  uv --project "$REPO_ROOT" sync --frozen --no-dev --group build --no-build-isolation
   validate_runtime
   "$ENVIRONMENT/bin/python" -I "$REPO_ROOT/scripts/ci_import_check.py"
   glib-compile-schemas --strict --dry-run "$REPO_ROOT/data"
@@ -194,7 +195,7 @@ main() {
   require_command python3
 
   log "Checking locked dependency graph"
-  uv --project "$REPO_ROOT" lock --check
+  uv --project "$REPO_ROOT" lock --check --offline
 
   require_command glib-compile-schemas
   log "Preparing and validating a replacement environment"

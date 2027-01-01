@@ -82,7 +82,9 @@ local data-format compatibility marker. Activation verifies the lock digest.
 
 Staging checks the pinned uv version and lock consistency, creates the environment
 at its final absolute path with system site-packages, then performs a frozen,
-noneditable production install. It compiles the release-local schema with strict
+noneditable production install. The installer first syncs only locked build
+tool wheels using their recorded hashes. It then builds from source with
+those tools, disabling separate build dependency resolution. It compiles the release-local schema with strict
 validation. Native qualification checks the required GI namespaces, libadwaita
 minimum, media plugins, all application imports and the installed CLI help path.
 The check includes per-user GStreamer plugins from the usual data directory

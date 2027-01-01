@@ -125,8 +125,9 @@ if len(sys.argv) > 1 and sys.argv[1] == "venv":
     )
     assert calls[1].endswith("/candidate")
     assert [calls[0], *calls[2:]] == [
-        f"--project {checkout} lock --check",
-        f"--project {checkout} sync --frozen --no-dev",
+        f"--project {checkout} lock --check --offline",
+        f"--project {checkout} sync --frozen --only-group build --no-build",
+        f"--project {checkout} sync --frozen --no-dev --group build --no-build-isolation",
     ]
     assert not list(checkout.glob(".halo-install.*"))
 

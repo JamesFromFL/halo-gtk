@@ -110,3 +110,27 @@ def test_desktop_categories_match_the_camera_viewer():
 
     assert "Categories=AudioVideo;Video;" in desktop_file
     assert ";Security;" not in desktop_file
+
+
+def test_build_toolchain_is_locked_to_hashed_wheels_before_any_source_build():
+    records = tomllib.loads((REPO_ROOT / "uv.lock").read_text())["package"]
+    packages = {record["name"]: record for record in records}
+    build = packages["halo-gtk"]["metadata"]["requires-dev"]["build"]
+    names = {entry["name"] for entry in build}
+    assert {"hatchling", "editables", "setuptools"} <= names
+    for entry in build:
+        assert entry["specifier"] == "==" + packages[entry["name"]]["version"]
+    pending = list(names)
+    while pending:
+        package = packages[pending.pop()]
+        assert package["wheels"]
+        assert all(
+            re.fullmatch(r"sha256:[0-9a-f]{64}", wheel["hash"]) for wheel in package["wheels"]
+        )
+        for dep in package.get("dependencies", []):
+            if dep["name"] not in names:
+                names.add(dep["name"])
+                pending.append(dep["name"])
+    workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+    assert "uv sync --frozen --only-group build --no-build" in workflow
+    assert "uv build --out-dir dist --no-build-isolation" in workflow

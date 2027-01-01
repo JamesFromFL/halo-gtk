@@ -662,6 +662,13 @@ class Manager:
             env=env,
         )
         self._run(
+            [uv, "--project", source, "sync", "--frozen", "--only-group", "build", "--no-build"],
+            release=release,
+            label="build-tools",
+            env=env,
+            timeout=600,
+        )
+        self._run(
             [
                 uv,
                 "--project",
@@ -671,6 +678,9 @@ class Manager:
                 "--no-dev",
                 "--no-group",
                 "audit",
+                "--group",
+                "build",
+                "--no-build-isolation",
                 "--no-editable",
             ],
             release=release,

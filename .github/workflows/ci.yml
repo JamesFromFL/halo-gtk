@@ -21,7 +21,8 @@ jobs:
           version: "0.11.24"
           enable-cache: true
       - run: uv lock --check
-      - run: uv sync --frozen --no-group audit
+      - run: uv sync --frozen --only-group build --no-build
+      - run: uv sync --frozen --no-group audit --group build --no-build-isolation
       - run: .venv/bin/ruff check --no-cache src tests scripts
       - run: .venv/bin/ruff format --check --no-cache src tests scripts
       - name: Check locked Flatpak dependency sources
@@ -92,7 +93,8 @@ jobs:
             libsecret-1-0 \
             python3-gi
       - run: uv venv --python /usr/bin/python3 --system-site-packages
-      - run: uv sync --frozen --no-group audit
+      - run: uv sync --frozen --only-group build --no-build
+      - run: uv sync --frozen --no-group audit --group build --no-build-isolation
       - run: .venv/bin/pytest -q -p no:cacheprovider
 
   native-desktop:
@@ -110,7 +112,8 @@ jobs:
           version: "0.11.24"
       - run: uv lock --check
       - run: uv venv --python /usr/bin/python3 --system-site-packages
-      - run: uv sync --frozen --no-group audit
+      - run: uv sync --frozen --only-group build --no-build
+      - run: uv sync --frozen --no-group audit --group build --no-build-isolation
       - run: scripts/ci_native_tests.sh
 
   python-compatibility:
@@ -126,7 +129,8 @@ jobs:
         with:
           version: "0.11.24"
       - run: uv lock --check
-      - run: uv sync --frozen --no-group audit --python ${{ matrix.python }}
+      - run: uv sync --frozen --only-group build --no-build --python ${{ matrix.python }}
+      - run: uv sync --frozen --no-group audit --group build --no-build-isolation --python ${{ matrix.python }}
       - name: Check the supported Python endpoints
         run: |
           .venv/bin/python -m compileall -q src scripts
@@ -169,14 +173,15 @@ jobs:
             libsecret-1-0 \
             python3-gi
       - run: uv venv --python /usr/bin/python3 --system-site-packages
-      - run: uv sync --frozen --no-group audit
+      - run: uv sync --frozen --only-group build --no-build
+      - run: uv sync --frozen --no-group audit --group build --no-build-isolation
       - run: .venv/bin/python scripts/ci_import_check.py
       - run: .venv/bin/python -m compileall -q src tests scripts
       - run: glib-compile-schemas --strict --dry-run data
       - run: appstreamcli validate --no-net data/io.github.JamesFromFL.HaloGtk.metainfo.xml
       - run: desktop-file-validate data/io.github.JamesFromFL.HaloGtk.desktop
       - name: Build artifacts
-        run: uv build --out-dir dist
+        run: uv build --out-dir dist --no-build-isolation --offline --python "$PWD/.venv/bin/python"
       - name: Export locked production dependencies
         run: |
           uv export \
@@ -188,7 +193,10 @@ jobs:
       - name: Smoke test installed wheel
         run: |
           uv venv --python /usr/bin/python3 --system-site-packages /tmp/halo-artifact-venv
-          uv pip install \
+          uv export --frozen --only-group build --output-file /tmp/halo-build-requirements.txt
+          uv pip install --python /tmp/halo-artifact-venv/bin/python --no-build --require-hashes \
+            --requirements /tmp/halo-build-requirements.txt
+          uv pip install --no-build-isolation \
             --python /tmp/halo-artifact-venv/bin/python \
             --require-hashes \
             --requirements /tmp/halo-runtime-requirements.txt

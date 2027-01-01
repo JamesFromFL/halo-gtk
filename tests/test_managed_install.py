@@ -490,12 +490,16 @@ def test_build_commands_pin_tools_and_frozen_lock(manager, tmp_path, monkeypatch
     assert calls[0][0] == ["pinned-uv", "--version"]
     assert calls[1][0][-3:] == ["lock", "--check", "--offline"]
     assert "--system-site-packages" in calls[2][0]
-    assert calls[3][0][-6:] == [
+    assert calls[3][0][-5:] == ["sync", "--frozen", "--only-group", "build", "--no-build"]
+    assert calls[4][0][-9:] == [
         "sync",
         "--frozen",
         "--no-dev",
         "--no-group",
         "audit",
+        "--group",
+        "build",
+        "--no-build-isolation",
         "--no-editable",
     ]
     assert calls[3][1]["env"]["UV_PROJECT_ENVIRONMENT"] == str(release / ".venv")

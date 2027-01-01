@@ -641,11 +641,14 @@ distribution Python that can import its installed GObject bindings:
 ```sh
 uv venv --python "$(command -v python3)" --system-site-packages
 uv lock --check
-uv sync --frozen --no-group audit
+uv sync --frozen --only-group build --no-build --inexact
+uv sync --frozen --no-group audit --group build --no-build-isolation
 .venv/bin/halo-gtk
 ```
 
-The final command launches the application and can use your normal account
+The first sync installs the build tools from locked wheels. The second uses
+those tools for Halo and the source-only dependency without fetching extra
+build requirements. The final command launches the application and can use your normal account
 configuration. For automated qualification, isolate HOME/XDG directories and
 use synthetic clients and media instead of the installed account.
 
