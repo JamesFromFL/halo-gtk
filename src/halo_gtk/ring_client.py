@@ -280,11 +280,26 @@ def _prepare_ring(auth):
     return ring
 
 
+def _flush_rotation(client, generation):
+    if not _is_active_client_generation(client, generation):
+        raise SessionSupersededError("Ring session was superseded")
+    pending = getattr(client, "_unsaved_rotation", None)
+    if pending is not None:
+        _persist_token(client, pending)
+        client._unsaved_rotation = None
+
+
 def _save_token_for_client(client: RingClient, generation: int, token: dict) -> None:
     def persist():
-        if not _is_active_client_generation(client, generation):
-            raise SessionSupersededError("Ring session was superseded")
-        _persist_token(client, token)
+        # This worker serializes all keyring access. A newer rotation replaces
+        # any pending write, never the other way around.
+        client._unsaved_rotation = dict(token)
+        try:
+            _flush_rotation(client, generation)
+        except SessionSupersededError:
+            raise
+        except Exception:
+            _flush_rotation(client, generation)
 
     write = _credential_worker.submit(persist)
     writes = _REFRESH_WRITES.get()
@@ -541,6 +556,14 @@ def logout_client(*, expected_client: RingClient | None = None) -> bool:
 
 def shutdown_client() -> None:
     """Invalidate session work and stop the active client without clearing secrets."""
+    owner = get_client()
+    if owner is not None and getattr(owner, "_unsaved_rotation", None) is not None:
+        try:
+            _credential_worker.submit(_flush_rotation, owner, owner._published_generation).result(
+                timeout=2
+            )
+        except Exception:
+            _log.warning("Could not save the latest Ring sign-in during shutdown")
     global _active_client_generation, _client, _session_generation
     with _alarm_command_lock, _session_lock:
         _session_generation += 1
@@ -679,6 +702,7 @@ class RingClient:
         self._authenticated = False
         self._token_updater = token_updater or _save_token
         self._pending_auth_token: dict | None = None
+        self._unsaved_rotation: dict | None = None
         self._history_profile: str | None = None
         self._history_username: str | None = None
         self._local_alarm_history = None

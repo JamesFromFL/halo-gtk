@@ -243,3 +243,21 @@ async def test_cancelled_caller_leaves_renewal_running(signed_out, monkeypatch):
             break
         await asyncio.sleep(0.005)
     assert saved == [{"value": "rotated"}]
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_rotation_retries_latest_save_before_shutdown(signed_out, monkeypatch, failures):
+    client = rc.RingClient()
+    client._published_generation = 0
+    monkeypatch.setattr(rc, "_client", client)
+    save = Mock(side_effect=[OSError()] * failures + [None])
+    monkeypatch.setattr(rc, "_save_token", save)
+    if failures == 2:
+        with pytest.raises(OSError):
+            rc._save_token_for_client(client, 0, {"value": "latest"})
+    else:
+        rc._save_token_for_client(client, 0, {"value": "latest"})
+    assert save.call_count == 2
+    rc.shutdown_client()
+    assert save.call_count == failures + 1
+    assert save.call_args.args == ({"value": "latest"},)
