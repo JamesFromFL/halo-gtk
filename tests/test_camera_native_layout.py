@@ -781,3 +781,43 @@ def test_keyboard_reorder_keeps_the_focused_tile_in_the_grid(isolated_native_ui,
         page._privacy_watch.close()
         page._clear_grid()
         window.destroy()
+
+
+def test_camera_wall_refresh_and_layout_keep_active_tiles(isolated_native_ui, monkeypatch):
+    from halo_gtk import cameras_page
+    from halo_gtk.view_reads import ReadState
+
+    devices = [SimpleNamespace(id=i, family="doorbots", name=f"Camera {i}") for i in (1, 2)]
+    client = grant(SimpleNamespace(all_devices=devices, is_authenticated=True), *devices)
+    monkeypatch.setattr(ring_client, "get_client", lambda: client)
+    monkeypatch.setattr(cameras_page, "get_client", lambda: client)
+    page = CamerasPage(lambda *_: None, show_monitoring_controls=True)
+    page._event_client = client
+    monkeypatch.setattr(page, "_queue_snapshot_load", lambda *_a, **_k: None)
+    pending = []
+    monkeypatch.setattr(page._inventory_reads, "start", lambda _, deliver: pending.append(deliver))
+    try:
+        page._populate_devices(devices)
+        original = page._cards.copy()
+        page._monitoring_active = True
+        page._active_monitoring_stream_ids = {1, 2}
+        page.refresh()
+        assert page._cards == original
+        pending.pop()(SimpleNamespace(state=ReadState.READY, value=devices))
+        assert page._cards == original and page._monitoring_active
+        page._live_camera_ids = {2}
+        starts = []
+        monkeypatch.setattr(page, "_start_selected_monitoring_streams", lambda: starts.append(2))
+        page._populate_devices(page._devices)
+        assert page._cards[2] is original[2]
+        assert page._active_monitoring_stream_ids == {2}
+        assert starts == [2]
+        page._monitoring_active = True
+        page.refresh()
+        page.stop_live_monitoring()
+        pending.pop()(SimpleNamespace(state=ReadState.READY, value=devices))
+        assert not page._monitoring_active and starts == [2]
+    finally:
+        page._event_client = None
+        page._privacy_watch.close()
+        page._clear_grid()

@@ -1407,7 +1407,8 @@ class CamerasPage(Gtk.Box):
         self._requested_controls = None
         self._refresh_density_control_labels()
         client = get_client()
-        if self._preference_generation != getattr(client, "_published_generation", None):
+        same_account = self._preference_generation == getattr(client, "_published_generation", None)
+        if not same_account:
             # Discard an unfinished drag before changing account profiles.
             self._layout_editing = False
             self._layout_btn.set_active(False)
@@ -1419,14 +1420,19 @@ class CamerasPage(Gtk.Box):
             return
 
         self._activate_snapshot_updates(client)
-        self._inventory_bound = False
+        # A settings refresh is not a request to close or reopen any streams.
+        reconcile = same_account and self._inventory_bound and self._monitoring_active
         self._devices_request_generation += 1
         generation = self._devices_request_generation
-        self._status_page.set_title("Loading…")
-        self._status_page.set_description("")
-        self._status_page.set_visible(True)
-        self._scroll.set_visible(False)
-        self._clear_grid()
+        if reconcile:
+            self._rebuild_grid()
+        else:
+            self._inventory_bound = False
+            self._status_page.set_title("Loading…")
+            self._status_page.set_description("")
+            self._status_page.set_visible(True)
+            self._scroll.set_visible(False)
+            self._clear_grid()
         self._update_monitoring_buttons()
 
         def read(cancel):
@@ -1438,9 +1444,12 @@ class CamerasPage(Gtk.Box):
             if client is not get_client():
                 return
             if outcome.state is not ReadState.READY:
-                self._show_fetch_error(outcome.message, generation)
+                if reconcile and generation == self._devices_request_generation:
+                    show_toast(self, "Could not refresh cameras.")
+                else:
+                    self._show_fetch_error(outcome.message, generation)
             elif outcome.value is not None:
-                self._populate_devices(outcome.value, generation)
+                self._populate_devices(outcome.value, generation, reconcile=reconcile)
 
         self._inventory_reads.start(read, deliver)
 
@@ -1504,10 +1513,16 @@ class CamerasPage(Gtk.Box):
         )
         self._devices = ordered
         visible_devices = self._visible_devices(ordered)
+        # Layout changes keep shared tiles and release streams no longer in
+        # the selection. Cleanup can synchronously update monitoring status.
+        was_monitoring = self._monitoring_active
+        selected_ids = set(self._current_live_camera_ids()) if was_monitoring else set()
         retained = {
             device.id
             for device in visible_devices
-            if reconcile and device.id in self._cards and self._cards[device.id].device is device
+            if (reconcile or device.id in selected_ids)
+            and device.id in self._cards
+            and self._cards[device.id].device is device
         }
         self._clear_grid(retained)
         if reconcile:
@@ -1562,7 +1577,7 @@ class CamerasPage(Gtk.Box):
             not reconcile
             and self._show_monitoring_controls
             and not requested
-            and (self._monitoring_active or _cfg.load().get("live_monitoring_autostart", False))
+            and (was_monitoring or _cfg.load().get("live_monitoring_autostart", False))
         ):
             if self._can_start_live_monitoring():
                 self._monitoring_active = True
