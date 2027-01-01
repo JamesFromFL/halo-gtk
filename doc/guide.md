@@ -318,8 +318,9 @@ running on the wall. **Stop** ends that camera in both views and releases
 talkback. **Stop All** ends the other monitored streams too.
 
 Hold the microphone button to talk and release it to stop. With the button
-focused, hold Space to talk. Moving focus away ends transmission. Mute and
-unmute to retry if the local audio output disconnects. Video continues while
+focused, hold Space to talk. Moving focus away ends transmission. Halo allows
+three seconds for a local sound device to start. Mute and unmute to retry if
+the local audio output disconnects. Video continues while
 the sound device is unavailable.
 
 With layout editing enabled, focus a camera tile and use the arrow keys to

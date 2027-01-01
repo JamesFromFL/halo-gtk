@@ -294,3 +294,85 @@ def test_talk_control_tracks_capture_until_release_and_drops_late_callbacks(monk
     assert len(callbacks) == 2 and calls == ["stop", "stop"]
     assert states == ["starting", "active", "stopped", "starting", "stopped"]
     assert messages == ["Microphone off. Check your input device, then hold to retry."]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["released", "timeout", "revoked"])
+async def test_blocking_input_start_cannot_stall_loop_or_revive_track(monkeypatch, outcome):
+    import threading
+
+    entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+
+    def set_state(state):
+        if state == ring_media.Gst.State.PLAYING:
+            entered.set()
+            release.wait(1)
+        else:
+            closed.set()
+
+    pipeline = SimpleNamespace(get_by_name=lambda _: object(), set_state=set_state)
+    monkeypatch.setattr(ring_media.Gst, "parse_launch", lambda _: pipeline)
+    monkeypatch.setattr(ring_media, "MIC_START_TIMEOUT", 0.12)
+    allowed = True
+    track = ring_media.MicrophoneTrack(capture_allowed=lambda: allowed)
+    task = asyncio.create_task(track.start_capture())
+    try:
+        assert await asyncio.to_thread(entered.wait, 0.5)
+        assert not task.done()
+        if outcome == "released":
+            await track.stop_capture()
+        if outcome == "revoked":
+            allowed = False
+        result = await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 0.5)
+        assert isinstance(result[0], Exception)
+        assert not track._active and not any(bytes((await track.recv()).planes[0]))
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await track.stop_capture()
+    assert await asyncio.to_thread(closed.wait, 0.5)
+
+
+def test_unmute_returns_before_blocked_output_and_mute_discards_late_start(monkeypatch):
+    import threading
+
+    entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+
+    def set_state(state):
+        if state == live_stream.Gst.State.PLAYING:
+            entered.set()
+            release.wait(1)
+        else:
+            closed.set()
+
+    bus = SimpleNamespace(
+        add_signal_watch=lambda: None,
+        connect=lambda *_: 1,
+        disconnect=lambda *_: None,
+        remove_signal_watch=lambda: None,
+    )
+    pipeline = SimpleNamespace(
+        get_by_name=lambda _: SimpleNamespace(set_property=lambda *_: None),
+        set_state=set_state,
+        get_bus=lambda: bus,
+    )
+    monkeypatch.setattr(live_stream.Gst, "parse_launch", lambda _: pipeline)
+    monkeypatch.setattr(live_stream, "_audio_sink_description", lambda: "fakesink")
+    timers = []
+    monkeypatch.setattr(
+        live_stream.GLib, "timeout_add", lambda delay, cb, *args: timers.append(lambda: cb(*args))
+    )
+    view = LiveStreamView.__new__(LiveStreamView)
+    view._resources = SimpleNamespace(token=1)
+    view._audio_pipeline = view._audio_appsrc = view._audio_watch = None
+    view._privacy_current = lambda *_: True
+    try:
+        view.set_volume(0.5)
+        assert entered.wait(0.5)
+        assert view._audio_appsrc is None and timers
+        view.set_volume(0)
+    finally:
+        release.set()
+        view._stop_audio_output()
+    assert closed.wait(0.5)
+    assert not timers[0]() and view._audio_appsrc is None

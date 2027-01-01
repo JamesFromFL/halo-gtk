@@ -32,6 +32,7 @@ from halo_gtk.frame_timing import FrameClock  # noqa: E402
 
 # Importing the media module applies the validated aiortc compatibility patches.
 from halo_gtk.ring_media import (  # noqa: E402
+    AudioStartup,
     MicrophoneTrack,
     activate_ring_camera_speaker,
     audio_frame_to_s16le_interleaved,
@@ -204,6 +205,7 @@ class LiveStreamView(Gtk.Box):
         self._audio_appsrc: Gst.Element | None = None
         self._vol_element: Gst.Element | None = None
         self._audio_pipeline = None
+        self._audio_startup = None
         self._audio_watch = None
         self._requested_volume = 0.0
         self._bus: Gst.Bus | None = None
@@ -290,6 +292,7 @@ class LiveStreamView(Gtk.Box):
         previous = self._resources
         self._resources = None
         if previous is not None:
+            self._stop_audio_output()
             self._schedule_cleanup(previous)
         self._device = device
         self._last_frame_rgb = None
@@ -411,31 +414,46 @@ class LiveStreamView(Gtk.Box):
             self._stop_audio_output()
             return
         try:
-            if self._audio_pipeline is None:
-                pipeline = Gst.parse_launch(
+            if self._audio_pipeline is not None:
+                self._vol_element.set_property("volume", self._requested_volume)
+            elif getattr(self, "_audio_startup", None) is None:
+                self._audio_startup = AudioStartup(
                     f"{AUDIO_SOURCE}! queue max-size-time=500000000 max-size-buffers=0 "
                     "max-size-bytes=0 leaky=downstream ! audioconvert ! audioresample "
                     f"! volume name=vol ! {_audio_sink_description()}"
                 )
-                self._audio_pipeline = pipeline
-                self._vol_element = pipeline.get_by_name("vol")
-                self._vol_element.set_property("volume", self._requested_volume)
-                bus = pipeline.get_bus()
-                bus.add_signal_watch()
-                self._audio_watch = (
-                    bus,
-                    bus.connect("message::error", self._on_audio_error, resources.token),
-                )
-                if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
-                    raise RuntimeError("Audio output could not start")
-                self._audio_appsrc = pipeline.get_by_name("asrc")
-            else:
-                self._vol_element.set_property("volume", self._requested_volume)
-        except (GLib.Error, RuntimeError) as exc:
-            _log.warning("Local audio output failed: %s", exc)
+                GLib.timeout_add(20, self._finish_audio_start, resources, self._audio_startup)
+        except (GLib.Error, RuntimeError):
             self._audio_unavailable()
 
+    def _finish_audio_start(self, resources, startup):
+        if startup is not self._audio_startup:
+            return GLib.SOURCE_REMOVE
+        if resources is not self._resources or not self._privacy_current(resources, "audio"):
+            self._stop_audio_output()
+            return GLib.SOURCE_REMOVE
+        if startup.pending:
+            return GLib.SOURCE_CONTINUE
+        self._audio_startup = None
+        try:
+            pipeline = self._audio_pipeline = startup.claim()
+            self._vol_element = pipeline.get_by_name("vol")
+            self._vol_element.set_property("volume", self._requested_volume)
+            bus = pipeline.get_bus()
+            bus.add_signal_watch()
+            self._audio_watch = (
+                bus,
+                bus.connect("message::error", self._on_audio_error, resources.token),
+            )
+            self._audio_appsrc = pipeline.get_by_name("asrc")
+        except (GLib.Error, RuntimeError):
+            self._audio_unavailable()
+        return GLib.SOURCE_REMOVE
+
     def _stop_audio_output(self):
+        if getattr(self, "_audio_startup", None) is not None:
+            self._audio_startup.cancel()
+            self._audio_startup = None
         pipeline = getattr(self, "_audio_pipeline", None)
         self._audio_appsrc = None
         self._vol_element = None
@@ -515,7 +533,10 @@ class LiveStreamView(Gtk.Box):
                     if set_ready is not None:
                         set_ready(lambda: self._talkback_outcome(resources, generation, "active"))
                     await resources.mic_track.start_capture()
-                    if not self._talkback_request_is_current(resources, generation):
+                    if (
+                        resources.talkback_generation == generation
+                        and not self._talkback_request_is_current(resources, generation)
+                    ):
                         await resources.mic_track.stop_capture()
         except asyncio.CancelledError:
             if resources.talkback_generation == generation and resources.mic_track is not None:

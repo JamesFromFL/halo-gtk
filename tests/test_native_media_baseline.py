@@ -377,6 +377,7 @@ def test_native_live_audio_failure_preserves_video_and_can_reopen_output(monkeyp
         view.set_volume(0)
         assert view._audio_pipeline is None
         view.set_volume(0.5)
+        _wait_until(lambda: view._audio_watch is not None)
         old_bus = view._audio_watch[0]
         message = Gst.Message.new_error(
             view._audio_pipeline, GLib.Error("synthetic output failure"), ""
@@ -391,6 +392,7 @@ def test_native_live_audio_failure_preserves_video_and_can_reopen_output(monkeyp
         )
         _wait_until(lambda: view._paintable.get_intrinsic_width() == 16)
         view.set_volume(0.5)
+        _wait_until(lambda: view._audio_watch is not None)
         assert view._audio_watch[0] != old_bus
         view._on_audio_error(old_bus, message, view._stream_token)
         assert view._audio_pipeline is not None

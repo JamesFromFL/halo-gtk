@@ -17,6 +17,7 @@ import functools
 import inspect
 import json
 import logging
+import threading
 import time
 from importlib import metadata as importlib_metadata
 
@@ -399,6 +400,78 @@ def audio_frame_channels(frame, arr) -> int:
     return 1
 
 
+_audio_workers = threading.BoundedSemaphore(8)
+
+
+class AudioStartup:
+    """Hand a started pipeline to one owner, or discard a late native result."""
+
+    def __init__(self, description, *, allowed=lambda: True):
+        self.deadline = privacy_time() + MIC_START_TIMEOUT
+        self._ready = threading.Event()
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._pipeline = None
+        if not _audio_workers.acquire(blocking=False):
+            raise RuntimeError("Audio startup busy")
+        try:
+            threading.Thread(
+                target=self._start,
+                args=(description, allowed),
+                name="halo-audio-start",
+                daemon=True,
+            ).start()
+        except Exception:
+            _audio_workers.release()
+            raise
+
+    def _start(self, description, allowed):
+        pipeline = None
+        try:
+            pipeline = Gst.parse_launch(description)
+            if self._cancelled or self.expired or not allowed():
+                return
+            if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+                return
+            if not allowed():
+                return
+            with self._lock:
+                if not self._cancelled and not self.expired:
+                    self._pipeline, pipeline = pipeline, None
+        except Exception as exc:
+            _log.debug("Local audio startup failed (%s)", type(exc).__name__)
+        finally:
+            try:
+                if pipeline is not None:
+                    pipeline.set_state(Gst.State.NULL)
+            finally:
+                _audio_workers.release()
+                self._ready.set()
+
+    @property
+    def expired(self):
+        return privacy_time() >= self.deadline
+
+    @property
+    def pending(self):
+        return not self._ready.is_set() and not self.expired and not self._cancelled
+
+    def cancel(self):
+        with self._lock:
+            self._cancelled = True
+            pipeline, self._pipeline = self._pipeline, None
+        if pipeline is not None:
+            pipeline.set_state(Gst.State.NULL)
+
+    def claim(self):
+        with self._lock:
+            if self._pipeline is not None and not self.expired:
+                pipeline, self._pipeline = self._pipeline, None
+                return pipeline
+        self.cancel()
+        raise RuntimeError("Audio pipeline could not start")
+
+
 class MicrophoneTrack(AudioStreamTrack):
     """AudioStreamTrack that captures from the system microphone via GStreamer pulsesrc.
 
@@ -413,6 +486,7 @@ class MicrophoneTrack(AudioStreamTrack):
         super().__init__()
         self._capture_allowed = capture_allowed or (lambda: True)
         self._active = False
+        self._mic_startup = None
         self._mic_pipeline: Gst.Pipeline | None = None
         self._mic_appsink: Gst.Element | None = None
         self._pending_pcm = bytearray()
@@ -437,19 +511,30 @@ class MicrophoneTrack(AudioStreamTrack):
             raise RuntimeError("Ring privacy does not allow microphone capture")
         if self._active:
             return
-        pipeline = Gst.parse_launch(
+        if self._mic_startup is not None:
+            self._mic_startup.cancel()
+        startup = self._mic_startup = AudioStartup(
             "pulsesrc blocksize=1920 "
             "! audioconvert "
             "! audioresample "
             "! capsfilter caps=audio/x-raw,format=S16LE,rate=48000,channels=1,layout=interleaved "
-            "! appsink name=sink emit-signals=false max-buffers=4 drop=true"
+            "! appsink name=sink emit-signals=false max-buffers=4 drop=true",
+            allowed=self._capture_allowed,
         )
+        try:
+            while startup.pending and self._capture_allowed():
+                await asyncio.sleep(0.01)
+            if not self._capture_allowed() or startup is not self._mic_startup:
+                raise RuntimeError("Microphone startup withdrawn")
+            pipeline = startup.claim()
+        finally:
+            startup.cancel()
+            if self._mic_startup is startup:
+                self._mic_startup = None
         try:
             appsink = pipeline.get_by_name("sink")
             if appsink is None:
                 raise RuntimeError("Microphone pipeline did not provide an audio sink")
-            if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
-                raise RuntimeError("Microphone pipeline could not start")
             if not self._capture_allowed():
                 raise RuntimeError("Ring privacy changed during microphone startup")
         except BaseException:
@@ -458,7 +543,7 @@ class MicrophoneTrack(AudioStreamTrack):
         self._mic_pipeline = pipeline
         self._mic_appsink = appsink
         self._active = True
-        self._capture_deadline = privacy_time() + MIC_START_TIMEOUT
+        self._capture_deadline = startup.deadline
         self._capture_monitor = asyncio.create_task(self._watch_capture(pipeline))
         _log.debug("Waiting for microphone input")
 
@@ -494,6 +579,9 @@ class MicrophoneTrack(AudioStreamTrack):
     async def stop_capture(self) -> None:
         """Stop mic capture and revert to silence."""
         self._active = False
+        if self._mic_startup is not None:
+            self._mic_startup.cancel()
+            self._mic_startup = None
         self._capture_deadline = None
         self._on_capture_ready = self._on_capture_error = None
         self._pending_pcm.clear()
