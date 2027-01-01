@@ -130,11 +130,10 @@ def test_camera_power_status_treats_external_power_without_battery_as_hardwired(
     assert status.tooltip == "Plugged-In / Hardwired"
 
 
-def test_camera_power_status_uses_capability_to_classify_wired_devices():
-    status = power_status.camera_power_status(_Device(100, battery_capable=False))
-
-    assert status.icon_name == "ac-adapter-symbolic"
-    assert status.tooltip == "Plugged-In / Hardwired"
+@pytest.mark.parametrize("percent", [15, 100, None])
+def test_camera_power_status_does_not_infer_hardwiring_from_capability(percent):
+    status = power_status.camera_power_status(_Device(percent, battery_capable=False))
+    assert status.tooltip == (f"Battery: {percent}%" if percent is not None else "Unknown / Error")
 
 
 @pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])

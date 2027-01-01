@@ -67,10 +67,7 @@ def _is_hardwired(device: Any) -> bool:
     attrs = _device_attrs(device) or {}
     settings = _dict_value(attrs, "settings")
 
-    if str(settings.get("power_mode") or "").lower() in {"wired", "hardwired", "plugged_in"}:
-        return True
-
-    return _battery_capability(device) is False
+    return str(settings.get("power_mode") or "").lower() in {"wired", "hardwired", "plugged_in"}
 
 
 def _has_external_power(device: Any) -> bool:
