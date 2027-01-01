@@ -619,6 +619,9 @@ class IntercomService:
         ):
             return None
         device = self._snapshot.find_device(api_id)
+        cutoff = self._elapsed_clock() - 300
+        while self._events and next(iter(self._events.values())) <= cutoff:
+            self._events.popitem(last=False)
         if device and (api_id, device.identity_epoch, kind, event_id) in self._events:
             return None
         return IntercomPush(api_id, device_kind, kind, event_id, timestamp)

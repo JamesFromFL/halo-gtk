@@ -537,3 +537,15 @@ async def test_call_alerts_survive_inventory_errors_and_clock_skew_without_grant
     assert service.snapshot.find_device(42).unavailable_reason == "refresh-required"
     assert not service.observe_event(event(state, id=2, now=wall[0] + 301))
     assert not gateway.writes
+
+
+@pytest.mark.asyncio
+async def test_reused_unlock_event_id_expires_after_the_replay_window(state):
+    service, gateway, elapsed, wall, _ = state
+    await ready(state)
+    assert service.observe_event(event(state, kind="intercom_unlock"))
+    for delta, expected in [(299, False), (2, True)]:
+        elapsed[0] += delta
+        wall[0] += delta
+        assert bool(service.observe_event(event(state, kind="intercom_unlock"))) is expected
+    assert gateway.writes == 0
