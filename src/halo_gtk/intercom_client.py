@@ -188,11 +188,7 @@ class IntercomClientState:
             omitted = 0
             for event, epoch in self._pending_events.values():
                 device = snapshot.find_device(event.doorbot_id)
-                if (
-                    device is None
-                    or device.stale
-                    or (epoch is not None and device.identity_epoch != epoch)
-                ):
+                if device is None or (epoch is not None and device.identity_epoch != epoch):
                     omitted += 1
                     continue
                 self._observe(service, event, generation)

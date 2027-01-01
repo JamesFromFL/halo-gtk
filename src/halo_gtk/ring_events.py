@@ -101,6 +101,46 @@ def _positive_id(value):
     return None
 
 
+def active_intercom_alerts(rows, now: float) -> list[dict]:
+    """Keep live handset dings separate from camera enrichment and media."""
+    alerts = []
+    for row in rows:
+        if not isinstance(row, Mapping) or normalized_event_kind(row) != "ding":
+            continue
+        kind = row.get("device_kind")
+        if not isinstance(kind, str) or not kind.startswith("intercom_"):
+            continue
+        device, event_id = _positive_id(row.get("doorbot_id")), _positive_id(row.get("id"))
+        start, duration = row.get("now"), row.get("expires_in")
+        if (
+            not device
+            or not event_id
+            or type(start) not in (int, float)
+            or type(duration) not in (int, float)
+        ):
+            continue
+        try:
+            if (
+                0 < start <= now + 300
+                and duration > 0
+                and now < start + duration
+                and isfinite(start + duration)
+            ):
+                alerts.append(
+                    dict(
+                        doorbot_id=device,
+                        id=event_id,
+                        device_kind=kind,
+                        kind="ding",
+                        now=start,
+                        is_update=row.get("is_update"),
+                    )
+                )
+        except OverflowError:
+            continue
+    return alerts
+
+
 def active_camera_alerts(rows, device_ids, now: float) -> list[CameraEvent]:
     """Read only unexpired camera events from Ring's active dings response."""
     if not isinstance(rows, list):

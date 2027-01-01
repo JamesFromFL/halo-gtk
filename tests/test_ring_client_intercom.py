@@ -206,3 +206,25 @@ async def test_backlogged_desktop_delivery_is_bounded_and_fenced_on_retirement(m
         assert not callback(*args)
     await client._intercoms.close()
     await client._get_ring_json_transport().close()
+
+
+@pytest.mark.asyncio
+async def test_polled_intercom_push_reaches_known_stale_handset(monkeypatch, jobs):
+    from halo_gtk.ring_events import active_intercom_alerts
+
+    auth, calls, _ = fake_auth(Response(json.dumps(inventory()).encode()), Response(status=503))
+    client = active(monkeypatch, auth)
+    snapshot = await client._intercoms.refresh()
+    service = client._intercoms._service
+    monkeypatch.setattr(service, "_elapsed_clock", lambda: snapshot.read_retry_after + 120)
+    row = dict(push(), expires_in=30)
+    alerts = active_intercom_alerts(
+        [row, dict(row, expires_in=0), dict(row, now=row["now"] - 60)], row["now"] - 10
+    )
+    assert len(alerts) == 1
+    client._on_ring_event(alerts[0])
+    await client._intercoms._event_task
+    assert len(client.get_intercom_snapshot().find_device(42).observations) == 1
+    assert len(calls) == 2 and client._intercoms._event_task is None
+    await client._intercoms.close()
+    await client._get_ring_json_transport().close()

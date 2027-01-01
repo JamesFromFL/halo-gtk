@@ -522,3 +522,18 @@ async def test_rate_limit_backoff_applies_to_manual_refresh_and_new_approval(sta
     assert (await request(state)).code == "retry-later"
     await service.refresh(force=True)
     assert gateway.reads == gateway.writes == 1
+
+
+@pytest.mark.asyncio
+async def test_call_alerts_survive_inventory_errors_and_clock_skew_without_granting_access(state):
+    service, gateway, now, wall, _ = state
+    await ready(state)
+    now[0] += 120
+    gateway.read_error = IntercomRestError("http-401", status=401)
+    await service.refresh()
+    assert not service.snapshot.complete
+    assert service.observe_event(event(state, now=wall[0] + 45)) is not None
+    assert service.snapshot.find_device(42).stale
+    assert service.snapshot.find_device(42).unavailable_reason == "refresh-required"
+    assert not service.observe_event(event(state, id=2, now=wall[0] + 301))
+    assert not gateway.writes

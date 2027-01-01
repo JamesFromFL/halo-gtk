@@ -109,6 +109,7 @@ from halo_gtk.push_listener import (
 from halo_gtk.ring_events import (
     RecentCameraActivity,
     active_camera_alerts,
+    active_intercom_alerts,
     camera_event,
     event_field,
 )
@@ -2752,7 +2753,9 @@ class RingClient:
             for device in self.all_devices
             if getattr(device, "family", None) in CAMERA_FAMILIES
         )
-        return active_camera_alerts(ring.dings_data, cameras, time.time())
+        now = time.time()
+        rows = ring.dings_data
+        return active_camera_alerts(rows, cameras, now) + active_intercom_alerts(rows, now)
 
     def _on_listener_event(self, generation, revision, event) -> None:
         if self._event_listener_revision == revision and _is_active_client_generation(

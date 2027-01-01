@@ -614,7 +614,7 @@ class IntercomService:
             or type(event_id) is not int
             or event_id <= 0
             or type(timestamp) not in (int, float)
-            or not now - 300 <= timestamp <= now + 5
+            or not now - 300 <= timestamp <= now + 300
             or event_field(event, "is_update") is True
         ):
             return None
@@ -642,7 +642,7 @@ class IntercomService:
         if event is None:
             return None
         device = self.event_device(event.doorbot_id)
-        if device is None or device.stale or device.kind != event.device_kind:
+        if device is None or device.kind != event.device_kind:
             return None
         key = (device.api_id, device.identity_epoch, event.kind, event.id)
         self._events[key] = self._elapsed_clock()
