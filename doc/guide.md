@@ -473,9 +473,11 @@ Overview and Security give active sensor signals priority over the panel mode.
 A missed inventory deadline marks affected readings stale. A disconnected
 lighting bridge can leave the location incomplete while healthy sensors
 continue to report changes. Overview keeps current panel modes and delays
-visible when a bridge or another location is offline. If the connection drops during an alarm, Overview and Security retain the
-last signal with the local time Halo observed it. Check Ring for current
-status and any missed events.
+visible when a bridge or another location is offline. It lists a single
+unavailable location by name when possible and counts multiple unavailable
+locations separately from device issues. If the connection drops during
+an alarm, Overview and Security retain the last signal with the local time
+Halo observed it. Check Ring for current status and any missed events.
 
 Recognized current Alarm signals can produce desktop alerts while Halo runs.
 By default, **Alarm Connection Loss** warns once after three minutes without a

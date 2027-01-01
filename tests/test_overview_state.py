@@ -126,7 +126,9 @@ def test_stale_observations_take_priority_over_retained_transition(stale_source)
 
     assert result == SecuritySummary(
         "Security status needs attention",
-        "Some observations are unavailable or out of date.",
+        "Some observations are unavailable or out of date."
+        if stale_source == "service"
+        else "Home unavailable",
         "warning",
     )
 
@@ -247,3 +249,61 @@ def test_lighting_only_locations_do_not_request_alarm_attention():
     )
     missing = replace(lights, assets=(replace(lights.assets[0], kind="base_station_v1"),))
     assert security_summary(_snapshot(missing), signed_in=True).severity == "warning"
+
+
+def _offline(name):
+    loc = _location(name)
+    return replace(
+        loc,
+        connection=AlarmConnectionStatus.OFFLINE,
+        assets=(replace(loc.assets[0], connection=AlarmConnectionStatus.OFFLINE),),
+    )
+
+
+def test_unavailable_home_is_named_alongside_the_reporting_home():
+    snapshot = _snapshot(_offline("Cabin"), _location(), status=AlarmServiceStatus.DEGRADED)
+    assert security_summary(snapshot, signed_in=True) == SecuritySummary(
+        "Alarm disarmed", "Home · Reported by Ring · Cabin unavailable", "warning"
+    )
+
+
+@pytest.mark.parametrize(
+    "missing,detail",
+    [
+        ((_offline("Cabin"),), "Cabin unavailable"),
+        ((replace(_offline("Cabin"), name=""),), "1 location unavailable"),
+        ((_offline("Cabin"), _offline("Shop")), "2 locations unavailable"),
+    ],
+)
+def test_location_total_includes_unavailable_homes(missing, detail):
+    snapshot = _snapshot(
+        _location(), _location("Office"), *missing, status=AlarmServiceStatus.DEGRADED
+    )
+    summary = security_summary(snapshot, signed_in=True)
+    assert summary.title == f"{len(snapshot.locations)} security locations"
+    assert detail in summary.detail and "devices unavailable" not in summary.detail
+    assert summary.severity == "warning"
+
+
+def test_entry_delay_keeps_home_and_device_gaps_distinct():
+    home = replace(_location(phase=AlarmPhase.ENTRY_DELAY), inventory=AlarmInventoryStatus.PARTIAL)
+    snapshot = _snapshot(home, _offline("Cabin"), status=AlarmServiceStatus.DEGRADED)
+    summary = security_summary(snapshot, signed_in=True)
+    assert summary.title == "Entry delay"
+    assert "Cabin unavailable" in summary.detail
+    assert "Some devices unavailable" in summary.detail
+    assert summary.severity == "warning"
+
+
+@pytest.mark.parametrize(
+    "locations,detail",
+    [
+        ((_offline("Cabin"),), "Cabin unavailable"),
+        ((_offline("Cabin"), _offline("Office")), "2 locations unavailable"),
+    ],
+)
+def test_all_locations_offline_do_not_imply_a_current_mode(locations, detail):
+    summary = security_summary(
+        _snapshot(*locations, status=AlarmServiceStatus.OFFLINE), signed_in=True
+    )
+    assert summary == SecuritySummary("Security status needs attention", detail, "warning")

@@ -72,8 +72,21 @@ def security_summary(snapshot: AlarmAccountSnapshot | None, *, signed_in: bool) 
     locations = tuple(loc for loc in locations if not loc.lighting_only)
     if not locations:
         return SecuritySummary("Smart Lighting", "Open Devices to manage lights and groups.")
-    current = tuple(loc for loc in locations if loc.panel_current)
-    if not current or snapshot.status not in {
+    current = []
+    missing = []
+    for loc in locations:
+        if loc.panel_current:
+            current.append(loc)
+        else:
+            missing.append(loc.name)
+    unavailable = ""
+    if len(missing) == 1:
+        unavailable = f"{missing[0] or '1 location'} unavailable"
+    elif missing:
+        unavailable = f"{len(missing)} locations unavailable"
+    if not current:
+        return SecuritySummary("Security status needs attention", unavailable, "warning")
+    if snapshot.status not in {
         AlarmServiceStatus.ONLINE,
         AlarmServiceStatus.DEGRADED,
     }:
@@ -82,12 +95,13 @@ def security_summary(snapshot: AlarmAccountSnapshot | None, *, signed_in: bool) 
             "Some observations are unavailable or out of date.",
             "warning",
         )
-    unavailable = len(current) < len(locations) or any(
+    note = f" · {unavailable}" if unavailable else ""
+    if any(
         loc.inventory is not AlarmInventoryStatus.COMPLETE
         or any(asset.stale for asset in loc.assets)
         for loc in current
-    )
-    note = " · Some devices unavailable" if unavailable else ""
+    ):
+        note += " · Some devices unavailable"
     for phase, title, detail in (
         (AlarmPhase.ENTRY_DELAY, "Entry delay", "Check the alarm in Security."),
         (AlarmPhase.EXIT_DELAY, "Alarm arming", "Waiting for the confirmed mode."),
@@ -98,9 +112,9 @@ def security_summary(snapshot: AlarmAccountSnapshot | None, *, signed_in: bool) 
             return SecuritySummary(title, f"{names} · {detail}{note}", "warning")
     if len(current) > 1:
         return SecuritySummary(
-            f"{len(current)} security locations",
+            f"{len(locations)} security locations",
             f"Open Security to check each location's reported mode.{note}",
-            "warning" if unavailable else "neutral",
+            "warning" if note else "neutral",
         )
     loc = current[0]
     name = loc.name or "Ring Alarm"
@@ -116,5 +130,5 @@ def security_summary(snapshot: AlarmAccountSnapshot | None, *, signed_in: bool) 
     return SecuritySummary(
         title,
         f"{name} · Reported by Ring{note}",
-        "warning" if unavailable else "neutral" if loc.mode is AlarmMode.DISARMED else "success",
+        "warning" if note else "neutral" if loc.mode is AlarmMode.DISARMED else "success",
     )
