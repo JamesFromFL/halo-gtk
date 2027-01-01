@@ -1249,9 +1249,9 @@ class RingClient:
 
     def clear_local_alarm_history(self):
         store, guard = self._history_operation()
-        store.clear(guard=guard)
+        repaired = store.clear(guard=guard)
         with guard():
-            return None
+            return repaired
 
     def _history_operation(self, **requirements):
         with _session_lock:

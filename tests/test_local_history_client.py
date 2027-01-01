@@ -73,6 +73,14 @@ def test_default_off_and_only_explicit_fresh_cloud_fetch_is_saved(active):
     assert not active.saved_alarm_history("home").events
 
 
+def test_explicit_clear_reports_only_actual_retention_repairs(active):
+    active.set_local_history_retention(7)
+    assert not active.clear_local_alarm_history()
+    (active._local_alarm_history.path / "policy.json").write_text("{")
+    assert active.clear_local_alarm_history()
+    assert active.local_history_preferences() == {"available": True, "days": 0}
+
+
 @pytest.mark.parametrize("action", ["preferences", "retention", "clear", "load", "save"])
 def test_retired_client_cannot_read_write_or_clear(active, monkeypatch, action):
     active.set_local_history_retention(7)

@@ -55,7 +55,10 @@ responses, credentials and media URLs are excluded. Reads validate size, schema,
 ownership, paths and timestamps before constructing records. Damage to one
 location leaves other locations and retention settings usable. Clear can remove
 an unreadable, user-owned regular history file without opening it, even if
-its permissions have changed.
+its permissions have changed. Clearing all saved history for an account preserves
+valid retention settings. If the account's own regular retention file is damaged,
+Clear replaces it with a private file set to Off. Removing a single location
+never changes account retention.
 
 The bounds are 16 account profiles, 20 locations per profile, 500 events per
 location and 1 MiB per file. Limits keep the newest known event times first,

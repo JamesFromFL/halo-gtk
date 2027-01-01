@@ -194,12 +194,14 @@ def _sync(path: Path):
         os.close(fd)
 
 
-def _write(path: Path, value, *, guard=contextlib.nullcontext):
+def _write(
+    path: Path, value, *, guard=contextlib.nullcontext, repair: os.stat_result | None = None
+):
     encoded = json.dumps(value, ensure_ascii=True, allow_nan=False, sort_keys=True).encode()
     if len(encoded) > MAX_BYTES:
         raise LocalHistoryError("Saved history exceeds its size limit")
     _directory(path.parent, private=True)
-    if path.exists() or path.is_symlink():
+    if repair is None and (path.exists() or path.is_symlink()):
         _read(path)
     fd, temporary = tempfile.mkstemp(prefix=".history-", dir=path.parent)
     try:
@@ -209,6 +211,14 @@ def _write(path: Path, value, *, guard=contextlib.nullcontext):
             stream.flush()
             os.fsync(stream.fileno())
         with guard():
+            if repair is not None:
+                current = path.lstat()
+                if (
+                    not os.path.samestat(current, repair)
+                    or current.st_size != repair.st_size
+                    or current.st_ctime_ns != repair.st_ctime_ns
+                ):
+                    raise LocalHistoryError("Retention changed during repair. Try again.")
             os.replace(temporary, path)
         _sync(path.parent)
     finally:
@@ -489,8 +499,23 @@ class LocalAlarmHistory:
                 coverage=SAVED_COVERAGE,
             )
 
-    def clear(self, location: str | None = None, *, guard=contextlib.nullcontext) -> None:
-        """Explicit clear/revocation may remove a corrupt owned file without parsing it."""
+    def _repair_policy(self, guard) -> bool:
+        path = self.path / "policy.json"
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return False  # Missing already means Off.
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise LocalHistoryError("Refusing to repair an unsafe retention file")
+        try:
+            self._policy()
+        except (LocalHistoryError, PermissionError):
+            _write(path, {"version": 1, "days": 0}, guard=guard, repair=info)
+            return True
+        return False
+
+    def clear(self, location: str | None = None, *, guard=contextlib.nullcontext) -> bool:
+        """Remove owned copies and report whether explicit account-wide Clear reset retention."""
         with self._locked(guard=guard):
             paths = [self._location_path(location)] if location is not None else self._locations()
             for path in paths:
@@ -502,6 +527,7 @@ class LocalAlarmHistory:
                 with guard():
                     path.unlink()
             _sync(self.path)
+            return location is None and self._repair_policy(guard)
 
     def retain_locations(self, locations: set[str], *, guard=contextlib.nullcontext) -> None:
         """Remove copies absent from an authoritative account location inventory."""

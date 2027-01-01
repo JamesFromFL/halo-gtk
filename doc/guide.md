@@ -500,8 +500,10 @@ history read within five minutes. If permission verification expires, choose
 
 Turning retention Off stops new collection and preserves existing copies until
 their original expiry. **Clear saved history** removes copies for the current
-account now. Halo checks expiry for every profile at startup and for the current
-profile on access. Old unbound sessions can continue using live Alarm but need
+account now. Clear keeps a valid retention setting. If the setting is damaged,
+Clear resets it to **Off** so you can choose a new retention period.
+Halo checks expiry for every profile at startup and for the current profile
+on access. Old unbound sessions can continue using live Alarm but need
 a fresh sign-in with Secret Service available before local history is enabled.
 Saved copies are neither an offline authorization system nor a complete Alarm
 archive. See [local history](local-history-design.md) for account binding,

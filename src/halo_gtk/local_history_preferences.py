@@ -176,8 +176,9 @@ class LocalHistoryPreferences(Adw.PreferencesDialog):
         dialog = Adw.AlertDialog(
             heading="Clear saved Alarm history?",
             body="Remove local event copies for this Ring account on this computer. "
-            "Ring cloud history and Alarm settings are unchanged. Saved retention is unchanged, "
-            "so later explicit cloud requests may save new copies.",
+            "Ring cloud history and Alarm settings are unchanged. If the retention setting "
+            "is damaged, Clear resets it to Off. Otherwise it stays the same and later "
+            "cloud requests may save new copies.",
         )
         dialog.add_response("cancel", "Cancel")
         dialog.add_response("clear", "Clear saved history")
@@ -195,10 +196,16 @@ class LocalHistoryPreferences(Adw.PreferencesDialog):
             return
         self._start(self._client.clear_local_alarm_history, self._cleared)
 
-    def _cleared(self, succeeded, _value):
+    def _cleared(self, succeeded, repaired):
         if not succeeded:
             self._message.set_label("Saved history could not be fully cleared. Try again.")
             return
-        self._message.set_label("Saved history cleared. Retention is unchanged.")
+        if repaired:
+            self._loaded(True, {"available": True, "days": 0})
+            self._message.set_label(
+                "Saved history cleared. Damaged retention setting reset to Off."
+            )
+        else:
+            self._message.set_label("Saved history cleared. Retention is unchanged.")
         if self._on_changed is not None:
             self._on_changed()

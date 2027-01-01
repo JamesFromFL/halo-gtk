@@ -175,6 +175,20 @@ def test_dialog_retention_apply_and_clear_are_explicit(monkeypatch, inline_worke
     assert "Retention is unchanged" in obj._message.text
 
 
+def test_clear_reenables_retention_controls_after_policy_repair(monkeypatch, inline_workers):
+    client = SimpleNamespace(
+        get_alarm_snapshot=lambda: SimpleNamespace(generation=1),
+        clear_local_alarm_history=lambda: True,
+    )
+    obj = dialog(client)
+    monkeypatch.setattr(preferences, "get_client", lambda: client)
+    obj._loaded(True, {"available": False, "days": 0, "can_clear": True})
+    assert not obj._save.sensitive
+    obj._clear_response(None, "clear")
+    assert obj._retention.sensitive and obj._save.sensitive
+    assert obj._retention.get_selected() == 0 and "Off" in obj._message.text
+
+
 @pytest.mark.parametrize("retire", ["client", "generation", "closed"])
 def test_dialog_cannot_mutate_after_account_change_or_close(monkeypatch, retire, inline_workers):
     client = SimpleNamespace(

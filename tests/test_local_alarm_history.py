@@ -1,5 +1,6 @@
 """Private saved history never fetches or controls Ring devices."""
 
+import contextlib
 import json
 import stat
 from dataclasses import replace
@@ -346,13 +347,78 @@ def test_damage_is_limited_to_one_location_and_controls_stay_available(store, da
     assert not path.exists() and store.preferences()["days"] == 30
 
 
-def test_damaged_policy_keeps_explicit_clear_available(store):
+@pytest.mark.parametrize("damage", ["{", '{"version":1,"days":99}', "permissions"])
+def test_damaged_policy_keeps_explicit_clear_available(store, damage):
     store.set_retention(7)
     store.save(page())
-    (store.path / "policy.json").write_text("{")
+    policy = store.path / "policy.json"
+    if damage == "permissions":
+        policy.chmod(0)
+    else:
+        policy.write_text(damage)
     assert store.preferences()["can_clear"]
     store.clear()
     assert not store._location_path("one").exists()
+    assert store.preferences() == {"available": True, "days": 0}
+    assert json.loads(policy.read_text()) == {"version": 1, "days": 0}
+    assert stat.S_IMODE(policy.stat().st_mode) == 0o600
+    assert store.annotate_save(page()) == page()
+    assert not store.load("one").events
+    store.set_retention(7)
+    store.save(page())
+    assert store.load("one").events
+
+
+def test_location_revocation_does_not_repair_account_retention(store):
+    store.set_retention(7)
+    store.save(page())
+    store.save(page(location="two"))
+    policy = store.path / "policy.json"
+    policy.write_text("{")
+    store.clear("one")
+    assert policy.read_text() == "{"
+    assert not store.load("one").events and store.load("two").events
+
+
+def test_clear_refuses_policy_symlink(store, tmp_path):
+    store.preferences()
+    target = tmp_path / "outside"
+    target.write_text("keep")
+    policy = store.path / "policy.json"
+    policy.symlink_to(target)
+    with pytest.raises((local.LocalHistoryError, OSError)):
+        store.clear()
+    assert policy.is_symlink() and target.read_text() == "keep"
+
+
+def test_clear_does_not_replace_a_policy_changed_during_repair(store):
+    store.set_retention(7)
+    policy = store.path / "policy.json"
+    policy.write_text("{")
+
+    @contextlib.contextmanager
+    def guard():
+        policy.write_text('{"version":1,"days":30}')
+        yield
+
+    with pytest.raises(local.LocalHistoryError):
+        store.clear(guard=guard)
+    assert store.preferences()["days"] == 30
+
+
+def test_failed_policy_repair_preserves_the_original_and_reports_failure(store, monkeypatch):
+    store.set_retention(7)
+    policy = store.path / "policy.json"
+    policy.write_text("{")
+
+    def fail(*_):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(local.os, "replace", fail)
+    with pytest.raises(OSError):
+        store.clear()
+    assert not store.preferences()["available"] and policy.read_text() == "{"
+    assert not list(store.path.glob(".history-*"))
 
 
 def test_startup_prunes_expired_locations_across_profiles_without_disclosing_history(store):
