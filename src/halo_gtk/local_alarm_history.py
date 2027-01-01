@@ -430,7 +430,11 @@ class LocalAlarmHistory:
                         by_key[record["key"]] = {"event": record, "expires": expires}
             values = sorted(
                 by_key.values(),
-                key=lambda item: (item["event"]["retrieved_at"], item["event"]["key"]),
+                key=lambda item: (
+                    item["event"]["occurred_at"] or 0,
+                    item["event"]["retrieved_at"],
+                    item["event"]["key"],
+                ),
                 reverse=True,
             )
             limited = limited or page.truncated or len(values) > MAX_EVENTS

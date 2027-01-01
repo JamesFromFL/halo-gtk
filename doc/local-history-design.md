@@ -58,7 +58,8 @@ an unreadable, user-owned regular history file without opening it, even if
 its permissions have changed.
 
 The bounds are 16 account profiles, 20 locations per profile, 500 events per
-location and 1 MiB per file. Files are atomically replaced under a private,
+location and 1 MiB per file. Limits keep the newest known event times first,
+using retrieval time to break ties. Files are atomically replaced under a private,
 nonblocking storage lock. Recognized private temporary files left by interrupted
 writes are removed under that lock on the next profile access, including Clear;
 symlinks and unexpected ownership/permissions are rejected. This is fault-fixture

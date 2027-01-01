@@ -370,3 +370,13 @@ def test_startup_prunes_expired_locations_across_profiles_without_disclosing_his
         assert not owner._location_path("one").exists()
         assert owner.load("keep").events
         assert owner.preferences()["days"] == 30
+
+
+def test_loading_older_history_last_does_not_evict_newer_events(store, monkeypatch):
+    monkeypatch.setattr(local, "MAX_EVENTS", 1)
+    store.set_retention(7)
+    store.save(page(key="new", retrieved=NOW - 10))
+    older = page(key="older")
+    past = datetime.fromtimestamp(NOW - 86400, UTC)
+    store.save(replace(older, events=(replace(older.events[0], occurred_at=past),)))
+    assert [event.key for event in store.load("one").events] == ["new"]
