@@ -296,7 +296,8 @@ async def test_battery_stream_requires_current_keep_watching(monkeypatch, action
     view._battery_toast = None
     timeouts = []
 
-    def show_toast(title, *, button_label, callback, timeout=6):
+    def show_toast(title, *, button_label, callback, timeout=6, reminder=False):
+        assert reminder
         actions.append(callback)
         timeouts.append(timeout)
         return SimpleNamespace(

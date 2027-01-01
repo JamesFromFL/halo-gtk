@@ -326,8 +326,9 @@ about every 30 seconds, or every five minutes for cameras running on battery.
 A motion or doorbell event can refresh a visible tile sooner.
 
 Live viewing on battery power stops after ten minutes. The **Still watching?**
-reminder stays available for the final 90 seconds. Choose **Keep watching**
-to start another ten minutes on that camera. The limit applies to both the
+reminder appears in the final 90 seconds. Other messages can briefly take
+its place without extending the viewing time. Choose **Keep watching** to
+start another ten minutes on that camera. The limit applies to both the
 camera wall and focused view.
 
 The camera wall offers Small, Medium, and Large densities, with Balanced

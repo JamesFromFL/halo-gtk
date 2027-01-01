@@ -1078,6 +1078,7 @@ class LiveStreamView(Gtk.Box):
                 f"Still watching {name}? Battery stream ends soon.",
                 button_label="Keep watching",
                 callback=keep_watching,
+                reminder=True,
                 timeout=max(1, math.ceil(deadline - privacy_time())),
             )
         return GLib.SOURCE_REMOVE

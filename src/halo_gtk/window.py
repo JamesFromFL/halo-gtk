@@ -83,6 +83,7 @@ class RingWindow(Adw.ApplicationWindow):
         )
         self._focus_stack.add_named(self._content_stack, "main")
         content_toolbar = Adw.ToolbarView(content=self._focus_stack)
+        self._watch_reminders: set[Adw.Toast] = set()
         self._toast_overlay = Adw.ToastOverlay(child=content_toolbar)
         self.set_content(self._toast_overlay)
         self._content_header = Adw.HeaderBar()
@@ -286,9 +287,23 @@ class RingWindow(Adw.ApplicationWindow):
         self._save_rows.remove(row)
         self._save_area.set_visible(self._save_rows.get_first_child() is not None)
 
-    def show_toast(self, message: str, *, button_label=None, callback=None, timeout: int = 6):
-        """Show a bounded operation result without interrupting the current view."""
+    def show_toast(
+        self,
+        message: str,
+        *,
+        button_label=None,
+        callback=None,
+        timeout: int = 6,
+        reminder: bool = False,
+    ):
+        """Show operation feedback promptly while a battery reminder is pending."""
         toast = Adw.Toast(title=message, timeout=timeout, use_markup=False)
+        if reminder:
+            self._watch_reminders.add(toast)
+            toast.connect("dismissed", self._watch_reminders.discard)
+        elif self._watch_reminders:
+            # Adwaita queues the interrupted reminder until the result clears.
+            toast.set_priority(Adw.ToastPriority.HIGH)
         if button_label and callback is not None:
             toast.set_button_label(button_label)
             toast.connect("button-clicked", lambda *_args: callback())
@@ -411,7 +426,7 @@ class RingWindow(Adw.ApplicationWindow):
         client = get_client()
         device = client.get_device_by_id(device_id) if client is not None else None
         if device is None:
-            self._toast_overlay.add_toast(Adw.Toast(title=_("Camera unavailable")))
+            self.show_toast(_("Camera unavailable"))
             return
         self._show_page("cameras")
         self._cameras_page.select_after_refresh(device)

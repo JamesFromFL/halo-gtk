@@ -524,11 +524,14 @@ def test_connection_banner_only_describes_camera_alerts(monkeypatch):
 
 
 def test_window_sets_reminder_duration_before_showing_toast(monkeypatch):
+    from unittest.mock import Mock
+
     durations = []
-    monkeypatch.setattr(window_module.Adw, "Toast", SimpleNamespace)
+    monkeypatch.setattr(window_module.Adw, "Toast", Mock)
     root = SimpleNamespace(
-        _toast_overlay=SimpleNamespace(add_toast=lambda toast: durations.append(toast.timeout))
+        _watch_reminders=set(),
+        _toast_overlay=SimpleNamespace(add_toast=lambda toast: durations.append(toast.timeout)),
     )
     RingWindow.show_toast(root, "Saved")
-    RingWindow.show_toast(root, "Still watching?", timeout=90)
+    RingWindow.show_toast(root, "Still watching?", timeout=90, reminder=True)
     assert durations == [6, 90]

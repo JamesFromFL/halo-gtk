@@ -6,6 +6,7 @@ These checks construct a signed-out window and never create a Ring client.
 
 import io
 import os
+from gettext import gettext
 from types import SimpleNamespace
 
 import gi
@@ -1006,3 +1007,48 @@ def test_tile_zero_volume_mutes_and_toggle_restores_previous_level(isolated_nati
     finally:
         page._privacy_watch.close()
         page._clear_grid()
+
+
+def test_native_battery_reminders_yield_to_window_messages(isolated_native_ui):
+    window = RingWindow()
+
+    def shown(title):
+        def contains(widget):
+            if isinstance(widget, Gtk.Label) and widget.get_mapped() and widget.get_text() == title:
+                return True
+            child = widget.get_first_child()
+            while child:
+                if contains(child):
+                    return True
+                child = child.get_next_sibling()
+            return False
+
+        _settle()
+        return contains(window._toast_overlay)
+
+    try:
+        window.present()
+        first = window.show_toast("Still watching?", timeout=90, reminder=True)
+        assert shown(first.get_title())
+        message = window.show_toast("Save cancelled")
+        assert shown(message.get_title())
+        message.dismiss()
+        assert shown(first.get_title())
+        second = window.show_toast("Second reminder", timeout=80, reminder=True)
+        first.dismiss()
+        assert shown(second.get_title())
+        warning = window.show_toast("Microphone off")
+        assert shown(warning.get_title())
+        second.dismiss()
+        warning.dismiss()
+        regular = window.show_toast("Saved")
+        assert regular.get_priority() == Adw.ToastPriority.NORMAL
+        assert shown(regular.get_title())
+        regular.dismiss()
+        window.show_toast("Last reminder", timeout=10, reminder=True)
+        window.open_camera_controls("missing")
+        assert shown(gettext("Camera unavailable"))
+    finally:
+        window.stop_runtime_streams()
+        window.destroy()
+        _settle()
