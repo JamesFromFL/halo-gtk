@@ -1839,7 +1839,7 @@ class HistoryPage(Gtk.Box):
         if key == "favorite":
             return bool(event.get("_is_local_favorite")) or favorites.cached_is_favorited(event)
         if key == "motion":
-            return normalized_event_kind(event) == "motion" and activity_key == "motion"
+            return normalized_event_kind(event) == "motion"
         return activity_key == key
 
     def _update_event_details(self, event: dict) -> None:

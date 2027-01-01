@@ -423,6 +423,19 @@ def test_notification_target_requires_event_and_camera():
     assert _matches_history_target({"id": "5", "_device": SimpleNamespace(id=2)}, 2, 5)
 
 
+def test_motion_filter_includes_classified_motion_while_specific_filters_stay_narrow():
+    for kind, category in (
+        ("vehicle", "vehicle"),
+        ("human", "person"),
+        ("package_delivery", "package"),
+    ):
+        event = {"kind": "motion", "cv_properties": {"detection_type": kind}}
+        assert HistoryPage._event_matches_filter(None, event, "motion")
+        assert HistoryPage._event_matches_filter(None, event, category)
+        assert not HistoryPage._event_matches_filter(None, event, "default_ring")
+    assert not HistoryPage._event_matches_filter(None, {"kind": "ding"}, "motion")
+
+
 def test_combined_timeline_marks_gap_until_busy_camera_catches_up():
     busy, quiet = SimpleNamespace(id=1), SimpleNamespace(id=2)
     now = datetime(2026, 8, 3, 12, tzinfo=UTC)
