@@ -2,11 +2,14 @@
 
 from types import SimpleNamespace
 
-from halo_gtk import app, ring_client, save_jobs
+from halo_gtk import app, notifications, ring_client, save_jobs
 
 
 def test_app_shutdown_drains_saves_before_stopping_ring_client(monkeypatch):
     calls = []
+    monkeypatch.setattr(
+        notifications, "drain_desktop", lambda: calls.append("drain"), raising=False
+    )
     monkeypatch.setattr(save_jobs, "shutdown", lambda: calls.append("save-cleanup") or True)
     monkeypatch.setattr(ring_client, "shutdown_client", lambda: calls.append("client"))
     monkeypatch.setattr(
@@ -26,4 +29,4 @@ def test_app_shutdown_drains_saves_before_stopping_ring_client(monkeypatch):
     )
     app.RingApplication.do_shutdown(instance)
     assert instance._quitting
-    assert calls == ["save-cleanup", "streams", "client", "tray", "application"]
+    assert calls == ["save-cleanup", "streams", "client", "drain", "tray", "application"]

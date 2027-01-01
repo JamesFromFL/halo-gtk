@@ -43,6 +43,7 @@ class Notification:
 
 @pytest.fixture
 def context(monkeypatch):
+    monkeypatch.setattr(notifications, "_desktop_submit", lambda _, fn: fn())
     cfg, created = {"show_notifications": True, "notify_doorbell": True}, []
     monkeypatch.setattr(ui.config, "load", lambda: cfg)
     monkeypatch.setattr(notifications, "_ensure_notify", lambda: True)
@@ -120,3 +121,23 @@ def test_notification_navigation_is_fenced_and_never_requests_release(context, m
 )
 def test_intercom_push_aliases_have_stable_names(raw, expected):
     assert normalized_event_kind(raw) == expected
+
+
+@pytest.mark.parametrize("change", ["account", "identity", "current"])
+def test_delayed_intercom_banner_rechecks_its_owner(monkeypatch, context, change):
+    from tests.test_intercom_details import snapshot
+
+    client, pending, shown = Client(), {}, []
+    client._published_generation = 7
+    monkeypatch.setattr(ring_client, "_client", client)
+    monkeypatch.setattr(ring_client, "_active_client_generation", 7)
+    monkeypatch.setattr(notifications, "_desktop_submit", pending.__setitem__)
+    monkeypatch.setattr(Notification, "show", lambda self: shown.append(self))
+    ui.send_intercom_notification(device(), IntercomObservation("ding", 1), 7)
+    banner = context[1][0]
+    if change == "account":
+        monkeypatch.setattr(ring_client, "_active_client_generation", 8)
+    if change == "identity":
+        client.intercom_snapshot = snapshot(device(identity_epoch=3))
+    pending[banner]()
+    assert shown == ([banner] if change == "current" else [])

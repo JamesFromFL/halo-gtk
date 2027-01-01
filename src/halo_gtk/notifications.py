@@ -6,6 +6,7 @@ import logging
 import queue
 import threading
 import time
+from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from math import isfinite
@@ -33,6 +34,118 @@ _ENRICHMENT_BUDGET_MS = 250
 _notify_queue: queue.Queue | None = None
 _notify_lock = threading.Lock()
 _alarm_notifications: list = []
+
+# libnotify calls the session bus synchronously. Serialize all calls on one
+# daemon, replacing outstanding work for a banner when it is withdrawn.
+_desktop_pending = OrderedDict()
+_desktop_condition = threading.Condition()
+_desktop_thread = None
+_desktop_busy = False
+
+
+def _desktop_worker():
+    global _desktop_busy
+    while True:
+        with _desktop_condition:
+            _desktop_condition.wait_for(lambda: bool(_desktop_pending))
+            _, callback = _desktop_pending.popitem(last=False)
+            _desktop_busy = True
+        try:
+            callback()
+        except Exception as exc:
+            _log.warning("Desktop notification failed (%s)", type(exc).__name__)
+        finally:
+            del callback
+            with _desktop_condition:
+                _desktop_busy = False
+                _desktop_condition.notify_all()
+
+
+def drain_desktop(timeout=0.5):
+    """Give pending withdrawals a bounded chance to finish during application exit."""
+    with _desktop_condition:
+        return _desktop_condition.wait_for(
+            lambda: not _desktop_busy and not _desktop_pending, timeout
+        )
+
+
+def _current_owner(generation):
+    from halo_gtk.ring_client import _is_active_client_generation, get_client
+
+    client = get_client()
+    if (
+        client is not None
+        and client.is_authenticated
+        and _is_active_client_generation(client, generation)
+    ):
+        return client
+    return None
+
+
+def _desktop_submit(notification, callback):
+    global _desktop_thread
+    with _desktop_condition:
+        if _desktop_thread is None:
+            worker = threading.Thread(
+                target=_desktop_worker, name="halo-desktop-notify", daemon=True
+            )
+            worker.start()
+            _desktop_thread = worker
+        key = id(notification)
+        # Only a first show may be omitted under overload. Updates strip
+        # private content, and withdrawals must never evict one another.
+        if (
+            key not in _desktop_pending
+            and len(_desktop_pending) >= 512
+            and not getattr(notification, "_halo_submitted", False)
+        ):
+            return
+        notification._halo_submitted = True
+        _desktop_pending[key] = callback
+        _desktop_condition.notify()
+
+
+def _desktop_close(notification):
+    _desktop_submit(notification, notification.close)
+
+
+def _desktop_show(notification, target, update=None):
+    def show():
+        from gi.repository import GLib
+
+        if notification not in _active_notifications:
+            return
+        if (
+            isinstance(target, AlarmNotificationTarget)
+            and _current_owner(target.generation) is None
+        ):
+            return
+        if isinstance(
+            target, CameraNotificationTarget
+        ) and not target.client.camera_notification_current(
+            target.generation, target.preview_lease
+        ):
+            GLib.idle_add(_camera_notifications.withdraw_retired)
+            return
+        try:
+            if update is not None:
+                update()
+            notification.show()
+        except Exception:
+            GLib.idle_add(_camera_notifications.close, notification)
+            raise
+
+    _desktop_submit(notification, show)
+
+
+def _downgrade(notification, basic):
+    def update():
+        notification.clear_hints()
+        notification.clear_actions()
+        title = "Doorbell ring" if basic.kind == "ding" else "Camera activity"
+        notification.update(title, "", "security-high")
+
+    _desktop_show(notification, basic, update)
 
 
 @dataclass(frozen=True)
@@ -86,8 +199,7 @@ class _CameraNotifications:
             self.watch = None
 
     def close(self, notification):
-        with suppress(Exception):
-            notification.close()
+        _desktop_close(notification)
         _drop_notification(notification)
 
     def withdraw_retired(self):
@@ -107,15 +219,9 @@ class _CameraNotifications:
             basic = replace(target, preview_lease=None, has_preview=False, has_summary=False)
             index = self.visible.index((notification, target))
             self.visible[index] = (notification, basic)
-            if target.has_preview or target.has_summary:
-                try:
-                    notification.clear_hints()
-                    notification.clear_actions()
-                    title = "Doorbell ring" if target.kind == "ding" else "Camera activity"
-                    notification.update(title, "", "security-high")
-                    notification.show()
-                except Exception:
-                    self.close(notification)
+            # Even the initial text-only banner may be queued with a View
+            # action tied to the expired grant. Replace that operation too.
+            _downgrade(notification, basic)
 
 
 _camera_notifications = _CameraNotifications()
@@ -199,14 +305,9 @@ def send_notification(
         _alarm_notifications.append((notif, target))
         if len(_alarm_notifications) > 128:
             old, _old_target = _alarm_notifications[0]
-            with suppress(Exception):
-                old.close()
+            _desktop_close(old)
             _drop_notification(old)
-    try:
-        notif.show()
-    except Exception as exc:
-        _log.warning("Failed to show notification: %s", exc)
-        _drop_notification(notif)
+    _desktop_show(notif, target)
 
 
 def _pixbuf_from_bytes(image_bytes: bytes):
@@ -243,8 +344,7 @@ def withdraw_alarm_notifications(*, generation=None, location_id=None) -> None:
             continue
         if location_id is not None and target.location_id != location_id:
             continue
-        with suppress(Exception):
-            notification.close()
+        _desktop_close(notification)
         _drop_notification(notification)
 
 

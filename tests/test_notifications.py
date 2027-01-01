@@ -347,6 +347,7 @@ def test_visible_camera_notification_withdrawn_and_queued_action_inert(
     monkeypatch.setattr(GLib, "source_remove", lambda _: None)
     app = Mock()
     monkeypatch.setattr(Gtk.Application, "get_default", lambda: app)
+    monkeypatch.setattr(notifications, "_desktop_submit", lambda _, fn: fn())
     shown = Mock()
     notifications._active_notifications.append(shown)
     notifications._camera_notifications.add(shown, target)
@@ -421,6 +422,7 @@ def test_actionless_basic_alert_registered_and_withdrawn_on_shutdown(monkeypatch
 
     client, _, _, _ = camera_event
     target = notifications.camera_notification_target(SimpleNamespace(), client, 7)
+    monkeypatch.setattr(notifications, "_desktop_submit", lambda _, fn: fn())
     broker_notification = Mock()
     monkeypatch.setattr(GLib, "timeout_add_seconds", lambda *_: 99)
     monkeypatch.setattr(GLib, "source_remove", lambda _: None)
@@ -443,6 +445,7 @@ def displayed_banners(monkeypatch, camera_event):
     from gi.repository import GLib, Notify
 
     client, _, event, _ = camera_event
+    monkeypatch.setattr(notifications, "_desktop_submit", lambda _, fn: fn())
     cfg, handles = dict(DEFAULT_CFG), []
     monkeypatch.setattr(notifications._config, "load", lambda: cfg.copy())
     monkeypatch.setattr(notifications._config, "save", cfg.update)
@@ -624,3 +627,91 @@ def test_expired_preview_downgrades_enriched_alert_in_place(displayed_banners, c
         assert handle.show.call_count == 2
     notifications._camera_notifications.withdraw_retired()
     assert displayed_banners["image"].show.call_count == 2
+
+
+def test_pending_basic_banner_survives_expiry_without_action(monkeypatch, camera_event):
+    client, _, event, clock = camera_event
+    target = notifications.camera_notification_target(event, client, 7)
+    pending, handle = {}, Mock()
+    monkeypatch.setattr(notifications, "_desktop_submit", pending.__setitem__)
+    notifications._active_notifications.append(handle)
+    notifications._camera_notifications.add(handle, target)
+    try:
+        notifications._desktop_show(handle, target)
+        clock[0] += 121
+        notifications._camera_notifications.withdraw_retired()
+        pending[handle]()
+        handle.show.assert_called_once()
+        handle.clear_actions.assert_called_once()
+        handle.clear_hints.assert_called_once()
+    finally:
+        notifications._drop_notification(handle)
+
+
+def test_pending_alarm_does_not_name_a_retired_account(monkeypatch, camera_event):
+    pending, handle = {}, Mock()
+    monkeypatch.setattr(notifications, "_desktop_submit", pending.__setitem__)
+    notifications._active_notifications.append(handle)
+    try:
+        notifications._desktop_show(handle, notifications.AlarmNotificationTarget(7, "here"))
+        replace_account(monkeypatch, camera_event[0])
+        pending[handle]()
+        handle.show.assert_not_called()
+    finally:
+        notifications._drop_notification(handle)
+
+
+def test_desktop_queue_retains_withdrawals_under_load(monkeypatch):
+    from collections import OrderedDict
+
+    # Leave the worker asleep and inspect only our isolated queue.
+    queued = OrderedDict((i, object()) for i in range(512))
+    with notifications._desktop_condition, monkeypatch.context() as patch:
+        patch.setattr(notifications, "_desktop_pending", queued)
+        patch.setattr(notifications, "_desktop_thread", object())
+        banner = SimpleNamespace(_halo_submitted=True, close=lambda: None)
+        notifications._desktop_close(banner)
+        notifications._desktop_submit(SimpleNamespace(), lambda: None)
+        assert 0 in queued and queued[id(banner)] == banner.close
+        assert len(queued) == 513
+
+
+def test_blocking_desktop_show_runs_outside_command_lock_and_gtk(monkeypatch, camera_event):
+    import threading
+
+    import gi
+
+    gi.require_version("Notify", "0.7")
+    from gi.repository import GLib, Notify
+
+    client, _, event, _ = camera_event
+    target = notifications.camera_notification_target(event, client, 7)
+    handle = Mock()
+    main_thread = threading.get_ident()
+    entered, release = threading.Event(), threading.Event()
+    workers = []
+
+    def blocked():
+        workers.append(threading.get_ident())
+        entered.set()
+        release.wait(1)
+
+    handle.show.side_effect = blocked
+    monkeypatch.setattr(notifications, "_ensure_notify", lambda: True)
+    monkeypatch.setattr(Notify.Notification, "new", lambda *_: handle)
+    monkeypatch.setattr(GLib, "timeout_add_seconds", lambda *_: 99)
+    monkeypatch.setattr(GLib, "source_remove", lambda *_: None)
+    try:
+        client.apply_camera_notification(
+            7,
+            target.preview_lease,
+            lambda: notifications.send_notification("Doorbell", target=target),
+        )
+        assert entered.wait(1)
+        assert workers[0] != main_thread
+        assert not notifications.drain_desktop(timeout=0)
+        assert ring_client._alarm_command_lock.acquire(blocking=False)
+        ring_client._alarm_command_lock.release()
+    finally:
+        release.set()
+        notifications.withdraw_camera_notifications()

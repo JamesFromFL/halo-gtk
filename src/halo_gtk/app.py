@@ -276,7 +276,12 @@ class RingApplication(Adw.Application):
         return bool(_config.load().get("background_service", False))
 
     def do_shutdown(self) -> None:
-        from halo_gtk.notifications import withdraw_camera_notifications
+        from halo_gtk.intercom_notifications import withdraw_intercom_notifications
+        from halo_gtk.notifications import (
+            drain_desktop,
+            withdraw_alarm_notifications,
+            withdraw_camera_notifications,
+        )
         from halo_gtk.ring_client import shutdown_client  # avoid circular at top
         from halo_gtk.save_jobs import shutdown as shutdown_saves
 
@@ -287,6 +292,8 @@ class RingApplication(Adw.Application):
             Gio.NetworkMonitor.get_default().disconnect(self._network_handler)
             self._network_handler = 0
         withdraw_camera_notifications()
+        withdraw_alarm_notifications()
+        withdraw_intercom_notifications()
         if not shutdown_saves():
             _log.warning("Save worker exceeded the shutdown cleanup allowance")
         win = self.get_main_window()
@@ -305,6 +312,7 @@ class RingApplication(Adw.Application):
             and restore_thread.is_alive()
         ):
             restore_thread.join(timeout=_RESTORE_JOIN_TIMEOUT)
+        drain_desktop()
         self._tray.shutdown()
         Adw.Application.do_shutdown(self)
 

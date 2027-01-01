@@ -91,7 +91,8 @@ def test_old_fcm_alarm_prefix_cannot_render_critical_or_duplicate(monkeypatch):
     assert calls == []
 
 
-def test_withdrawal_is_generation_and_location_scoped():
+def test_withdrawal_is_generation_and_location_scoped(monkeypatch):
+    monkeypatch.setattr(notifications, "_desktop_submit", lambda _, fn: fn())
     closed = []
     first = SimpleNamespace(close=lambda: closed.append("first"))
     second = SimpleNamespace(close=lambda: closed.append("second"))

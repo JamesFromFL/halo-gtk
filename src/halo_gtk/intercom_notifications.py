@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from contextlib import suppress
 from html import escape
 
-from halo_gtk import config, notification_rules
+from halo_gtk import config, notification_rules, notifications
 from halo_gtk.light_groups import light_group_monotonic_time
 
 _active = []
@@ -15,8 +14,7 @@ def withdraw_intercom_notifications(generation=None):
     for notification, owner in tuple(_active):
         if generation is not None and owner != generation:
             continue
-        with suppress(Exception):
-            notification.close()
+        notifications._desktop_close(notification)
         if (notification, owner) in _active:
             _active.remove((notification, owner))
 
@@ -84,10 +82,18 @@ def send_intercom_notification(device, observation, generation):
     _active.append(entry)
     while len(_active) > 16:
         old, _generation = _active.pop(0)
-        with suppress(Exception):
-            old.close()
-    try:
-        notification.show()
-    except Exception:
-        if entry in _active:
-            _active.remove(entry)
+        notifications._desktop_close(old)
+
+    def show():
+        client = notifications._current_owner(generation)
+        snapshot = client.get_intercom_snapshot() if client else None
+        current = snapshot.find_device(device.api_id) if snapshot else None
+        if (
+            entry in _active
+            and current is not None
+            and snapshot.generation == generation
+            and current.identity_epoch == device.identity_epoch
+        ):
+            notification.show()
+
+    notifications._desktop_submit(notification, show)
