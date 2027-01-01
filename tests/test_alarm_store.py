@@ -1310,3 +1310,28 @@ def test_truncated_emoji_does_not_discard_a_panel_inventory():
         "location-1", DeviceInfoDocList("hub", (panel,)), epoch
     ).locations[0]
     assert location.security_panel.name == "Panel�"
+
+
+def test_no_supervision_field_is_unknown_without_faulting_a_healthy_contact():
+    from halo_gtk.alarm_page import _device_needs_attention, _device_subtitle
+
+    store, epoch = _registered_store(("base-station", "base_station_v1"))
+    snapshot = store.apply_message(
+        "location-1",
+        DeviceInfoDocList(
+            "base-station",
+            (
+                _device("a", "sensor.contact", faulted=False),
+                _device("b", "sensor.contact", faulted=False, commStatus="down"),
+                _device("c", "sensor.contact", faulted=False, batteryLevel=1, batteryStatus="low"),
+            ),
+        ),
+        epoch,
+    )
+    location = snapshot.find_location("location-1")
+    sensor = location.find_device("a")
+    assert sensor.connection is AlarmConnectionStatus.UNKNOWN
+    assert "Connection unknown" in _device_subtitle(sensor)
+    assert not _device_needs_attention(sensor)
+    assert _device_needs_attention(location.find_device("b"))
+    assert _device_needs_attention(location.find_device("c"))

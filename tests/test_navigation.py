@@ -20,6 +20,19 @@ def test_keyboard_map_has_distinct_actions_for_all_views():
     assert all(f"win.{page}" in ACCELERATORS for page in DESTINATIONS)
 
 
+def test_clock_without_day_period_distinguishes_morning_and_afternoon(monkeypatch):
+    monkeypatch.setattr(
+        display_time, "_desktop_clock", lambda: SimpleNamespace(get_string=lambda _: "12h")
+    )
+
+    class NoPeriod(datetime):
+        def strftime(self, fmt):
+            return super().strftime(fmt.replace("%p", ""))
+
+    assert display_time.clock_label(NoPeriod(2026, 4, 1, 3, 5)) == "03:05"
+    assert display_time.clock_label(NoPeriod(2026, 4, 1, 15, 5), seconds=True) == "15:05:00"
+
+
 def test_f5_refreshes_activity_only_and_keeps_camera():
     from halo_gtk.history_page import HistoryPage
     from halo_gtk.window import RingWindow

@@ -280,10 +280,10 @@ class DashboardPage(Gtk.ScrolledWindow):
             return
         for device_id, event_id, title, name, received in self._events:
             row = Adw.ActionRow(
+                use_markup=False,
                 title=title,
                 subtitle=f"{received} · {name}",
                 activatable=True,
-                use_markup=False,
             )
             row.set_title_lines(1)
             row.set_subtitle_lines(2)

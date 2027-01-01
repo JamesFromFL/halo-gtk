@@ -11,7 +11,7 @@ import gi
 
 gi.require_version("Adw", "1")
 gi.require_version("Gtk", "4.0")
-from gi.repository import Adw, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, GLib, Gtk, Pango  # noqa: E402
 
 from halo_gtk.alarm.history import (  # noqa: E402
     COVERAGE,
@@ -114,6 +114,18 @@ class AlarmHistoryView(Gtk.Box):
         filters.append(self._category)
         self._category.get_parent().set_focusable(False)
         self._device = Gtk.DropDown.new_from_strings(["All devices"])
+        factory = Gtk.SignalListItemFactory()
+        factory.connect(
+            "setup",
+            lambda _, item: item.set_child(
+                Gtk.Label(xalign=0, max_width_chars=24, ellipsize=Pango.EllipsizeMode.END)
+            ),
+        )
+        factory.connect(
+            "bind", lambda _, item: item.get_child().set_label(item.get_item().get_string())
+        )
+        self._location.set_factory(factory)
+        self._device.set_factory(factory)
         self._device.set_tooltip_text("Alarm device")
         self._device.update_property([Gtk.AccessibleProperty.LABEL], ["Alarm device"])
         self._device.connect("notify::selected", lambda *_: self._render())
@@ -508,7 +520,7 @@ class AlarmHistoryView(Gtk.Box):
             if event.actor:
                 detail += f" · {event.actor}"
             row = Adw.ActionRow(
-                title=event.title, subtitle=detail, use_markup=False, activatable=True
+                use_markup=False, title=event.title, subtitle=detail, activatable=True
             )
             row._alarm_history_event = event
             self._rows.append(row)

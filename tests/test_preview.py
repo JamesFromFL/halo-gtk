@@ -222,3 +222,55 @@ async def test_worker_starts_with_only_the_application_import_root(monkeypatch):
     assert captured["cwd"] == "/"
     assert captured["env"]["PYTHONPATH"] == str(Path(preview.__file__).resolve().parents[1])
     assert "UNRELATED_APPLICATION_VALUE" not in captured["env"]
+
+
+def test_fragmented_in_memory_mp4_uses_bounded_cached_seeks():
+    import av
+
+    output = io.BytesIO()
+    with av.open(
+        output, "w", format="mp4", options={"movflags": "empty_moov+frag_every_frame"}
+    ) as container:
+        stream = container.add_stream("mpeg4", rate=10)
+        stream.width = stream.height = 32
+        for _ in range(16):
+            frame = av.VideoFrame(32, 32, "yuv420p")
+            for plane in frame.planes:
+                plane.update(bytes(plane.buffer_size))
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    with preview_worker.RangeReader("https://example.invalid/recording.mp4") as source:
+        source.cache[0] = output.getvalue()
+        source.size = len(source.cache[0])
+        assert preview_worker.decode_first(source).startswith(b"\x89PNG")
+        assert source.budget.transferred == source.budget.requests == 0
+        with pytest.raises(preview_worker.PreviewError, match="seek_limit"):
+            for _ in range(1025):
+                source.seek(0)
+
+
+@pytest.mark.asyncio
+async def test_slow_preview_reap_releases_slot_and_finishes_in_background(monkeypatch):
+    class Slow:
+        returncode = 1
+        reaped = threading.Event()
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            if timeout is not None:
+                raise subprocess.TimeoutExpired("worker", timeout)
+            self.reaped.set()
+
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(preview, "_SLOTS", slots)
+    monkeypatch.setattr(preview.subprocess, "Popen", lambda *_a, **_kw: Slow())
+    manager = preview.PreviewManager()
+    with pytest.raises(preview.PreviewError, match="unavailable"):
+        await manager.normalize_image(png_bytes())
+    assert slots.acquire(blocking=False)
+    assert not manager._children
+    assert await asyncio.to_thread(Slow.reaped.wait, 0.5)

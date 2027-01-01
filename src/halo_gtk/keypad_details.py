@@ -18,6 +18,7 @@ from halo_gtk.alarm.models import (  # noqa: E402
 )
 from halo_gtk.keypad_preferences import KeypadPreference, preferences  # noqa: E402
 from halo_gtk.ring_client import get_cached_account_email, get_client  # noqa: E402
+from halo_gtk.ui_feedback import save_device_preferences, weak_idle_callback  # noqa: E402
 
 
 class KeypadDetailsDialog(Adw.Dialog):
@@ -28,6 +29,7 @@ class KeypadDetailsDialog(Adw.Dialog):
         self._generation = client.get_alarm_snapshot().generation
         self._account = (get_cached_account_email() or "").strip().casefold()
         self._closed = False
+        self._saving = False
         self._updating = False
         self._dirty = False
         self._pending = False
@@ -64,17 +66,16 @@ class KeypadDetailsDialog(Adw.Dialog):
         self._scale.set_digits(0)
         self._scale.set_draw_value(True)
         self._scale.set_tooltip_text("Requested LED brightness percentage")
-        self._scale.connect("value-changed", self._edited)
         content.append(self._scale)
         actions = Gtk.Box(spacing=12, homogeneous=True)
         self._refresh = Gtk.Button(label="Refresh status")
-        self._refresh.connect("clicked", self._refresh_clicked)
         self._apply = Gtk.Button(label="Apply brightness")
         self._apply.add_css_class("suggested-action")
-        self._apply.connect("clicked", self._apply_clicked)
         actions.append(self._refresh)
         actions.append(self._apply)
         content.append(actions)
+        self._guidance = Gtk.Label(xalign=0, wrap=True)
+        content.append(self._guidance)
         self._status = Gtk.Label(xalign=0, wrap=True)
         self._status.add_css_class("dim-label")
         content.append(self._status)
@@ -82,9 +83,14 @@ class KeypadDetailsDialog(Adw.Dialog):
         scroller.set_child(content)
         toolbar.set_content(scroller)
         self.set_child(toolbar)
-        self._enabled.connect("notify::active", self._permission_changed)
-        self._locked.connect("notify::active", self._permission_changed)
-        self.connect("closed", self._on_closed)
+        self._handlers = [
+            (self._scale, self._scale.connect("value-changed", self._edited)),
+            (self._refresh, self._refresh.connect("clicked", self._refresh_clicked)),
+            (self._apply, self._apply.connect("clicked", self._apply_clicked)),
+            (self._enabled, self._enabled.connect("notify::active", self._permission_changed)),
+            (self._locked, self._locked.connect("notify::active", self._permission_changed)),
+            (self, self.connect("closed", self._on_closed)),
+        ]
         client.add_alarm_callback(self._snapshot_changed)
         self._timer = GLib.timeout_add_seconds(2, self._tick)
         self._render()
@@ -126,15 +132,16 @@ class KeypadDetailsDialog(Adw.Dialog):
                 TriState.INACTIVE: "No detection in the last 20 seconds",
             }.get(proximity, "Unknown — no current live proximity observation")
         )
-        self._preference = self._load_preference()
         self._updating = True
-        self._enabled.set_active(self._preference.enabled)
-        self._locked.set_active(self._preference.locked)
+        if not self._saving:
+            self._preference = self._load_preference()
+            self._enabled.set_active(self._preference.enabled)
+            self._locked.set_active(self._preference.locked)
         if not self._dirty and value is not None:
             self._scale.set_value(value)
         self._updating = False
-        self._enabled.set_sensitive(bool(self._account))
-        self._locked.set_sensitive(bool(self._account))
+        self._enabled.set_sensitive(bool(self._account) and not self._saving)
+        self._locked.set_sensitive(bool(self._account) and not self._saving)
         fresh = bool(
             device
             and device.raw_type == "security-keypad"
@@ -153,18 +160,31 @@ class KeypadDetailsDialog(Adw.Dialog):
         )
         if value is not None and not fresh:
             self._brightness.set_subtitle(f"{value}% · previously reported")
-        allowed = fresh and authorized and self._preference.allowed and not self._pending
+        allowed = (
+            fresh
+            and authorized
+            and self._preference.allowed
+            and not self._pending
+            and not self._saving
+        )
         self._scale.set_sensitive(allowed)
         self._apply.set_sensitive(allowed and self._dirty)
         self._refresh.set_sensitive(not self._pending and self._refresh_future is None)
-        if not self._pending and not self._status.get_label():
-            self._status.set_label(
-                "This account has no current permission to change the keypad."
-                if not authorized
-                else "Unlock local controls and choose a value, then Apply."
-                if fresh
-                else "Refresh status to obtain current, writable keypad settings."
-            )
+        self._guidance.set_label(
+            "Saving local permission…"
+            if self._saving
+            else "This account has no current permission to change the keypad."
+            if not authorized
+            else "Refresh status to obtain current, writable keypad settings."
+            if not fresh
+            else "Enable brightness controls to change the keypad."
+            if not self._preference.enabled
+            else "Unlock brightness changes to adjust the keypad."
+            if self._preference.locked
+            else ""
+            if self._pending
+            else "Choose a value, then Apply."
+        )
 
     def _edited(self, *_args):
         if not self._updating:
@@ -172,19 +192,28 @@ class KeypadDetailsDialog(Adw.Dialog):
             self._render()
 
     def _permission_changed(self, *_args):
-        if self._updating or not self._current():
+        if self._updating or self._saving or not self._current():
             return
         if self._intent is not None:
             self._intent.cancel()
-        try:
-            self._preference = preferences.set(
-                self._account,
-                *self._identity,
-                enabled=self._enabled.get_active(),
-                locked=self._locked.get_active(),
-            )
+        self._saving = True
+        self._render()
+        save_device_preferences(
+            preferences,
+            self._account,
+            self._identity,
+            self._permission_saved,
+            enabled=self._enabled.get_active(),
+            locked=self._locked.get_active(),
+        )
+
+    def _permission_saved(self, saved):
+        self._saving = False
+        if not self._current():
+            return
+        if saved:
             self._status.set_label("Local control permission saved. No device command was sent.")
-        except (OSError, ValueError):
+        else:
             self._status.set_label("Could not save local permission. No device command was sent.")
         self._render()
 
@@ -192,10 +221,9 @@ class KeypadDetailsDialog(Adw.Dialog):
         if not self._current() or not self._apply.get_sensitive() or self._device is None:
             return
         preference = self._preference
+        account, identity = self._account, self._identity
         self._intent = KeypadIntent(
-            lambda: (
-                preferences.get(self._account, *self._identity) == preference and preference.allowed
-            )
+            lambda: preferences.get(account, *identity) == preference and preference.allowed
         )
         self._pending = True
         self._status.set_label("Waiting for the keypad to report the requested brightness…")
@@ -206,7 +234,7 @@ class KeypadDetailsDialog(Adw.Dialog):
                 expected_revision=self._device.revision,
                 intent=self._intent,
             )
-            future.add_done_callback(lambda result: GLib.idle_add(self._finished, result))
+            future.add_done_callback(weak_idle_callback(self._finished))
         except Exception:
             self._pending = False
             self._status.set_label(
@@ -237,9 +265,7 @@ class KeypadDetailsDialog(Adw.Dialog):
         if not self._current() or self._refresh_future is not None:
             return
         self._refresh_future = self._client.refresh_alarm(self._identity[0])
-        self._refresh_future.add_done_callback(
-            lambda result: GLib.idle_add(self._refreshed, result)
-        )
+        self._refresh_future.add_done_callback(weak_idle_callback(self._refreshed))
         self._status.set_label("Refreshing reported keypad status…")
         self._render()
 
@@ -273,6 +299,9 @@ class KeypadDetailsDialog(Adw.Dialog):
         if self._closed:
             return
         self._closed = True
+        for widget, handler in self._handlers:
+            widget.disconnect(handler)
+        self._handlers.clear()
         if self._intent is not None:
             self._intent.cancel()
         if self._refresh_future is not None:

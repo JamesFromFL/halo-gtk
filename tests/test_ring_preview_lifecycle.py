@@ -246,3 +246,53 @@ async def test_reused_camera_id_during_close_cannot_return_the_retired_account_f
     assert await client._async_snapshot_bytes(current) == b"current account cached frame"
     cached.assert_awaited_once_with(current.id, device_name=current.name)
     client._ring.async_query.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_thirty_queued_previews_get_full_individual_deadlines_in_order(monkeypatch):
+    monkeypatch.setattr(ring_client, "_PREVIEW_CALL_TIMEOUT", 0.12)
+    devices = [SimpleNamespace(id=i) for i in range(1, 31)]
+    client = grant(RingClient(), *devices)
+    order = []
+    running = 0
+
+    @ring_client._bounded_preview
+    async def preview_call(client, device):
+        nonlocal running
+        running += 1
+        assert running <= 2
+        order.append(device.id)
+        try:
+            await asyncio.sleep(0.015)
+            return device.id
+        finally:
+            running -= 1
+
+    result = await asyncio.gather(*(preview_call(client, d) for d in devices))
+    assert order == result == list(range(1, 31))
+    assert not client._preview_tasks
+
+
+def test_cancelable_snapshot_budget_starts_after_admission(monkeypatch):
+    monkeypatch.setattr(ring_client, "_PREVIEW_CALL_TIMEOUT", 0.06)
+    slots = threading.BoundedSemaphore(1)
+    slots.acquire()
+    monkeypatch.setattr(ring_client, "_PREVIEW_CALL_SLOTS", slots)
+    client = RingClient()
+    client._ring = SimpleNamespace()
+    device = SimpleNamespace(id=1)
+    grant(client, device)
+
+    @ring_client._bounded_preview
+    async def snapshot(self, device):
+        return b"fresh"
+
+    monkeypatch.setattr(RingClient, "_async_snapshot_bytes", snapshot)
+    timer = threading.Timer(0.15, slots.release)
+    try:
+        client._ensure_loop()
+        timer.start()
+        assert client.snapshot_for_device(device, cancel_event=threading.Event()) == b"fresh"
+    finally:
+        timer.join()
+        client.stop()

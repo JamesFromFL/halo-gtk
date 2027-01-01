@@ -304,3 +304,23 @@ def test_native_motion_control_shows_observed_value_after_contrary_receipt(monke
         assert "verify" in window._motion_row.get_subtitle()
     finally:
         window.close()
+
+
+def test_native_camera_settings_fit_narrow_windows(monkeypatch):
+    if os.environ.get("HALO_NATIVE_LAYOUT_TESTS") != "1":
+        pytest.skip("Requires isolated GTK display")
+    camera_settings.Adw.init()
+    device = _Device()
+    client = grant(SimpleNamespace(_published_generation=1, _stopped=False), device)
+    client.get_device_by_id = lambda _: device
+    monkeypatch.setattr(ring_client, "get_client", lambda: client)
+    monkeypatch.setattr(camera_settings, "get_client", lambda: client)
+    window = camera_settings.CameraSettingsWindow(device)
+    try:
+        assert window.get_size_request()[0] <= 360
+        assert (
+            window.get_content().measure(camera_settings.Gtk.Orientation.HORIZONTAL, -1).minimum
+            <= 360
+        )
+    finally:
+        window.close()

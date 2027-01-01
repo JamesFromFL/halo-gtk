@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import math
-import time
+import os
 from collections.abc import Iterable
 
 import gi
@@ -168,6 +167,10 @@ def _mode_label(mode: AlarmMode) -> str:
     }[mode]
 
 
+def _display_mode(location: AlarmLocationSnapshot) -> AlarmMode:
+    return AlarmMode.UNKNOWN if location.phase is AlarmPhase.UNKNOWN else location.mode
+
+
 def _location_state_title(location: AlarmLocationSnapshot) -> str:
     if signals := location.active_signals:
         return " · ".join(f"{signal_label(signal)} active" for signal in sorted(signals))
@@ -180,7 +183,7 @@ def _location_state_title(location: AlarmLocationSnapshot) -> str:
     if location.phase is AlarmPhase.EXIT_DELAY:
         target = _mode_label(location.mode)
         return "Arming" if location.mode is AlarmMode.UNKNOWN else f"Arming {target}"
-    if location.phase is AlarmPhase.UNKNOWN or location.mode is AlarmMode.UNKNOWN:
+    if _display_mode(location) is AlarmMode.UNKNOWN:
         return "Alarm status unknown"
     return _mode_label(location.mode)
 
@@ -227,6 +230,25 @@ def _active(value: TriState) -> bool:
 
 def _inactive(value: TriState) -> bool:
     return value is TriState.INACTIVE
+
+
+def _temperature_label(celsius: float) -> str:
+    measurement = os.getenv("LC_ALL") or os.getenv("LC_MEASUREMENT") or os.getenv("LANG", "")
+    region = (
+        measurement.split(".", 1)[0].split("@", 1)[0].replace("-", "_").partition("_")[2].upper()
+    )
+    if region in {"US", "BS", "BZ", "KY", "PW", "FM", "MH", "PR", "VI", "GU", "MP", "AS"}:
+        return f"{celsius * 1.8 + 32:.1f} °F"
+    return f"{celsius:.1f} °C"
+
+
+def _missing_supervision(device: AlarmDeviceSnapshot) -> bool:
+    return (
+        not device.communication_reported
+        and device.connection is AlarmConnectionStatus.UNKNOWN
+        and device.asset_connection is AlarmConnectionStatus.ONLINE
+        and not device.stale
+    )
 
 
 def _device_state(device: AlarmDeviceSnapshot) -> tuple[str, str]:
@@ -292,7 +314,7 @@ def _device_state(device: AlarmDeviceSnapshot) -> tuple[str, str]:
     ):
         label, severity = "Normal", "success"
     elif device.temperature_celsius is not None:
-        label = f"{device.temperature_celsius:.1f} °C"
+        label = _temperature_label(device.temperature_celsius)
     elif device.lock_state is AlarmLockState.LOCKED:
         label, severity = "Locked", "success"
     elif device.lock_state is AlarmLockState.UNLOCKED:
@@ -319,6 +341,10 @@ def _device_state(device: AlarmDeviceSnapshot) -> tuple[str, str]:
     elif device.connection is AlarmConnectionStatus.OFFLINE:
         label, severity = "Offline", "warning"
 
+    if _missing_supervision(device):
+        if label == "Status unknown" and device.kind in _CONNECTIVITY_ONLY_KINDS:
+            return "Connection unknown", "neutral"
+        return label, "neutral" if severity == "success" else severity
     current = device.connection is AlarmConnectionStatus.ONLINE and not device.stale
     if not current and label not in {"Offline", "Connection unknown", "Status unknown"}:
         label = f"Last reported: {label}"
@@ -331,7 +357,7 @@ def _device_subtitle(device: AlarmDeviceSnapshot) -> str:
     if device.room and device.room.strip():
         details.append(device.room.strip())
     if device.temperature_celsius is not None:
-        details.append(f"{device.temperature_celsius:.1f} °C")
+        details.append(_temperature_label(device.temperature_celsius))
     if device.battery_level is not None:
         details.append(f"Battery {device.battery_level}%")
     if _active(device.battery_low):
@@ -368,7 +394,10 @@ def _device_needs_attention(device: AlarmDeviceSnapshot) -> bool:
         or warning_state
         or _inactive(device.ac_power)
         or device.stale
-        or device.connection is not AlarmConnectionStatus.ONLINE
+        or (
+            device.connection is not AlarmConnectionStatus.ONLINE
+            and not _missing_supervision(device)
+        )
     )
 
 
@@ -394,7 +423,7 @@ class AlarmPage(Gtk.Box):
         self._view_active = True
         self._command_pending = False
         self._pending_location_id: str | None = None
-        self._countdown_source_id: int | None = None
+        self._pending_message = ""
         self._closed = False
         self._build_ui()
 
@@ -525,8 +554,9 @@ class AlarmPage(Gtk.Box):
         )
         self._state_detail.add_css_class("dim-label")
         state_copy.append(self._state_detail)
-        self._transition_label = Gtk.Label(label="", xalign=0, wrap=True, visible=False)
-        self._transition_label.add_css_class("numeric")
+        self._transition_label = Gtk.Label(
+            label="Transition in progress", xalign=0, wrap=True, visible=False
+        )
         state_copy.append(self._transition_label)
         state_row.append(state_copy)
         overview.append(state_row)
@@ -643,7 +673,6 @@ class AlarmPage(Gtk.Box):
         # A submitted command may have reached Ring. Only its page callback is
         # retired; the service continues to track the operation and outcome.
         self._clear_command_pending()
-        self._stop_countdown()
 
     def _on_refresh_clicked(self, *_args):
         client = self._alarm_client
@@ -749,16 +778,15 @@ class AlarmPage(Gtk.Box):
             keypad_dialog.close()
             self._keypad_dialog = None
         self._command_nonce += 1
-        if hasattr(self, "_approval_ids"):
-            self._approval_ids.clear()
+        self._approval_ids.clear()
         prepare = getattr(self, "_prepare_future", None)
         if prepare is not None:
             prepare.cancel()
             self._prepare_future = None
         self._command_pending = False
         self._pending_location_id = None
-        if hasattr(self, "_command_spinner"):
-            self._command_spinner.stop()
+        self._pending_message = ""
+        self._command_spinner.stop()
 
     def _on_alarm_snapshot(self, snapshot: AlarmAccountSnapshot) -> None:
         if not self._view_active:
@@ -780,7 +808,6 @@ class AlarmPage(Gtk.Box):
         self._render_snapshot(snapshot)
 
     def _render_signed_out(self) -> None:
-        self._stop_countdown()
         self._service_banner.set_revealed(False)
         self._set_status_page(
             "Sign in to use Ring Alarm",
@@ -863,7 +890,6 @@ class AlarmPage(Gtk.Box):
         }[status]
 
     def _set_status_page(self, title: str, description: str, *, working: bool = False) -> None:
-        self._stop_countdown()
         self._status_page.set_title(title)
         self._status_page.set_description(description)
         if working:
@@ -961,13 +987,16 @@ class AlarmPage(Gtk.Box):
             health += " · Some activity notifications were omitted during a burst"
         self._state_detail.set_label(health)
         self._set_state_symbol(location)
-        self._update_countdown(location)
+        self._transition_label.set_visible(
+            location.phase in {AlarmPhase.ENTRY_DELAY, AlarmPhase.EXIT_DELAY}
+        )
         self._refresh_mode_controls(location)
         if getattr(self, "_rendered_devices", None) != location.devices:
             self._rebuild_device_groups(location.devices)
             self._rendered_devices = location.devices
 
     def _set_state_symbol(self, location: AlarmLocationSnapshot) -> None:
+        mode = _display_mode(location)
         if location.active_signals:
             icon = "alarm-symbolic"
             semantic = "error"
@@ -980,13 +1009,13 @@ class AlarmPage(Gtk.Box):
         elif location.phase in {AlarmPhase.ENTRY_DELAY, AlarmPhase.EXIT_DELAY}:
             icon = "dialog-warning-symbolic"
             semantic = "warning"
-        elif location.mode is AlarmMode.DISARMED:
+        elif mode is AlarmMode.DISARMED:
             icon = "security-low-symbolic"
             semantic = "success"
-        elif location.mode is AlarmMode.HOME:
+        elif mode is AlarmMode.HOME:
             icon = "go-home-symbolic"
             semantic = "accent"
-        elif location.mode is AlarmMode.AWAY:
+        elif mode is AlarmMode.AWAY:
             icon = "security-high-symbolic"
             semantic = "accent"
         else:
@@ -994,40 +1023,6 @@ class AlarmPage(Gtk.Box):
             semantic = "warning"
         self._state_symbol.set_from_icon_name(icon)
         self._set_semantic_class(self._state_symbol, semantic)
-
-    def _update_countdown(self, location: AlarmLocationSnapshot) -> None:
-        self._stop_countdown()
-        if location.phase not in {AlarmPhase.ENTRY_DELAY, AlarmPhase.EXIT_DELAY}:
-            self._transition_label.set_visible(False)
-            return
-        self._transition_deadline = location.transition_deadline
-        self._transition_label.set_visible(True)
-        if self._update_countdown_label():
-            self._countdown_source_id = GLib.timeout_add_seconds(1, self._on_countdown_tick)
-
-    def _update_countdown_label(self) -> bool:
-        deadline = getattr(self, "_transition_deadline", None)
-        if deadline is None:
-            self._transition_label.set_label("Transition in progress")
-            return False
-        remaining = max(0, math.ceil(deadline - time.time()))
-        if remaining == 0:
-            self._transition_label.set_label("Updating status…")
-            return False
-        self._transition_label.set_label(f"{remaining} seconds remaining")
-        return True
-
-    def _on_countdown_tick(self) -> bool:
-        if self._update_countdown_label():
-            return GLib.SOURCE_CONTINUE
-        self._countdown_source_id = None
-        return GLib.SOURCE_REMOVE
-
-    def _stop_countdown(self) -> None:
-        source_id = self._countdown_source_id
-        self._countdown_source_id = None
-        if source_id is not None:
-            GLib.source_remove(source_id)
 
     def _refresh_mode_controls(self, location: AlarmLocationSnapshot) -> None:
         operation = getattr(location, "operation", None)
@@ -1046,7 +1041,7 @@ class AlarmPage(Gtk.Box):
             )
             button.set_sensitive(available)
             button.remove_css_class("halo-mode-selected")
-            if mode is location.mode:
+            if mode is _display_mode(location):
                 button.add_css_class("halo-mode-selected")
         if selected_busy:
             self._command_spinner.start()
@@ -1057,8 +1052,14 @@ class AlarmPage(Gtk.Box):
                 location.command_unavailable_reason,
                 "Alarm mode control is unavailable until current status is confirmed.",
             )
+        elif service_busy:
+            message = (
+                "Checking current Alarm status…"
+                if operation.status is AlarmOperationStatus.PREPARING
+                else "Waiting for Ring to confirm the mode change…"
+            )
         elif selected_busy:
-            message = "Waiting for Ring to confirm the mode change…"
+            message = self._pending_message
         elif operation and operation.status is AlarmOperationStatus.OUTCOME_UNKNOWN:
             message = (
                 "The previous request outcome is unknown. "
@@ -1166,6 +1167,7 @@ class AlarmPage(Gtk.Box):
 
         self._command_pending = True
         self._pending_location_id = location.location_id
+        self._pending_message = "Checking current Alarm status…"
         self._command_nonce += 1
         nonce = self._command_nonce
         self._refresh_mode_controls(location)
@@ -1271,17 +1273,11 @@ class AlarmPage(Gtk.Box):
         location_id: str,
         review: tuple,
         target: AlarmMode,
-        approval_id: str | None = None,
+        approval_id: str | None,
     ) -> None:
-        if (
-            response != "confirm"
-            or client is not self._alarm_client
-            or not getattr(self, "_view_active", True)
-        ):
+        if response != "confirm" or client is not self._alarm_client or not self._view_active:
             return
-        if hasattr(self, "_approval_ids") and (
-            not approval_id or self._approval_ids.get(location_id) != approval_id
-        ):
+        if not approval_id or self._approval_ids.get(location_id) != approval_id:
             self._add_toast("Alarm approval expired. Review the current status again.")
             return
         location = self._snapshot.find_location(location_id)
@@ -1303,20 +1299,29 @@ class AlarmPage(Gtk.Box):
         target: AlarmMode,
         bypass_ids: Iterable[str],
     ) -> None:
-        if self._command_pending or client is not self._alarm_client:
+        approval_id = self._approval_ids.get(location.location_id)
+        if (
+            not approval_id
+            or not self._view_active
+            or self._command_pending
+            or client is not self._alarm_client
+        ):
             return
         bypass_ids = tuple(bypass_ids)
         self._command_nonce += 1
         nonce = self._command_nonce
         self._command_pending = True
         self._pending_location_id = location.location_id
+        self._pending_message = "Submitting the mode request…"
         self._refresh_mode_controls(location)
         try:
-            kwargs = {"expected_revision": location.revision, "bypass_ids": bypass_ids}
-            approval_id = getattr(self, "_approval_ids", {}).get(location.location_id)
-            if approval_id is not None:
-                kwargs["approval_id"] = approval_id
-            future = client.request_alarm_mode(location.location_id, target, **kwargs)
+            future = client.request_alarm_mode(
+                location.location_id,
+                target,
+                expected_revision=location.revision,
+                bypass_ids=bypass_ids,
+                approval_id=approval_id,
+            )
         except Exception:
             self._finish_command_exception(client, nonce)
             return
@@ -1395,6 +1400,7 @@ class AlarmPage(Gtk.Box):
     def _clear_command_pending(self) -> None:
         self._command_pending = False
         self._pending_location_id = None
+        self._pending_message = ""
         self._command_spinner.stop()
         location = self._selected_location()
         if location is not None:
@@ -1420,6 +1426,7 @@ class AlarmPage(Gtk.Box):
             return
         self._command_pending = True
         self._pending_location_id = location.location_id
+        self._pending_message = "Review the faulted sensors before arming."
         self._refresh_mode_controls(location)
         self._present_bypass_dialog(client, location, target, result.bypass_ids, devices)
 
@@ -1464,9 +1471,9 @@ class AlarmPage(Gtk.Box):
         for device in devices:
             name = device.name.strip() or _device_kind_label(device)
             row = Adw.ActionRow(
+                use_markup=False,
                 title=name,
                 subtitle=device.room or _device_kind_label(device),
-                use_markup=False,
             )
             device_list.append(row)
         scroller = Gtk.ScrolledWindow(
@@ -1504,13 +1511,11 @@ class AlarmPage(Gtk.Box):
         review: tuple,
         target: AlarmMode,
         bypass_ids: tuple[str, ...],
-        approval_id: str | None = None,
+        approval_id: str | None,
     ) -> None:
-        if client is not self._alarm_client or not getattr(self, "_view_active", True):
+        if client is not self._alarm_client or not self._view_active:
             return
-        if hasattr(self, "_approval_ids") and (
-            not approval_id or self._approval_ids.get(location_id) != approval_id
-        ):
+        if not approval_id or self._approval_ids.get(location_id) != approval_id:
             self._clear_command_pending()
             self._add_toast("Alarm approval expired. Review the current status again.")
             return
@@ -1556,7 +1561,6 @@ class AlarmPage(Gtk.Box):
             return
         self.on_page_hidden()
         self._closed = True
-        self._stop_countdown()
         self._disconnect_alarm_client()
 
     def do_unroot(self) -> None:

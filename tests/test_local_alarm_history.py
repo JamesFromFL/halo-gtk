@@ -380,3 +380,45 @@ def test_loading_older_history_last_does_not_evict_newer_events(store, monkeypat
     past = datetime.fromtimestamp(NOW - 86400, UTC)
     store.save(replace(older, events=(replace(older.events[0], occurred_at=past),)))
     assert [event.key for event in store.load("one").events] == ["new"]
+
+
+def test_display_name_updates_preserve_history_identity_and_expiry(store):
+    store.set_retention(7)
+    old = page()
+    store.save(old)
+    event = replace(
+        old.events[0],
+        kind="other",
+        title="Renamed",
+        retrieved_at=datetime.fromtimestamp(NOW + 20, UTC),
+    )
+    store.save(replace(old, events=(event,)))
+    saved = store.load("one")
+    assert len(saved.events) == 1
+    assert saved.events[0].title == "Renamed"
+    assert saved.events[0].retrieved_at == old.events[0].retrieved_at
+
+
+def test_allow_linked_state_home_but_reject_linked_app_directory(monkeypatch, tmp_path):
+    target = tmp_path / "state"
+    target.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    monkeypatch.setenv("XDG_STATE_HOME", str(link))
+    history = local.LocalAlarmHistory("a" * 32, clock=lambda: NOW)
+    history.set_retention(7)
+    history.save(page())
+    assert len(history.load("one").events) == 1
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "halo-gtk").symlink_to(target / "halo-gtk")
+    monkeypatch.setenv("XDG_STATE_HOME", str(other))
+    with pytest.raises(local.LocalHistoryError):
+        local.LocalAlarmHistory("a" * 32).set_retention(7)
+
+
+def test_disabled_saving_does_not_require_writable_lock(store):
+    store.set_retention(0)
+    (store.root / "store.lock").chmod(0o644)
+    cloud = page()
+    assert store.annotate_save(cloud) is cloud

@@ -14,9 +14,14 @@ from halo_gtk.alarm.provider import AlarmRefreshStatus  # noqa: E402
 from halo_gtk.beams_preferences import BeamsPreference, preferences  # noqa: E402
 from halo_gtk.device_view_session import DeviceViewSession  # noqa: E402
 from halo_gtk.ring_client import get_cached_account_email, get_client  # noqa: E402
+from halo_gtk.ui_feedback import save_device_preferences  # noqa: E402
 
 
 class BeamsViewSession(DeviceViewSession):
+    def cancel_pending_intent(self):
+        if self._intent is not None:
+            self._intent.cancel()
+
     snapshot_method = "get_beams_snapshot"
     add_method = "add_alarm_callback"
     remove_method = "remove_alarm_callback"
@@ -64,6 +69,7 @@ class BeamsDetails(Adw.Dialog):
         super().__init__(title="Beams light", content_width=460, content_height=600)
         self._identity = identity
         self._account = (get_cached_account_email() or "").strip().casefold()
+        self._saving = False
         self._updating = False
         self._preference = BeamsPreference()
         self._session = BeamsViewSession(self._changed, self.retire, provider=lambda: get_client())
@@ -145,14 +151,15 @@ class BeamsDetails(Adw.Dialog):
         self._reported.set_subtitle(
             f"{reported_text(light)} · {light.location_name or 'Ring location'}"
         )
-        self._preference = self._preference_now()
-        self._updating = True
-        self._enabled.set_active(self._preference.enabled)
-        self._duration.set_selected(ON_DURATIONS.index(self._preference.duration))
-        self._updating = False
-        self._enabled.set_sensitive(bool(self._account))
-        self._duration.set_sensitive(bool(self._account))
-        busy = self._session.pending("command")
+        if not self._saving:
+            self._preference = self._preference_now()
+            self._updating = True
+            self._enabled.set_active(self._preference.enabled)
+            self._duration.set_selected(ON_DURATIONS.index(self._preference.duration))
+            self._updating = False
+        self._enabled.set_sensitive(bool(self._account) and not self._saving)
+        self._duration.set_sensitive(bool(self._account) and not self._saving)
+        busy = self._session.pending("command") or self._saving
         allowed = self._preference.enabled and not light.reason and not busy
         self._on.set_sensitive(allowed)
         self._automatic.set_sensitive(allowed)
@@ -204,21 +211,32 @@ class BeamsDetails(Adw.Dialog):
                 )
 
     def _save(self, *_args):
-        if self._updating or self._session.current() is None:
+        if self._updating or self._saving or self._session.current() is None:
             return
-        try:
-            preferences.set(
-                self._account,
-                *self._identity,
-                enabled=self._enabled.get_active(),
-                duration=ON_DURATIONS[self._duration.get_selected()],
-            )
-            self._result.set_label(
-                "Preferences saved on this computer. No lighting request was sent."
-            )
-        except (ValueError, OSError):
-            self._result.set_label("Could not save preferences. Controls remain restricted.")
+        self._session.cancel_pending_intent()
+        self._saving = True
         self._changed(self._session.current(), {})
+        self._result.set_label("Saving local preferences…")
+        save_device_preferences(
+            preferences,
+            self._account,
+            self._identity,
+            self._saved,
+            enabled=self._enabled.get_active(),
+            duration=ON_DURATIONS[self._duration.get_selected()],
+        )
+
+    def _saved(self, saved):
+        self._saving = False
+        snapshot = self._session.current()
+        if snapshot is None:
+            return
+        self._result.set_label(
+            "Preferences saved on this computer. No lighting request was sent."
+            if saved
+            else "Could not save preferences. Check the current settings."
+        )
+        self._changed(snapshot, {})
 
     def _refresh_clicked(self, *_args):
         session = self._session
@@ -226,6 +244,8 @@ class BeamsDetails(Adw.Dialog):
             session.request("inventory", lambda: session.client.refresh_alarm(self._identity[0]))
 
     def _request(self, duration):
+        if self._saving:
+            return
         session = self._session
         snapshot = session.current()
         light = snapshot.find(self._identity) if snapshot else None

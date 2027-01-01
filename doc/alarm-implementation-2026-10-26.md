@@ -36,8 +36,11 @@ operating-system DNS deadlines. The SDK still owns its OAuth response reader.
 ## Current state and normal commands
 
 Hub transport, inventory freshness and per-device `commStatus` are separate.
-Missing device communication status is Unknown, not an inferred Online. Sensor
-values remain last-known when supervision is lost. A ticket's battery flag is not
+A missing communication status stays Unknown. On a current, connected hub
+that omission alone does not flag a device for attention. An explicit link
+failure or stale inventory leaves sensor values marked as last reported.
+The Security page formats sensor temperatures using the measurement locale.
+A ticket's battery flag is not
 a battery percentage; its observation metadata is separate from fresh inventory.
 Reported siren state is visibility only.
 

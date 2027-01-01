@@ -17,7 +17,7 @@ from halo_gtk.alarm.beams import BeamsLight, BeamsResult, BeamsSnapshot  # noqa:
 from halo_gtk.alarm.models import AlarmDeviceSnapshot, TriState  # noqa: E402
 from halo_gtk.alarm.provider import AlarmRefreshResult, AlarmRefreshStatus  # noqa: E402
 from halo_gtk.beams_preferences import BeamsPreferences  # noqa: E402
-from tests.test_keypad_native import settle  # noqa: E402
+from tests.test_keypad_native import observe_preference_saves, settle  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("HALO_NATIVE_LAYOUT_TESTS") != "1", reason="Requires isolated GTK display"
@@ -51,6 +51,7 @@ def test_local_preferences_explicit_actions_outcome_and_retirement(monkeypatch, 
     monkeypatch.setattr(ui, "get_client", lambda: client)
     monkeypatch.setattr(ui, "get_cached_account_email", lambda: "fixture@example.test")
     monkeypatch.setattr(ui, "preferences", BeamsPreferences(tmp_path / "beams.json"))
+    saved = observe_preference_saves(monkeypatch, ui.preferences)
     window = Adw.Window(default_width=width, default_height=760)
     window.set_content(Gtk.Box())
     window.present()
@@ -63,7 +64,9 @@ def test_local_preferences_explicit_actions_outcome_and_retirement(monkeypatch, 
         assert content.measure(Gtk.Orientation.HORIZONTAL, -1).minimum <= width
         assert not dialog._on.get_sensitive() and not dialog._automatic.get_sensitive()
         dialog._enabled.set_active(True)
+        saved(dialog, 1)
         dialog._duration.set_selected(2)
+        saved(dialog, 2)
         assert not requests and dialog._on.get_sensitive()
         assert "5 minutes" in dialog._on.get_label()
         dialog._request(None)

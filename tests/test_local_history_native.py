@@ -1,7 +1,9 @@
 """Opt-in native history checks; only fake clients and private temporary files."""
 
+import gc
 import os
 import time
+import weakref
 
 import gi
 import pytest
@@ -80,5 +82,28 @@ def test_local_history_native_preferences_and_saved_source(active, monkeypatch, 
         if not dialog._closed:
             dialog.close()
         view.deactivate(clear=True)
+        window.destroy()
+        settle()
+
+    weak = weakref.ref(dialog)
+    dialog = None
+    settle()
+    gc.collect()
+    assert weak() is None
+
+
+def test_history_location_and_device_names_fit_narrow_windows():
+    Adw.init()
+    view = ui.AlarmHistoryView()
+    window = Adw.Window(default_width=390, default_height=760)
+    window.set_content(view)
+    window.present()
+    try:
+        for selector in (view._location, view._device):
+            selector.set_model(Gtk.StringList.new(["Long address " * 40]))
+            settle()
+            assert selector.measure(Gtk.Orientation.HORIZONTAL, -1).minimum < 360
+            assert selector.measure(Gtk.Orientation.HORIZONTAL, -1).natural < 390
+    finally:
         window.destroy()
         settle()

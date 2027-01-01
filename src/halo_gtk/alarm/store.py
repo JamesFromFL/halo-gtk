@@ -437,13 +437,6 @@ def _phase(data: Mapping[str, Any]) -> AlarmPhase:
     return AlarmPhase.UNKNOWN
 
 
-def _deadline(_value: object) -> float | None:
-    # The maintained upstream type declares a number but establishes no units.
-    # Keep the reported transition phase, without inventing an absolute clock
-    # or implying completion when a guessed seconds/milliseconds timer expires.
-    return None
-
-
 def _signal(data: Mapping[str, Any]) -> AlarmSignal:
     alarm_info = _mapping(data.get("alarmInfo"))
     has_alarm_info = "alarmInfo" in data
@@ -746,6 +739,7 @@ def _normalize_device(
         parent_zid=parent_zid,
         capabilities=capabilities,
         connection=communication,
+        communication_reported="commStatus" in data,
         asset_connection=asset.connection,
         stale=asset.stale or data.get("commStatus") == "down",
         battery_level=_battery_level(data.get("batteryLevel")),
@@ -804,7 +798,6 @@ def _normalize_device(
         live_signal=state.live_signal,
         faulted_device_ids=faulted_device_ids,
         faulted_devices_valid=faulted_devices_valid,
-        transition_deadline=_deadline(data.get("transitionDelayEndTimestamp")),
         revision=state.revision,
         epoch=state.epoch,
         updated_at=state.updated_at,
@@ -1314,7 +1307,6 @@ class AlarmStateStore:
             phase=phase,
             signal=signal,
             triggered=triggered,
-            transition_deadline=panel.transition_deadline if panel_is_fresh else None,
             last_alarm=max(
                 (
                     device.last_alarm

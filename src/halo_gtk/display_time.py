@@ -23,6 +23,6 @@ def clock_label(local_time: datetime, *, seconds=False) -> str:
     else:
         fmt = nl_langinfo(T_FMT)
         twelve = "%I" in fmt or "%r" in fmt
-    if twelve:
+    if twelve and local_time.strftime("%p").strip():
         return local_time.strftime("%I:%M:%S %p" if seconds else "%I:%M %p").lstrip("0").rstrip()
     return local_time.strftime("%H:%M:%S" if seconds else "%H:%M")

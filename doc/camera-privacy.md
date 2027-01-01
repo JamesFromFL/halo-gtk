@@ -56,7 +56,8 @@ grants access. Halo rechecks the preview and summary preferences at display time
 
 Changing Motion Detection in Halo temporarily withdraws that camera's media
 grant. Inventory reads are serialized with the existing setting write; only a
-read begun after completion can restore permission. If Ring accepts the write
+read begun after completion can restore permission. Halo also requests
+readback on a failed write without resending the change. If Ring accepts the write
 but its settings cannot be read back, Halo reports that uncertainty and keeps
 media hidden until a successful refresh.
 

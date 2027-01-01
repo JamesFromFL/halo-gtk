@@ -50,7 +50,10 @@ class PreviewManager:
         if child.poll() is None:
             with contextlib.suppress(ProcessLookupError):
                 child.kill()
-        child.wait(timeout=1)
+        try:
+            child.wait(timeout=0.1)
+        except subprocess.TimeoutExpired:
+            threading.Thread(target=child.wait, name="halo-preview-reaper", daemon=True).start()
 
     def close(self):
         self._closed.set()
@@ -135,8 +138,10 @@ class PreviewManager:
                     raise PreviewError("Invalid preview dimensions")
                 return png
         finally:
-            if child is not None:
-                self._reap(child)
-                with self._lock:
-                    self._children.discard(child)
-            _SLOTS.release()
+            try:
+                if child is not None:
+                    with self._lock:
+                        self._children.discard(child)
+                    self._reap(child)
+            finally:
+                _SLOTS.release()

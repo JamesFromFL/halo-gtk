@@ -196,13 +196,15 @@ def _bounded_preview(method):
                 if lease is None:
                     return None
                 context_token = _CAMERA_PREVIEW_LEASE.set((self, lease))
-            async with asyncio.timeout(_PREVIEW_CALL_TIMEOUT):
-                with self._preview_tasks_lock:
-                    nested = task in self._preview_tasks
-                    if nested:
-                        self._preview_tasks[task] += 1
-                        entered = True
-                if not nested:
+            with self._preview_tasks_lock:
+                nested = task in self._preview_tasks
+                if nested:
+                    self._preview_tasks[task] += 1
+                    entered = True
+            if not nested:
+                # asyncio.Lock admits waiters in order. Only its owner polls
+                # the process-wide slots shared with retiring Ring clients.
+                async with self._preview_turn:
                     while not _PREVIEW_CALL_SLOTS.acquire(blocking=False):
                         if not self._preview_is_current():
                             return None
@@ -210,6 +212,7 @@ def _bounded_preview(method):
                     with self._preview_tasks_lock:
                         self._preview_tasks[task] = 1
                     entered = True
+            async with asyncio.timeout(_PREVIEW_CALL_TIMEOUT):
                 if not self._preview_is_current():
                     return None
                 result = await method(self, *args, **kwargs)
@@ -752,6 +755,7 @@ class RingClient:
         self._alarm_close_task: asyncio.Task | None = None
         self._stop_event = threading.Event()
         self._preview = PreviewManager(self._stop_event)
+        self._preview_turn = asyncio.Lock()
         self._preview_tasks_lock = threading.Lock()
         self._preview_tasks = {}
         self._event_callbacks: list = []
@@ -843,7 +847,9 @@ class RingClient:
             future.cancel()
             raise TimeoutError("Ring API request timed out") from None
 
-    def _run_preview(self, coro, cancel_event: threading.Event | None = None) -> bytes | None:
+    def _run_preview(
+        self, coro, cancel_event: threading.Event | None = None, *, queued=False
+    ) -> bytes | None:
         """Cancel the actual async preview when its requesting view is retired."""
         if cancel_event is None:
             # Preserve the ordinary submission path for existing callers and
@@ -853,7 +859,9 @@ class RingClient:
             coro.close()
             return None
         future = self.submit(coro)
-        deadline = time.monotonic() + _PREVIEW_CALL_TIMEOUT
+        # Queued calls have a separate per-job deadline after admission.
+        # Keep the ordinary client watchdog as the outer failsafe.
+        deadline = time.monotonic() + (_DEFAULT_CALL_TIMEOUT if queued else _PREVIEW_CALL_TIMEOUT)
         while True:
             if cancel_event.is_set() or time.monotonic() >= deadline:
                 future.cancel()
@@ -2143,9 +2151,17 @@ class RingClient:
                 raise RuntimeError("Motion detection is unknown for this camera")
             token = self.camera_privacy.begin_change(device)
             try:
-                await device.async_set_motion_detection(desired)
-            finally:
-                self.camera_privacy.end_change(token)
+                try:
+                    await device.async_set_motion_detection(desired)
+                finally:
+                    self.camera_privacy.end_change(token)
+            except Exception:
+                # A failed write can leave the outcome uncertain. Restore
+                # grants only from a new GET and preserve the write error.
+                if self._preview_is_current():
+                    with contextlib.suppress(Exception):
+                        await self._async_read_devices(self._ring)
+                raise
             if self._preview_is_current():
                 try:
                     await self._async_read_devices(self._ring)
@@ -2184,7 +2200,7 @@ class RingClient:
         """Return snapshot bytes for a device, including cached snapshot fallback."""
         if self._ring is None:
             return None
-        return self._run_preview(self._async_snapshot_bytes(device), cancel_event)
+        return self._run_preview(self._async_snapshot_bytes(device), cancel_event, queued=True)
 
     def last_event_frame_for_device(
         self, device, *, cancel_event: threading.Event | None = None
@@ -2192,7 +2208,9 @@ class RingClient:
         """Return a first-frame preview from the latest event, with snapshot fallback."""
         if self._ring is None:
             return None
-        return self._run_preview(self._async_last_event_frame_for_device(device), cancel_event)
+        return self._run_preview(
+            self._async_last_event_frame_for_device(device), cancel_event, queued=True
+        )
 
     def event_preview_for_device(
         self, device, event, *, cancel_event: threading.Event | None = None
@@ -2202,7 +2220,7 @@ class RingClient:
             return None
         event_id = getattr(event, "id", None)
         return self._run_preview(
-            self._async_event_preview_for_device(device, event_id, event), cancel_event
+            self._async_event_preview_for_device(device, event_id, event), cancel_event, queued=True
         )
 
     @_bounded_preview

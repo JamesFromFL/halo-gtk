@@ -1,7 +1,12 @@
 """Native keypad UI with synthetic state only; opt in on an isolated display."""
 
+import gc
 import os
+import threading
+import time
+import weakref
 from concurrent.futures import Future
+from dataclasses import replace
 from types import SimpleNamespace
 
 import gi
@@ -34,6 +39,25 @@ def settle():
     loop = GLib.MainLoop()
     GLib.timeout_add(80, lambda: (loop.quit(), False)[1])
     loop.run()
+
+
+def observe_preference_saves(monkeypatch, preferences):
+    save_threads = []
+    save = preferences.set
+
+    def observe_save(*args, **kwargs):
+        save_threads.append(threading.get_ident())
+        return save(*args, **kwargs)
+
+    def saved(dialog, count):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and (len(save_threads) < count or dialog._saving):
+            settle()
+        assert len(save_threads) == count
+        assert save_threads[-1] != threading.get_ident()
+
+    monkeypatch.setattr(preferences, "set", observe_save)
+    return saved
 
 
 @pytest.mark.parametrize("width", [420, 700])
@@ -87,6 +111,7 @@ def test_keypad_local_lock_apply_and_dialog_retirement(monkeypatch, tmp_path, wi
     monkeypatch.setattr(ui, "get_client", lambda: client)
     monkeypatch.setattr(ui, "get_cached_account_email", lambda: "fixture@example.test")
     monkeypatch.setattr(ui, "preferences", KeypadPreferences(tmp_path / "keypads.json"))
+    saved = observe_preference_saves(monkeypatch, ui.preferences)
     window = Adw.Window(default_width=width, default_height=760)
     window.set_content(Gtk.Box())
     window.present()
@@ -98,8 +123,26 @@ def test_keypad_local_lock_apply_and_dialog_retirement(monkeypatch, tmp_path, wi
         content.allocate(min(width, 460), 560, -1, None)
         assert content.measure(Gtk.Orientation.HORIZONTAL, -1).minimum <= width
         assert not dialog._apply.get_sensitive() and dialog._locked.get_active()
+        snapshot = replace(
+            snapshot,
+            locations=(
+                replace(snapshot.locations[0], write_authorization=AlarmWriteAuthorization.UNKNOWN),
+            ),
+        )
+        dialog._render()
+        assert "no current permission" in dialog._guidance.get_label()
+        snapshot = replace(
+            snapshot,
+            locations=(
+                replace(snapshot.locations[0], write_authorization=AlarmWriteAuthorization.ALLOWED),
+            ),
+        )
+        dialog._render()
         dialog._enabled.set_active(True)
+        saved(dialog, 1)
         dialog._locked.set_active(False)
+        saved(dialog, 2)
+        assert "Choose" in dialog._guidance.get_label()
         dialog._scale.set_value(25)
         assert not sent and dialog._apply.get_sensitive()
         dialog._apply_clicked()
@@ -114,3 +157,8 @@ def test_keypad_local_lock_apply_and_dialog_retirement(monkeypatch, tmp_path, wi
         dialog.close()
         window.destroy()
         settle()
+
+    weak = weakref.ref(dialog)
+    dialog = None
+    gc.collect()
+    assert weak() is None

@@ -298,7 +298,8 @@ class RangeReader(io.RawIOBase):
             raise PreviewError("reader_closed")
         self.budget.check()
         self.seeks += 1
-        if self.seeks > 64:
+        # Fragment indexes can seek several times per picture inside a cached block.
+        if self.seeks > 1024:
             raise PreviewError("seek_limit")
         if whence == io.SEEK_END:
             if self.size is None:

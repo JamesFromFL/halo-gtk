@@ -52,12 +52,14 @@ class LocalHistoryPreferences(Adw.PreferencesDialog):
         self._message = Gtk.Label(wrap=True, xalign=0, selectable=True)
         note.add(self._message)
         self._save = Gtk.Button(label="Save retention", css_classes=["suggested-action"])
-        self._save.connect("clicked", self._save_clicked)
         note.add(self._save)
         self._clear = Gtk.Button(label="Clear saved history…", css_classes=["destructive-action"])
-        self._clear.connect("clicked", self._clear_clicked)
         note.add(self._clear)
-        self.connect("closed", self._on_closed)
+        self._handlers = [
+            (self._save, self._save.connect("clicked", self._save_clicked)),
+            (self._clear, self._clear.connect("clicked", self._clear_clicked)),
+            (self, self.connect("closed", self._on_closed)),
+        ]
         self._set_sensitive(False)
         self._watch_id = GLib.timeout_add(250, self._watch_client)
         self._start(client.local_history_preferences, self._loaded)
@@ -141,6 +143,9 @@ class LocalHistoryPreferences(Adw.PreferencesDialog):
 
     def _on_closed(self, *_):
         self._closed = True
+        for widget, handler in self._handlers:
+            widget.disconnect(handler)
+        self._handlers.clear()
         if self._watch_id is not None:
             GLib.source_remove(self._watch_id)
             self._watch_id = None

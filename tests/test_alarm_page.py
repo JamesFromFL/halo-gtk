@@ -250,6 +250,7 @@ def test_pending_mode_choices_keep_reported_state_without_enabling_another_reque
     if pending_source == "page":
         page._command_pending = True
         page._pending_location_id = location.location_id
+        page._pending_message = "Submitting the mode request…"
     else:
         location = replace(
             location,
@@ -267,7 +268,11 @@ def test_pending_mode_choices_keep_reported_state_without_enabling_another_reque
     assert "halo-mode-selected" not in page._mode_buttons[AlarmMode.AWAY].css_classes
     assert not page._location_selector.sensitive
     assert page._command_spinner.spinning
-    assert page._command_status.label == "Waiting for Ring to confirm the mode change…"
+    assert page._command_status.label == (
+        "Submitting the mode request…"
+        if pending_source == "page"
+        else "Waiting for Ring to confirm the mode change…"
+    )
 
 
 def test_unavailable_mode_choices_keep_the_reported_state_and_reason():
@@ -419,6 +424,8 @@ def test_mode_submission_forwards_exact_location_revision_and_empty_bypass():
     refreshed = []
     page = SimpleNamespace(
         _command_pending=False,
+        _view_active=True,
+        _approval_ids={"home": "approved"},
         _alarm_client=client,
         _command_nonce=2,
         _pending_location_id=None,
@@ -433,7 +440,7 @@ def test_mode_submission_forwards_exact_location_revision_and_empty_bypass():
         (
             "home",
             AlarmMode.AWAY,
-            {"expected_revision": 17, "bypass_ids": ()},
+            {"expected_revision": 17, "bypass_ids": (), "approval_id": "approved"},
         )
     ]
     assert page._command_pending is True
@@ -447,6 +454,8 @@ def test_future_done_callback_only_marshals_result_through_glib(monkeypatch):
     queued = []
     page = SimpleNamespace(
         _command_pending=False,
+        _view_active=True,
+        _approval_ids={"home": "approved"},
         _alarm_client=client,
         _command_nonce=0,
         _pending_location_id=None,
@@ -509,6 +518,8 @@ def test_bypass_confirmation_submits_exact_backend_ids_and_revision():
     toasts = []
     page = SimpleNamespace(
         _alarm_client=client,
+        _view_active=True,
+        _approval_ids={"home": "approved"},
         _snapshot=snapshot,
         _selected_location_id="home",
         _submit_mode=lambda *args: submitted.append(args),
@@ -526,6 +537,7 @@ def test_bypass_confirmation_submits_exact_backend_ids_and_revision():
         _location(revision=23, devices=(sensor,)).mode_review(("front",)),
         AlarmMode.AWAY,
         ("front",),
+        "approved",
     )
 
     assert submitted == [(client, location, AlarmMode.AWAY, ("front",))]
@@ -541,6 +553,8 @@ def test_bypass_confirmation_refuses_changed_revision():
     toasts = []
     page = SimpleNamespace(
         _alarm_client=client,
+        _view_active=True,
+        _approval_ids={"home": "approved"},
         _snapshot=snapshot,
         _selected_location_id="home",
         _submit_mode=lambda *args: submitted.append(args),
@@ -558,6 +572,7 @@ def test_bypass_confirmation_refuses_changed_revision():
         _location(revision=23, devices=(sensor,)).mode_review(("front",)),
         AlarmMode.AWAY,
         ("front",),
+        "approved",
     )
 
     assert submitted == []
@@ -720,7 +735,7 @@ def test_alarm_controls_hide_only_for_lighting_locations():
         _state_detail=label,
         _mode_buttons_box=controls,
         _command_status_box=controls,
-        _update_countdown=lambda *_: None,
+        _transition_label=SimpleNamespace(set_visible=lambda *_: None),
         _set_state_symbol=lambda *_: None,
         _refresh_mode_controls=lambda *_: None,
         _rebuild_device_groups=lambda *_: None,
@@ -795,3 +810,68 @@ def test_forced_alarm_location_switch_retires_old_confirmation():
     AlarmPage._rebuild_location_selector(page, (_location(),))
     assert page._selected_location_id == "home"
     page._invalidate_command_state.assert_called_once()
+
+
+def test_preflight_and_bypass_review_do_not_imply_a_mode_change_was_sent():
+    sensor = _device(zid="front", faulted=TriState.ACTIVE)
+    location = _location(devices=(sensor,))
+    page = _mode_controls()
+    client = _Client(_snapshot(location))
+    client.prepare_alarm_mode = lambda *_: _Future()
+    page._alarm_client = client
+    page._snapshot = client.snapshot
+    page._selected_location = lambda: location
+    page._command_nonce = 0
+    page._refresh_mode_controls = lambda loc: AlarmPage._refresh_mode_controls(page, loc)
+    AlarmPage._on_mode_clicked(page, None, AlarmMode.AWAY)
+    assert "Checking" in page._command_status.label
+    preparing = AlarmOperationSnapshot(1, AlarmMode.AWAY, AlarmOperationStatus.PREPARING)
+    page._refresh_mode_controls(replace(location, operation=preparing))
+    assert "Checking" in page._command_status.label
+    page._resolve_bypass_devices = AlarmPage._resolve_bypass_devices
+    page._present_bypass_dialog = lambda *_: None
+    result = AlarmCommandResult(
+        AlarmCommandStatus.NEEDS_BYPASS, "home", AlarmMode.AWAY, bypass_ids=("front",)
+    )
+    AlarmPage._handle_bypass_required(
+        page, client, result, location.mode_review(), AlarmMode.AWAY, ()
+    )
+    assert "Review" in page._command_status.label
+    assert not client.requests
+
+
+def test_unknown_phase_has_no_disarmed_symbol_or_selected_mode():
+    location = _location(phase=AlarmPhase.UNKNOWN, can_set_mode=False)
+    page = _mode_controls()
+    icons = []
+    page._state_symbol = SimpleNamespace(set_from_icon_name=icons.append)
+    page._set_semantic_class = lambda *_: None
+    AlarmPage._set_state_symbol(page, location)
+    AlarmPage._refresh_mode_controls(page, location)
+    assert _location_state_title(location) == "Alarm status unknown"
+    assert icons == ["dialog-question-symbolic"]
+    assert all(not button.css_classes for button in page._mode_buttons.values())
+
+
+@pytest.mark.parametrize(
+    "locale, expected", [("en_US.UTF-8", "68.0 °F"), ("en_GB.UTF-8", "20.0 °C"), ("C", "20.0 °C")]
+)
+def test_sensor_temperature_uses_measurement_locale(monkeypatch, locale, expected):
+    monkeypatch.delenv("LC_ALL", raising=False)
+    monkeypatch.setenv("LC_MEASUREMENT", locale)
+    sensor = replace(_device(), temperature_celsius=20)
+    assert _device_state(sensor)[0] == expected
+    assert expected in alarm_page_module._device_subtitle(sensor)
+    assert sensor.temperature_celsius == 20
+
+
+def test_no_submit_without_current_approval():
+    client = _Client()
+    page = _mode_controls()
+    page._view_active = True
+    page._alarm_client = client
+    page._approval_ids = {}
+    page._command_nonce = 0
+    page._refresh_mode_controls = lambda *_: None
+    AlarmPage._submit_mode(page, client, _location(), AlarmMode.HOME, ())
+    assert not client.requests

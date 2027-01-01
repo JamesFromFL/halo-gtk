@@ -62,12 +62,15 @@ location and 1 MiB per file. Limits keep the newest known event times first,
 using retrieval time to break ties. Files are atomically replaced under a private,
 nonblocking storage lock. Recognized private temporary files left by interrupted
 writes are removed under that lock on the next profile access, including Clear;
-symlinks and unexpected ownership/permissions are rejected. This is fault-fixture
-coverage, not a claim of physical power-loss testing.
+Halo rejects symlinks in its own directories and files, and checks ownership
+and permissions. The XDG state home itself may be a symlink. A cloud fetch
+with retention off requires no local write lock. These checks use simulated
+failures and do not cover physical power loss.
 
 Retention expiry uses the original successful retrieval time, never the
 time a saved event is viewed. Matching normalized content shares the first
-retrieval's expiry even if cloud pagination changes row positions. The store
+retrieval's expiry even if cloud pagination changes row positions or Halo
+renames a display title or category. The store
 retains the greatest observed same-page multiplicity, marks overlap as uncertain,
 and does not mistake content fingerprints for verified occurrence identities.
 It does not extend an existing cohort's expiry; a later explicit fetch after all

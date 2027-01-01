@@ -28,6 +28,13 @@ _SENSITIVE_KEY_PARTS = {
     "auth",
     "authorization",
     "coordinates",
+    "email",
+    "mail",
+    "bssid",
+    "ssid",
+    "ip",
+    "lat",
+    "lon",
     "jwt",
     "latitude",
     "lng",
@@ -113,7 +120,9 @@ class CameraInfoContent(Gtk.Box):
             return GLib.SOURCE_REMOVE
         self.refresh()
         if self._status_row is not None:
-            self._status_row.set_subtitle(error or "Ring health data refreshed")
+            self._status_row.set_subtitle(
+                GLib.markup_escape_text(error or "Ring health data refreshed")
+            )
         return GLib.SOURCE_REMOVE
 
 
@@ -180,8 +189,8 @@ def _capability_rows(device: Any) -> list[tuple[str, Any]]:
     for capability in RingCapability:
         try:
             value = checker(capability)
-        except Exception as exc:
-            value = f"<error: {exc}>"
+        except Exception:
+            value = "Unavailable"
         rows.append((_humanize_key(capability.name), value))
     return rows
 
@@ -212,16 +221,19 @@ def _refresh_device_health(device: Any) -> str | None:
     try:
         client.submit(updater()).result(timeout=20)
     except Exception as exc:
-        _log.debug("Health refresh failed for %s: %s", _safe_getattr(device, "name"), exc)
-        return f"Health refresh failed: {exc}"
+        _log.debug("Health refresh failed (%s)", type(exc).__name__)
+        return "Ring health refresh failed. Try again later."
     return None
 
 
 def _safe_getattr(device: Any, name: str) -> Any:
     try:
-        return getattr(device, name, None)
-    except Exception as exc:
-        return f"<error: {exc}>"
+        value = getattr(device, name, None)
+        if name in {"id", "device_api_id"}:
+            return _sanitize(value, name)
+        return value
+    except Exception:
+        return "Unavailable"
 
 
 def _safe_dict_attr(device: Any, name: str) -> dict[str, Any]:
@@ -233,7 +245,9 @@ def _safe_dict_attr(device: Any, name: str) -> dict[str, Any]:
 
 
 def _sanitize(value: Any, key: str) -> Any:
-    if _is_sensitive_key(key):
+    if _is_sensitive_key(key) or (
+        isinstance(value, str) and re.fullmatch(r"[a-fA-F0-9]{2}(?:[:-]?[a-fA-F0-9]{2}){5}", value)
+    ):
         return "<redacted>"
     if isinstance(value, Path):
         return str(value)
@@ -243,11 +257,13 @@ def _sanitize(value: Any, key: str) -> Any:
 
 
 def _is_sensitive_key(key: str) -> bool:
-    lower = key.lower()
-    parts = set(re.split(r"[^a-z0-9]+", lower))
-    if "latest" in parts:
-        parts.discard("lat")
-    return any(part in parts or lower.endswith(f".{part}") for part in _SENSITIVE_KEY_PARTS)
+    words = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", key)
+    words = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", words).lower()
+    parts = set(re.split(r"[^a-z0-9]+", words))
+    network_name = "name" in parts and (
+        "wifi" in parts or "network" in parts or {"wi", "fi"} <= parts
+    )
+    return network_name or bool(parts & _SENSITIVE_KEY_PARTS)
 
 
 def _format_value(value: Any) -> str:

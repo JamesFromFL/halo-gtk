@@ -58,3 +58,56 @@ def test_camera_info_sections_redact_sensitive_metadata():
 
     assert health_rows["address"] == "<redacted>"
     assert metadata_rows["health.auth_token"] == "<redacted>"
+
+
+def test_device_info_filters_network_and_account_identifiers():
+    keys = (
+        "accountEmail",
+        "wifiName",
+        "wifi_name",
+        "networkSSID",
+        "macAddress",
+        "wifiMac",
+        "bssid",
+        "deviceMACAddress",
+        "ipAddress",
+        "e_mail",
+        "wifiPassword",
+        "accessToken",
+    )
+    values = camera_info._flatten_mapping({"health": dict.fromkeys(keys, "private")})
+    assert values and all(value == "<redacted>" for _, value in values)
+    assert camera_info._sanitize(80, "latestSignalStrength") == 80
+
+
+def test_device_info_health_errors_use_safe_markup():
+    from types import SimpleNamespace
+
+    shown = []
+    content = SimpleNamespace(
+        get_root=lambda: True,
+        refresh=lambda: None,
+        _status_row=SimpleNamespace(set_subtitle=shown.append),
+    )
+    camera_info.CameraInfoContent._finish_health_refresh(content, "<Unavailable> & retry")
+    assert shown == ["&lt;Unavailable&gt; &amp; retry"]
+
+
+def test_mac_as_device_identifier_and_failed_refresh_are_private(monkeypatch, caplog):
+    import logging
+    from types import SimpleNamespace
+
+    device = _Device()
+    device.device_api_id = "00:11:22:33:44:55"
+    device._attrs = {"device_id": "001122334455"}
+    device.async_update_health_data = lambda: None
+
+    def fail(_):
+        raise RuntimeError("private raw response")
+
+    monkeypatch.setattr(camera_info, "get_client", lambda: SimpleNamespace(submit=fail))
+    with caplog.at_level(logging.DEBUG):
+        message = camera_info._refresh_device_health(device)
+    assert "private" not in caplog.text + message
+    assert "00:11" not in str(camera_info.camera_info_sections(device))
+    assert "00112233" not in str(camera_info.camera_info_sections(device))

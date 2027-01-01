@@ -263,7 +263,7 @@ class CameraSettingsWindow(Adw.ApplicationWindow):
             default_height=620,
             **kwargs,
         )
-        self.set_size_request(500, 420)
+        self.set_size_request(360, 420)
         self.device = device
         self._owner = get_client()
         self._generation = getattr(self._owner, "_published_generation", None)

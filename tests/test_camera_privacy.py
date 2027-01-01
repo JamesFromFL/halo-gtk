@@ -742,3 +742,21 @@ async def test_privacy_refresh_has_time_for_retry_before_expiry(monkeypatch):
     assert 0 < waits[0] <= 5
     assert 0 < max(reads) <= 45
     assert max(reads) + 2 * 20 + sum(waits) < camera_privacy.PRIVACY_TTL
+
+
+@pytest.mark.asyncio
+async def test_failed_motion_write_reads_once_without_replay_and_keeps_failure():
+    client, device = RingClient(), camera()
+    grant(client, device)
+    old = client.camera_privacy.acquire(device, "preview")
+    read = AsyncMock()
+    client._ring = SimpleNamespace(
+        devices=lambda: SimpleNamespace(all_devices=[device]), async_update_devices=read
+    )
+    device.async_set_motion_detection = AsyncMock(side_effect=RuntimeError("write failed"))
+    with pytest.raises(RuntimeError, match="write failed"):
+        await client._async_camera_privacy_setting(device, False)
+    device.async_set_motion_detection.assert_awaited_once_with(False)
+    read.assert_awaited_once()
+    assert client.camera_privacy.allowed(device, "preview")
+    assert not client.camera_privacy.valid(old)

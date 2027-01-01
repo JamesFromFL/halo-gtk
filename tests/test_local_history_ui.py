@@ -127,6 +127,7 @@ def dialog(client):
         _generation=1,
         _closed=False,
         _watch_id=None,
+        _handlers=[],
         _retention=Widget(),
         _save=Widget(),
         _clear=Widget(),

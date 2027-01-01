@@ -276,6 +276,7 @@ class AlarmDeviceSnapshot:
     keypad_proximity: TriState = TriState.UNKNOWN
     keypad_proximity_at: float | None = None
     keypad_proximity_monotonic: float | None = None
+    communication_reported: bool = True
 
     def __post_init__(self) -> None:
         _validate_identity(self.location_id, "location_id")

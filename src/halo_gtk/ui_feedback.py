@@ -3,6 +3,41 @@
 from __future__ import annotations
 
 import logging
+import threading
+import weakref
+
+from gi.repository import GLib
+
+
+def weak_idle_callback(method):
+    """Deliver a worker result on GTK without retaining a retired dialog."""
+    reference = weakref.WeakMethod(method)
+
+    def deliver(result):
+        callback = reference()
+        if callback is not None:
+            callback(result)
+        return GLib.SOURCE_REMOVE
+
+    return lambda result: GLib.idle_add(deliver, result)
+
+
+def save_device_preferences(store, account, identity, completed, **values):
+    """Save captured local values off GTK, without keeping the dialog alive."""
+    publish = weak_idle_callback(completed)
+
+    def worker():
+        try:
+            store.set(account, *identity, **values)
+        except (OSError, ValueError, RecursionError):
+            publish(False)
+        else:
+            publish(True)
+
+    try:
+        threading.Thread(target=worker, name="halo-device-settings", daemon=True).start()
+    except RuntimeError:
+        publish(False)
 
 
 def save_preferences(write, report, *, restore=None, subject="settings") -> bool:

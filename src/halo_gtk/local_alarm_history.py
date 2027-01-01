@@ -98,7 +98,11 @@ def _record(event: AlarmHistoryEvent) -> dict:
 def _content_key(record: dict) -> str:
     # Parser keys include an offset position, not a verified Ring event ID.
     # Use content only for retention cohorts, never as proof of an occurrence.
-    stable = {key: value for key, value in record.items() if key not in {"key", "retrieved_at"}}
+    stable = {
+        key: value
+        for key, value in record.items()
+        if key not in {"key", "retrieved_at", "kind", "title"}
+    }
     return hashlib.sha256(json.dumps(stable, sort_keys=True).encode()).hexdigest()
 
 
@@ -137,13 +141,19 @@ def _event(value) -> AlarmHistoryEvent:
 def _directory(path: Path, *, private=False):
     if not path.is_absolute():
         raise LocalHistoryError("Local history requires an absolute state directory")
+    # An XDG state home may itself be linked. Only Halo owns its descendants.
+    boundary = (
+        storage_paths.state_home() if storage_paths.state_dir() in path.parents else path.parent
+    )
     for parent in reversed((path, *path.parents)):
+        if parent == boundary or parent in boundary.parents:
+            continue
         if parent.exists() or parent.is_symlink():
             info = parent.lstat()
             if not stat.S_ISDIR(info.st_mode):
                 raise LocalHistoryError("Local history path contains a symlink or non-directory")
         else:
-            parent.mkdir(mode=0o700)
+            parent.mkdir(mode=0o700, parents=True)
     if path.stat().st_uid != os.getuid() or (private and stat.S_IMODE(path.stat().st_mode) & 0o077):
         raise LocalHistoryError("Local history directory is not private and owned")
 
@@ -372,6 +382,14 @@ class LocalAlarmHistory:
             or not page.events
         ):
             return
+        # Disabled history must not need a write lock. Check again under the
+        # lock so a concurrent change cannot grant retention after opt-out.
+        if not self.path.exists():
+            return
+        _directory(self.root, private=True)
+        _directory(self.path, private=True)
+        if not self._policy():
+            return
         with self._locked(guard=guard):
             self._prune(guard=guard)
             days = self._policy()
@@ -417,6 +435,8 @@ class LocalAlarmHistory:
                         and _content_key(by_key[record["key"]]["event"]) != cohort
                     ):
                         raise LocalHistoryError("Ambiguous saved history row key")
+                    if saved := by_key.get(record["key"]):
+                        saved["event"].update(kind=record["kind"], title=record["title"])
                 extra = max(0, len(records) - len(previous))
                 new_records = [record for record in records if record["key"] not in by_key][:extra]
                 for record in new_records:

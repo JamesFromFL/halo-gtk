@@ -398,7 +398,7 @@ def test_alarm_rows_use_literal_text_and_no_camera_action(monkeypatch):
         _category=SimpleNamespace(get_selected=lambda: 0),
         _device=SimpleNamespace(get_selected=lambda: 0),
         _device_ids=[None],
-        _events=[event()],
+        _events=[replace(event(), actor="A & B <name>")],
         _older=Widget(),
         _next_offset=None,
         _loading=False,
@@ -408,6 +408,11 @@ def test_alarm_rows_use_literal_text_and_no_camera_action(monkeypatch):
     AlarmHistoryView._render(obj)
     AlarmHistoryView._render(obj)  # A snapshot alone should preserve the row.
     assert len(constructed) == 1
+    properties = list(vars(constructed[0]))
+    assert properties.index("use_markup") < min(
+        properties.index("title"), properties.index("subtitle")
+    )
+    assert "A & B <name>" in constructed[0].subtitle
     assert constructed[0].use_markup is False
     assert constructed[0]._alarm_history_event.event_id is None
     assert "Ring cloud history" in constructed[0].subtitle
