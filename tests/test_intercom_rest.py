@@ -94,7 +94,9 @@ async def test_retirement_guard_after_slot_wait_prevents_opener_http():
     gate, current = asyncio.Event(), [True]
     auth, calls, _ = fake_auth(Response(gate=gate))
     core = RingJsonTransport(auth)
-    busy = asyncio.create_task(core.request_json("https://api.ring.com/occupied"))
+    busy = asyncio.create_task(
+        core.request_write("https://api.ring.com/occupied", method="PUT", json=None)
+    )
     while not calls:
         await asyncio.sleep(0)
 
@@ -104,7 +106,7 @@ async def test_retirement_guard_after_slot_wait_prevents_opener_http():
 
     gateway = RingIntercomRestGateway(auth, transport=core, admission=admission)
     task = asyncio.create_task(gateway.unlock(42, REQUEST_ID))
-    while not core._background:
+    while not core._commands:
         await asyncio.sleep(0)
     current[0] = False
     gate.set()

@@ -52,21 +52,25 @@ async def test_actual_client_gateway_queued_unlock_is_fenced_before_send_on_reti
     await client._intercoms.refresh()
     device = client.get_intercom_snapshot().find_device(42)
     core = client._get_ring_json_transport()
-    blocker = asyncio.create_task(core.request_json("https://api.ring.com/occupied"))
+    blocker = asyncio.create_task(
+        core.request_write("https://api.ring.com/occupied", method="PUT", json=None)
+    )
     while len(calls) < 2:
         await asyncio.sleep(0)
     approval = IntercomIntent(7, 42, device.revision, device.identity_epoch)
     release = asyncio.create_task(
         client._intercoms.command(42, expected_revision=device.revision, intent=approval)
     )
-    while not core._background:
+    while not core._commands:
         await asyncio.sleep(0)
     client._intercoms.invalidate(8)
     gate.set()
     await blocker
     with pytest.raises(RuntimeError, match="superseded"):
         await release
-    assert [method for method, *_ in calls] == ["GET", "GET"]
+    assert [(method, url) for method, url, *_ in calls][1:] == [
+        ("PUT", "https://api.ring.com/occupied")
+    ]
     await client._intercoms.close()
     assert not core._closed
     await core.close()

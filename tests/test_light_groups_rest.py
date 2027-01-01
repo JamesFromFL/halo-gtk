@@ -125,7 +125,9 @@ async def test_client_guard_rechecks_after_background_slot_before_any_handoff(wr
     release, current, marks = asyncio.Event(), [True], []
     auth, calls, _ = fake_auth(Response(gate=release))
     core = RingJsonTransport(auth)
-    hold = asyncio.create_task(core.request_json("https://api.ring.com/hold"))
+    hold = asyncio.create_task(
+        core.request_write("https://api.ring.com/hold", method="PUT", json=None)
+    )
     await until(lambda: calls)
 
     def guard():
@@ -139,7 +141,7 @@ async def test_client_guard_rechecks_after_background_slot_before_any_handoff(wr
         else gateway.read_report("loc", "group")
     )
     pending = asyncio.create_task(coroutine)
-    await until(lambda: core._background)
+    await until(lambda: core._commands if write else core._background)
     current[0] = False
     release.set()
     await hold
@@ -198,7 +200,9 @@ async def test_timeout_and_cancellation_before_admission_send_nothing():
     release = asyncio.Event()
     auth, calls, _ = fake_auth(Response(gate=release))
     core = RingJsonTransport(auth)
-    hold = asyncio.create_task(core.request_json("https://api.ring.com/hold"))
+    hold = asyncio.create_task(
+        core.request_write("https://api.ring.com/hold", method="PUT", json=None)
+    )
     await until(lambda: calls)
     gateway = RingLightGroupsRestGateway(auth, transport=core)
     with pytest.raises(LightGroupsRestError, match="timeout") as caught:

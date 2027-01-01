@@ -22,7 +22,7 @@ async def until(predicate):
             await asyncio.sleep(0)
 
 
-async def test_shared_recovery_priority_and_fifo_between_history_and_chime():
+async def test_recovery_precedes_commands_and_commands_precede_queued_history():
     entered, gates = [], {}
 
     async def request(url):
@@ -49,7 +49,7 @@ async def test_shared_recovery_priority_and_fifo_between_history_and_chime():
         await until(lambda: len(core._background) == 1)
         tone = asyncio.create_task(chime.request_test_tone(123, "ding"))
         tasks.append(tone)
-        await until(lambda: len(core._background) == 2)
+        await until(lambda: len(core._commands) == 1)
         next_recovery_url = "https://api.ring.com/clients_api/ring_devices"
         next_recovery = asyncio.create_task(alarm.request_json(next_recovery_url))
         tasks.append(next_recovery)
@@ -59,11 +59,11 @@ async def test_shared_recovery_priority_and_fifo_between_history_and_chime():
         assert entered[-1] == next_recovery_url and core._active == 2
         gates[LOCATIONS_ENDPOINT].set()
         await until(lambda: len(entered) == 4)
-        assert "offset=50" in entered[-1]
-        assert core._active == 2 and core._background_active == 1
+        assert entered[-1].endswith("/chimes/123/play_sound?kind=ding")
+        assert core._active == 2 and core._writing and not core._background_active
         gates[entered[-1]].set()
         await until(lambda: len(entered) == 5)
-        assert entered[-1].endswith("/chimes/123/play_sound?kind=ding")
+        assert "offset=50" in entered[-1]
         assert core._active == 2 and core._background_active == 1
     finally:
         await alarm.close()
@@ -248,7 +248,7 @@ async def test_write_payload_is_frozen_before_waiting_and_timeout_before_admissi
 
     auth, fake_calls, _ = fake_auth(request=request)
     core = RingJsonTransport(auth)
-    hold = asyncio.create_task(core.request_json(LOCATIONS_ENDPOINT))
+    hold = asyncio.create_task(core.request_write(LOCATIONS_ENDPOINT, method="PUT", json=None))
     await until(lambda: fake_calls)
     payload = {"chime": {"settings": {"volume": 2}}}
     pending = asyncio.create_task(
@@ -259,7 +259,7 @@ async def test_write_payload_is_frozen_before_waiting_and_timeout_before_admissi
             on_admitted=lambda: calls.append("admitted"),
         )
     )
-    await until(lambda: len(core._background) == 1)
+    await until(lambda: len(core._commands) == 1)
     payload["chime"]["settings"]["volume"] = 11
     with pytest.raises(RingJsonError, match="timeout") as error:
         await core.request_write(
@@ -477,3 +477,33 @@ async def test_write_rejection_renews_before_next_explicit_attempt_without_repla
     assert (await core.request_write(url, method="PUT", json=None)).accepted
     assert len(calls) == 2
     auth.async_refresh_tokens.assert_awaited_once()
+
+
+async def test_command_bypasses_slow_read_and_queued_reads_without_overlapping_writes():
+    release, stop = asyncio.Event(), asyncio.Event()
+    auth, calls, _ = fake_auth(Response(gate=release), Response(gate=stop), Response(), Response())
+    core = RingJsonTransport(auth)
+    tasks = []
+    try:
+        tasks.append(asyncio.create_task(core.request_json(LOCATIONS_ENDPOINT)))
+        await until(lambda: len(calls) == 1)
+        tasks.append(asyncio.create_task(core.request_json(LOCATIONS_ENDPOINT)))
+        await until(lambda: core._background)
+        for _ in range(2):
+            tasks.append(
+                asyncio.create_task(core.request_write(LOCATIONS_ENDPOINT, method="PUT", json=None))
+            )
+        await until(lambda: len(calls) == 2)
+        assert [c[0] for c in calls] == ["GET", "PUT"]
+        assert core._active == 2
+        release.set()
+        await tasks[0]
+        assert len(calls) == 2
+        stop.set()
+        await asyncio.gather(*tasks)
+        assert [c[0] for c in calls] == ["GET", "PUT", "PUT", "GET"]
+    finally:
+        release.set()
+        stop.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await core.close()

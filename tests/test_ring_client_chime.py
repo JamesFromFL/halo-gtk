@@ -194,7 +194,9 @@ async def test_retirement_while_shared_slot_is_busy_blocks_unsent_sound(monkeypa
     await service.refresh()
     device = service.snapshot.find_device(1)
     core = client._get_ring_json_transport()
-    occupied = asyncio.create_task(core.request_json("https://api.ring.com/occupied"))
+    occupied = asyncio.create_task(
+        core.request_write("https://api.ring.com/occupied", method="PUT", json=None)
+    )
     async with asyncio.timeout(1):
         while len(calls) != 2:
             await asyncio.sleep(0)
@@ -203,7 +205,7 @@ async def test_retirement_while_shared_slot_is_busy_blocks_unsent_sound(monkeypa
         service.request_test_sound(1, "ding", expected_revision=device.revision, intent=intent)
     )
     async with asyncio.timeout(1):
-        while not core._background:
+        while not core._commands:
             await asyncio.sleep(0)
     client._chimes.invalidate(8)
     gate.set()

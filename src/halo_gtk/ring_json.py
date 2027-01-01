@@ -57,7 +57,7 @@ class RingWriteReceipt:
 
 
 class RingJsonTransport:
-    """Two aggregate slots, one shared FIFO non-recovery slot, recovery priority."""
+    """Two aggregate slots. Admit recovery first, then FIFO writes, then reads."""
 
     def __init__(self, auth, *, max_pending_recovery=8, max_pending_background=8):
         for value in (max_pending_recovery, max_pending_background):
@@ -69,6 +69,8 @@ class RingJsonTransport:
         self._condition = asyncio.Condition()
         self._recovery = deque()
         self._background = deque()
+        self._commands = deque()
+        self._writing = False
         self._active = 0
         self._background_active = 0
         self._requests = set()
@@ -177,8 +179,8 @@ class RingJsonTransport:
             raise RingJsonError("authentication-coordination-unavailable")
 
     @contextlib.asynccontextmanager
-    async def _admit(self, recovery):
-        queue = self._recovery if recovery else self._background
+    async def _admit(self, recovery, *, write=False):
+        queue = self._recovery if recovery else self._commands if write else self._background
         bound = self._max_pending_recovery if recovery else self._max_pending_background
         ticket = object()
         admitted = False
@@ -190,14 +192,17 @@ class RingJsonTransport:
                 while (
                     self._active >= 2
                     or queue[0] is not ticket
-                    or (not recovery and (self._background_active or self._recovery))
+                    or (not recovery and (self._writing or self._recovery))
+                    or (not recovery and not write and (self._background_active or self._commands))
                 ):
                     self._check_auth()
                     await self._condition.wait()
                 self._check_auth()
                 queue.popleft()
                 self._active += 1
-                self._background_active += int(not recovery)
+                if write:
+                    self._writing = True
+                self._background_active += int(not recovery and not write)
                 admitted = True
             finally:
                 if ticket in queue:
@@ -209,7 +214,9 @@ class RingJsonTransport:
             if admitted:
                 async with self._condition:
                     self._active -= 1
-                    self._background_active -= int(not recovery)
+                    if write:
+                        self._writing = False
+                    self._background_active -= int(not recovery and not write)
                     self._condition.notify_all()
 
     async def _request(
@@ -237,7 +244,7 @@ class RingJsonTransport:
         sent = False
         accepted_status = None
         try:
-            async with asyncio.timeout_at(deadline), self._admit(recovery):
+            async with asyncio.timeout_at(deadline), self._admit(recovery, write=write):
                 with self._auth._halo_auth_request_scope():
                     # A rejected write is final. Renew only for a separate request,
                     # and only if another caller has not already rotated the token.

@@ -156,7 +156,9 @@ async def test_unsent_group_write_is_blocked_after_shared_slot_wait_and_session_
     group = snapshot.find_group("home", "garden")
     assert group.can_write
     core = client._get_ring_json_transport()
-    occupied = asyncio.create_task(core.request_json("https://api.ring.com/occupied"))
+    occupied = asyncio.create_task(
+        core.request_write("https://api.ring.com/occupied", method="PUT", json=None)
+    )
     async with asyncio.timeout(1):
         while len(calls) != 4:
             await asyncio.sleep(0)
@@ -167,7 +169,7 @@ async def test_unsent_group_write_is_blocked_after_shared_slot_wait_and_session_
         )
     )
     async with asyncio.timeout(1):
-        while not core._background:
+        while not core._commands:
             await asyncio.sleep(0)
     client._light_groups.invalidate(8)
     client._lighting_actions.invalidate(8)

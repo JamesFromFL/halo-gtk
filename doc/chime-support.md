@@ -57,8 +57,8 @@ five-second inventory and 60-second health caches. Command preflight uses fresh
 inventory with a 30-second maximum age, measured across suspend.
 
 The client-owned JSON transport shares two active slots between Alarm and
-Chime, reserving recovery priority and allowing one non-recovery request at a
-time. Camera SDK calls, media and OAuth token requests have separate budgets.
+Chime. Alarm recovery takes priority. One command can use a free slot
+during a background read. Commands run one at a time. Camera SDK calls, media and OAuth token requests have separate budgets.
 Reads are bounded to 1 MiB, JSON depth 32 and 50,000 nodes; write replies are
 bounded to 64 KiB. Chime HTTP requests have a ten-second total budget, with
 30 seconds for a complete settings operation and 15 seconds for a sound request.

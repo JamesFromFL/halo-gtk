@@ -110,7 +110,9 @@ async def test_guard_runs_after_shared_slot_wait_and_rejection_does_not_mark_or_
     auth, calls, _ = fake_auth(first)
     core = RingJsonTransport(auth)
     gateway = RingChimeRestGateway(auth, transport=core)
-    hold = asyncio.create_task(gateway.read_inventory())
+    hold = asyncio.create_task(
+        core.request_write("https://api.ring.com/occupied", method="PUT", json=None)
+    )
     await until(lambda: calls)
     current = [True]
 
@@ -123,7 +125,7 @@ async def test_guard_runs_after_shared_slot_wait_and_rejection_does_not_mark_or_
             123, "ding", admission=guard, on_admitted=lambda: marked.append(True)
         )
     )
-    await until(lambda: len(core._background) == 1)
+    await until(lambda: len(core._commands) == 1)
     current[0] = False
     release.set()
     await hold
