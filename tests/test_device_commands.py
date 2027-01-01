@@ -497,3 +497,18 @@ async def test_inventory_received_during_or_after_activation_cannot_cancel_it(mo
     assert state.siren_active(client, device)
     client._last_device_read_started_at = 100.5
     assert not state.siren_active(client, device)
+
+
+@pytest.mark.asyncio
+async def test_rejected_siren_activation_does_not_assume_it_is_sounding(monkeypatch):
+    from halo_gtk.ring_json import RingJsonError
+    from tests.test_alarm_rest import Response
+
+    async def endpoint(request):
+        return Response(status=401)
+
+    client, device, state = siren_fixture(monkeypatch, endpoint)
+    with pytest.raises(RingJsonError) as caught:
+        await state.camera_siren(client, device, 30, 8)
+    assert not state.siren_active(client, device)
+    assert "rejected" in device_commands.command_failure_summary("Siren", caught.value)

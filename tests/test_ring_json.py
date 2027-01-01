@@ -464,3 +464,16 @@ async def test_write_guard_preserves_session_middleware_and_blocks_its_replay():
         )
     assert error.value.possibly_sent and len(sent) == len(marked) == 1
     assert auth._session._middlewares == (retry,)
+
+
+async def test_write_rejection_renews_before_next_explicit_attempt_without_replay():
+    rejected = Response(status=401)
+    auth, calls, _ = fake_auth(rejected, Response())
+    core = RingJsonTransport(auth)
+    url = "https://api.ring.com/clients_api/doorbots/42/siren_off"
+    with pytest.raises(RingJsonError, match="authentication-required"):
+        await core.request_write(url, method="PUT", json=None)
+    assert len(calls) == 1 and rejected.closed
+    assert (await core.request_write(url, method="PUT", json=None)).accepted
+    assert len(calls) == 2
+    auth.async_refresh_tokens.assert_awaited_once()

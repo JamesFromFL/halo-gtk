@@ -167,6 +167,7 @@ def install_serialized_auth_refresh(auth) -> bool:
                     raise
             last_result = result
             completed_refreshes += 1
+            auth._halo_refresh_generation = completed_refreshes
             return last_result
 
     async def generation_tracked_query(*args, **kwargs):

@@ -73,6 +73,7 @@ class RingJsonTransport:
         self._background_active = 0
         self._requests = set()
         self._closed = False
+        self._rejected_generation = None
         self._tls = ssl.create_default_context()
 
     @property
@@ -238,7 +239,13 @@ class RingJsonTransport:
         try:
             async with asyncio.timeout_at(deadline), self._admit(recovery):
                 with self._auth._halo_auth_request_scope():
-                    refreshed = False
+                    # A rejected write is final. Renew only for a separate request,
+                    # and only if another caller has not already rotated the token.
+                    generation = getattr(self._auth, "_halo_refresh_generation", 0)
+                    refreshed = self._rejected_generation == generation
+                    if refreshed:
+                        await self._refresh()
+                        self._rejected_generation = None
                     while True:
                         self._check_auth()
                         headers = {
@@ -249,6 +256,7 @@ class RingJsonTransport:
                         }
                         if write and payload is not None:
                             headers["Content-Type"] = "application/json"
+                        generation = getattr(self._auth, "_halo_refresh_generation", 0)
                         try:
                             prepared, headers, body = self._auth._oauth_client.add_token(
                                 url,
@@ -317,6 +325,8 @@ class RingJsonTransport:
                             ssl=self._tls,
                             **options,
                         )
+                        if write and response.status == 401:
+                            self._rejected_generation = generation
                         refresh = not write and response.status == 401 and not refreshed
                         async with response:
                             if not refresh:

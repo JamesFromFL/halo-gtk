@@ -65,6 +65,8 @@ def refresh_siren_control(view, client, device):
 
 
 def command_failure_summary(name, error):
+    if getattr(error, "status", None) in (401, 403):
+        return f"Ring rejected the command for {name}. Check your sign-in and permissions."
     if getattr(error, "possibly_sent", False):
         return (
             f"The result for {name} is unknown. The request may have reached Ring. "
@@ -260,7 +262,12 @@ class DeviceCommandState:
         except RingJsonError as exc:
             # A lost activation response must still offer immediate Stop.
             with self._lock:
-                if duration and exc.possibly_sent and state.pending_siren is task:
+                if (
+                    duration
+                    and exc.possibly_sent
+                    and exc.status not in (401, 403)
+                    and state.pending_siren is task
+                ):
                     self.record_siren_success(client, device, duration)
             raise
         finally:
