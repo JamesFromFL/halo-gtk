@@ -23,7 +23,7 @@ from halo_gtk.alarm.provider import (
     AlarmLocationSeed,
 )
 from halo_gtk.alarm.service import RingAlarmService
-from halo_gtk.alarm.transport import AlarmTicketAsset, AlarmTransportError
+from halo_gtk.alarm.transport import AlarmTicketAsset, AlarmTransportError, RejectedFrame
 
 
 def _panel(
@@ -1322,5 +1322,99 @@ async def test_arming_review_tracks_bypass_identity_without_battery_telemetry(re
         )
         assert result.confirmed is (not renamed)
         assert len(transport.send_calls) == int(not renamed)
+    finally:
+        await _stop(stop, task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["none", "arm", "expired", "admission", "damage"])
+async def test_entry_delay_preserves_fresh_disarm_on_panel_timeout(change):
+    now = [100.0]
+    service, transport, stop, task = await _start_service(
+        (_panel("all", alarm_state="entry-delay"),),
+        refresh_timeout=0.02,
+        monotonic_clock=lambda: now[0],
+    )
+
+    async def silent_panel(asset_id, *, epoch, admission=None):
+        with admission() if admission else nullcontext():
+            transport.inventory_requests.append((asset_id, epoch))
+
+    transport.request_inventory = silent_panel
+    try:
+        now[0] += 5
+        prepared = await service.prepare_mode("location-1")
+        assert prepared.approval_id
+        assert prepared.location.assets[0].inventory_monotonic == 100.0
+        assert len(transport.inventory_requests) == 1
+        assert not transport.send_calls
+        if change == "expired":
+            now[0] += 61
+        elif change == "admission":
+            send = transport.send_mode
+
+            async def delayed(*args, **kwargs):
+                now[0] = 131.0
+                await send(*args, **kwargs)
+
+            transport.send_mode = delayed
+        elif change == "damage":
+            await transport.on_message(RejectedFrame(None))
+        result = await service.request_mode(
+            "location-1",
+            AlarmMode.HOME if change == "arm" else AlarmMode.DISARMED,
+            expected_revision=prepared.location.revision,
+            approval_id=prepared.approval_id,
+        )
+        assert result.confirmed is (change == "none")
+        assert len(transport.send_calls) == int(change == "none")
+    finally:
+        await _stop(stop, task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change", ["none", "offline", "discovery", "mode", "phase", "age", "damage", "uncertain"]
+)
+async def test_entry_delay_bounds_panel_wait_and_rechecks_live_state(monkeypatch, change):
+    monkeypatch.setattr("halo_gtk.alarm.service._ENTRY_PREFLIGHT_WAIT", 0.03, raising=False)
+    now = [100.0]
+    service, transport, stop, task = await _start_service(
+        (_panel("all", alarm_state="entry-delay"),), monotonic_clock=lambda: now[0]
+    )
+
+    async def pending_read(asset_id, *, epoch, admission=None):
+        if admission is None:
+            return
+        with admission():
+            transport.inventory_requests.append((asset_id, epoch))
+        if change == "offline":
+            transport.connected = False
+        elif change == "discovery":
+            await service.reconcile(None)
+        elif change in {"mode", "phase"}:
+            panel = _panel(
+                "some" if change == "mode" else "all",
+                alarm_state="entry-delay" if change == "mode" else "none",
+            )
+            await transport.on_message(DeviceInfoDocUpdate(asset_id, (panel,)))
+        elif change == "age":
+            now[0] += 31
+        elif change == "damage":
+            await transport.on_message(RejectedFrame(asset_id))
+        elif change == "uncertain":
+            service._remember_uncertain("location-1")
+
+    transport.request_inventory = pending_read
+    try:
+        prepared = await asyncio.wait_for(service.prepare_mode("location-1"), timeout=0.5)
+        assert bool(prepared.approval_id) is (change == "none")
+        assert len(transport.inventory_requests) == 1
+        assert not transport.send_calls
+        if change == "none":
+            # A late authoritative list still completes the shared read.
+            await transport.on_message(DeviceInfoDocList("asset-1", transport.documents))
+            await _wait_until(lambda: not service._inventory_waiters)
+            assert service.snapshot.locations[0].assets[0].inventory_revision == 2
     finally:
         await _stop(stop, task)

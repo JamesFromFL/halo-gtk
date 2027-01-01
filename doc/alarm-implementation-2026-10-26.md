@@ -66,7 +66,12 @@ An unrecognised, nonempty panel alarm state raises a critical warning. It
 neither establishes an active emergency nor clears an earlier alarm.
 
 Mode preflight only waits for the panel hub, even during a full inventory refresh.
-Each dialog starts with a fresh inventory read and a sixty-second approval.
+Each dialog requests a fresh inventory and has a sixty-second approval.
+During an entry delay, Halo waits up to one second for the panel reply if
+the current inventory is still fresh and authorized. A timeout can then
+open a Disarm-only confirmation on the same connected panel if its mode,
+phase and authorization are unchanged. This never renews the inventory age
+or substitutes for a required read after an uncertain command outcome.
 If the panel inventory is over thirty seconds old when confirmed, Halo reads
 it again without extending the approval. The same freshness check applies
 immediately before sending. Linux

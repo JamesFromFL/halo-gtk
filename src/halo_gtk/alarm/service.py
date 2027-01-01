@@ -24,6 +24,7 @@ from halo_gtk.alarm.models import (
     AlarmMode,
     AlarmOperationSnapshot,
     AlarmOperationStatus,
+    AlarmPhase,
     AlarmServiceStatus,
     AlarmWriteAuthorization,
     alarm_monotonic_time,
@@ -63,6 +64,7 @@ from halo_gtk.alarm.transport import (
 
 _log = logging.getLogger(__name__)
 _REPAIR_INTERVAL = 5.0
+_ENTRY_PREFLIGHT_WAIT = 1.0
 
 
 @dataclass(slots=True)
@@ -529,10 +531,35 @@ class RingAlarmService:
         if location is None or self._closed:
             return AlarmModePreparation(code="location-unavailable")
         self._approvals.pop(location_id, None)
-        refreshed = await self.refresh(location_id, force=True, panel_only=True)
-        if refreshed.status is not AlarmRefreshStatus.REFRESHED:
-            return AlarmModePreparation(code=refreshed.code or "inventory-incomplete")
-        location = self.snapshot.find_location(location_id)
+        # Entry delay permits only Disarm. Bound the dialog wait, leaving the
+        # shared read shielded so a late report still updates the live state.
+        entry = (
+            location.phase is AlarmPhase.ENTRY_DELAY
+            and location.can_set_mode
+            and self._fresh_inventory(location)
+            and self._uncertain_error(location) is None
+        )
+        discovery_epoch = self._discovery_epoch
+        try:
+            async with asyncio.timeout(_ENTRY_PREFLIGHT_WAIT if entry else None):
+                refreshed = await self.refresh(location_id, force=True, panel_only=True)
+        except TimeoutError:
+            refreshed = AlarmRefreshResult(AlarmRefreshStatus.TIMED_OUT, code="refresh-timeout")
+        fallback = refreshed.status is not AlarmRefreshStatus.REFRESHED
+        if fallback:
+            current = self._store.snapshot.find_location(location_id)
+            if (
+                not entry
+                or refreshed.status is not AlarmRefreshStatus.TIMED_OUT
+                or discovery_epoch != self._discovery_epoch
+                or current is None
+                or current.mode_review(AlarmMode.DISARMED)
+                != location.mode_review(AlarmMode.DISARMED)
+            ):
+                return AlarmModePreparation(code=refreshed.code or "inventory-incomplete")
+            location = self._decorate_location(current)
+        else:
+            location = self.snapshot.find_location(location_id)
         if location_id in self._active_modes:
             return AlarmModePreparation(code="busy")
         if location is None or not location.can_set_mode or not self._fresh_inventory(location):
@@ -552,6 +579,7 @@ class RingAlarmService:
             location.mode_review(AlarmMode.DISARMED),
             location.mode_review(AlarmMode.AWAY),
             self._monotonic_clock(),
+            target=AlarmMode.DISARMED if fallback else None,
         )
         return AlarmModePreparation(location, token)
 
