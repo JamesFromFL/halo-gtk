@@ -154,6 +154,15 @@ class RingWindow(Adw.ApplicationWindow):
         )
         self._config_banner.connect("button-clicked", lambda *_: self.refresh())
         content_toolbar.add_top_bar(self._config_banner)
+        self._save_rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self._save_area = Gtk.ScrolledWindow(
+            child=self._save_rows,
+            visible=False,
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            propagate_natural_height=True,
+            max_content_height=110,
+        )
+        content_toolbar.add_top_bar(self._save_area)
         self._bottom_navigation = Adw.ViewSwitcherBar(stack=self._content_stack)
         content_toolbar.add_bottom_bar(self._bottom_navigation)
 
@@ -265,6 +274,17 @@ class RingWindow(Adw.ApplicationWindow):
         name = stack.get_visible_child_name()
         if name and name != self._active_page_name:
             self._show_page(name)
+
+    def add_save_progress(self, title: str, callback):
+        row = Adw.Banner(title=title, button_label=_("Cancel"), revealed=True)
+        row.connect("button-clicked", lambda *_: callback())
+        self._save_rows.append(row)
+        self._save_area.set_visible(True)
+        return row
+
+    def remove_save_progress(self, row) -> None:
+        self._save_rows.remove(row)
+        self._save_area.set_visible(self._save_rows.get_first_child() is not None)
 
     def show_toast(self, message: str, *, button_label=None, callback=None):
         """Show a bounded operation result without interrupting the current view."""

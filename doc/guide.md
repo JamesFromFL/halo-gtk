@@ -363,6 +363,9 @@ download a clip or keep it as a local Favorite. Use the Ring app to delete a
 cloud recording. Changing camera privacy leaves historical recordings and files
 you already saved intact.
 
+Progress appears below the window header. Select **Cancel** to stop an
+active or queued save before Halo finishes writing the file.
+
 Unstarring a Favorite or selecting **Delete local copy** asks for confirmation.
 Choose **Save a Copy** to export a separate file to your recording folder and
 keep the Favorite. **Delete Local Copy** permanently removes the archived video

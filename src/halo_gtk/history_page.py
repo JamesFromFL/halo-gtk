@@ -1373,9 +1373,9 @@ class HistoryPage(Gtk.Box):
         root = self.get_root()
         root_ref = weakref.ref(root) if root is not None else lambda: None
         generation = getattr(self, "_save_ui_generation", 0)
-        toasts = getattr(self, "_save_job_toasts", None)
-        if toasts is None:
-            toasts = self._save_job_toasts = {}
+        progress = getattr(self, "_save_job_progress", None)
+        if progress is None:
+            progress = self._save_job_progress = {}
 
         def update(job):
             window = root_ref()
@@ -1384,7 +1384,7 @@ class HistoryPage(Gtk.Box):
             app = window.get_application() if hasattr(window, "get_application") else None
             if app is not None and hasattr(app, "is_quitting") and app.is_quitting():
                 return
-            toast = toasts.get(id(job))
+            row = progress.get(id(job))
             if job.state in {"queued", "running", "committing"}:
                 title = job.label
                 if job.state == "queued":
@@ -1395,26 +1395,24 @@ class HistoryPage(Gtk.Box):
                     title += f" — {min(100, job.downloaded * 100 // job.total)}%"
                 elif job.downloaded:
                     title += f" — {job.downloaded / (1024 * 1024):.1f} MB"
-                if toast is None:
+                if row is None:
 
                     def cancel():
                         cancelled = job.cancel()
-                        if active := toasts.get(id(job)):
+                        if active := progress.get(id(job)):
                             active.set_title("Cancelling save…" if cancelled else "Finishing save…")
                             active.set_button_label(None)
 
-                    toast = window.show_toast(title, button_label="Cancel", callback=cancel)
-                    if toast is not None:
-                        toast.set_timeout(0)
-                        toasts[id(job)] = toast
-                elif toast is not None:
-                    toast.set_title(title)
-                if toast is not None and job.state == "committing":
-                    toast.set_button_label(None)
+                    row = window.add_save_progress(title, cancel)
+                    progress[id(job)] = row
+                else:
+                    row.set_title(title)
+                if job.state == "committing":
+                    row.set_button_label(None)
                 return
-            if toast is not None:
-                toast.dismiss()
-                toasts.pop(id(job), None)
+            if row is not None:
+                window.remove_save_progress(row)
+                progress.pop(id(job), None)
             if is_current is not None and not is_current():
                 return
             if job.state == "succeeded":

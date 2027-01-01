@@ -34,6 +34,15 @@ class Toast:
 class Window:
     def __init__(self):
         self.toasts = []
+        self.progress = []
+
+    def add_save_progress(self, title, callback):
+        item = Toast(title, button_label="Cancel", callback=callback)
+        self.progress.append(item)
+        return item
+
+    def remove_save_progress(self, item):
+        self.progress.remove(item)
 
     def show_toast(self, title, **kwargs):
         toast = Toast(title, **kwargs)
@@ -103,8 +112,8 @@ def test_save_outcome_survives_navigation_but_page_action_does_not(monkeypatch, 
     )
     job, callback, _operation = submitted[0]
     callback(job)
-    assert window.toasts[0].button == "Cancel"
-    assert window.toasts[0].timeout == 0
+    assert window.progress[0].button == "Cancel"
+    assert not window.toasts
     reference = weakref.ref(page)
     if change == "hidden":
         page._save_ui_generation += 1
@@ -117,7 +126,7 @@ def test_save_outcome_survives_navigation_but_page_action_does_not(monkeypatch, 
     job.state = "succeeded"
     callback(job)
     assert actions == []
-    assert window.toasts[0].dismissed
+    assert not window.progress
     assert window.toasts[-1].title == "Saved"
 
 
@@ -145,11 +154,15 @@ def test_save_progress_cancel_and_timeout_are_visible(monkeypatch):
     page._submit_save_job(object(), ("download", "1"), "Saving", None)
     job, callback = submitted[0]
     callback(job)
-    assert window.toasts[0].title == "Saving — 25%"
-    window.toasts[0].callback()
-    assert window.toasts[0].title == "Cancelling save…"
+    assert window.progress[0].title == "Saving — 25%"
+    window.show_toast("Unrelated error")
+    assert [t.title for t in window.toasts] == ["Unrelated error"]
+    window.progress[0].callback()
+    assert window.progress[0].title == "Cancelling save…"
+    assert window.progress[0].button is None
     job.state, job.error = "failed", TimeoutError()
     callback(job)
+    assert not window.progress
     assert window.toasts[-1].title == "Saving timed out. Try again."
 
 
