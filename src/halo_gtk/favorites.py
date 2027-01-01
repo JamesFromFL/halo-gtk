@@ -8,6 +8,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import stat
 import tempfile
 import threading
@@ -360,6 +361,10 @@ async def async_add_favorite(event, recording_url, *, thumbnail_bytes=None, cont
 def _new_staging_path(root: Path, event) -> Path:
     if favorite_id_for_event(event) is None:
         raise ValueError("Cannot favorite an event without device and event ids")
+    return _stage_clip(root)
+
+
+def _stage_clip(root: Path) -> Path:
     _prepare_archive(root)
     (root / "videos").mkdir(exist_ok=True, mode=0o700)
     (root / "thumbnails").mkdir(exist_ok=True, mode=0o700)
@@ -393,14 +398,23 @@ def _write_favorite_locked(root, event, staging_path, thumbnail_bytes):
         "thumbnail_path": str(thumb) if thumb else "",
         "filename": video_path.name,
     }
+    return _publish_clip(root, staging_path, entries, entry, thumbnail_bytes)
+
+
+def _publish_clip(root, staging_path, entries, entry, thumbnail):
+    video_path = Path(entry["video_path"])
     # A journal moves the recovery boundary ahead of public filenames. A
     # completed video link without its final index can be recovered on reopen.
     journal = root / ".pending-add.json"
     pending = {"entry": _portable_entry(entry), "staged": staging_path.name}
     atomic_write_json(journal, pending, prefix=".pending-")
-    if thumb:
-        with thumb.open("xb") as out:
-            out.write(thumbnail_bytes)
+    if thumbnail:
+        with Path(entry["thumbnail_path"]).open("xb") as out:
+            if isinstance(thumbnail, Path):
+                with thumbnail.open("rb") as source:
+                    shutil.copyfileobj(source, out)
+            else:
+                out.write(thumbnail)
     os.link(staging_path, video_path)
     staging_path.unlink()
     _write_index(root, [*entries, entry])
@@ -773,3 +787,87 @@ def _safe_filename(value: str) -> str:
     cleaned = re.sub(r"[^a-z0-9._-]+", "-", cleaned)
     cleaned = re.sub(r"-+", "-", cleaned).strip(".-")
     return cleaned or "unknown"
+
+
+def _local_root(root: Path) -> bool:
+    if FAVORITES_DIR.is_symlink():
+        return False
+    return root == FAVORITES_DIR or (
+        root.parent == FAVORITES_DIR / "profiles"
+        and valid_history_profile(root.name)
+        and not root.parent.is_symlink()
+        and not root.is_symlink()
+    )
+
+
+def local_clip(path: Path) -> Path:
+    """Validate an explicit local playback choice independently of Ring."""
+    root = path.parent.parent
+    if not _local_root(root) or path.suffix.lower() not in _VIDEO_EXTENSIONS:
+        raise ArchiveError("Unknown local archive")
+    _validate_file(root / "videos", str(path))
+    if not _file_present(path):
+        raise ArchiveError("Local clip is unavailable")
+    return path
+
+
+def local_clips() -> list[tuple[str, Path]]:
+    """Only for the local picker. Never merge these rows into Activity."""
+    if not _local_root(FAVORITES_DIR):
+        raise ArchiveError("Invalid Favorites directory")
+    profiles = FAVORITES_DIR / "profiles"
+    roots = [FAVORITES_DIR]
+    if not profiles.is_symlink() and profiles.is_dir():
+        roots.extend(sorted(profiles.iterdir()))
+    clips = []
+    for root in roots:
+        videos = root / "videos"
+        if not _local_root(root) or videos.is_symlink() or not videos.is_dir():
+            continue
+        label = "Earlier Favorites" if root == FAVORITES_DIR else f"Archive {root.name[:8]}"
+        for path in sorted(videos.iterdir(), reverse=True):
+            with contextlib.suppress(ArchiveError):
+                clips.append((label, local_clip(path)))
+    return clips
+
+
+def copy_local_clip(path: Path, target: Path) -> None:
+    """Copy one confirmed selection, never transferring ownership of the archive."""
+    if _require_archive() != target or not _local_root(target):
+        raise ArchiveError("The Favorites account changed")
+    source = local_clip(path).parent.parent
+    if source == target:
+        raise FileExistsError("Already in current archive")
+    if (source / "index.json").is_symlink():
+        raise ArchiveError("Unexpected index link")
+    rows = _read_index(source)["favorites"]
+    row = next((r for r in rows if r["video_path"] == str(path)), None)
+    thumb = Path(row["thumbnail_path"]) if row and row.get("thumbnail_path") else None
+    if thumb and not _file_present(thumb):
+        thumb = None
+    staged = _stage_clip(target)
+    try:
+        shutil.copyfile(path, staged)
+        with _index_transaction(target):
+            _check_owner(target)
+            entries = _index_entries_locked(target, writing=True)
+            video = target / "videos" / path.name
+            image = target / "thumbnails" / thumb.name if thumb else None
+            if (
+                _file_present(video)
+                or (image and _file_present(image))
+                or any(
+                    item["video_path"] == str(video)
+                    or (row and item["favorite_id"] == row["favorite_id"])
+                    or (image and item.get("thumbnail_path") == str(image))
+                    for item in entries
+                )
+            ):
+                raise FileExistsError("That clip is already in Favorites")
+            if row:
+                entry = dict(row, video_path=str(video), thumbnail_path=str(image) if image else "")
+                _publish_clip(target, staged, entries, entry, thumb)
+            else:
+                os.link(staged, video)
+    finally:
+        staged.unlink(missing_ok=True)

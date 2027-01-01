@@ -527,6 +527,14 @@ quiet hours are shared on this desktop. Earlier unassigned settings files remain
 in place. Review device rules and live selections when first using a profile.
 Sign in again if Halo cannot identify the active profile. **Earlier Favorites**
 in Settings opens the pre-profile archive without assigning it to an account.
+
+**Settings → Storage → Local Favorites** lets anyone using this desktop login
+play saved clips, even while signed out of Ring. The picker labels each
+archive with a short local identifier. To recover a clip after signing in
+again, select it and confirm **Copy to Favorites**. This copies the clip into
+the signed-in profile without uploading it or changing the original. Other
+profiles' clips never appear in Activity automatically.
+
 When moving or restoring Favorites, keep each archive folder together with
 its index, videos and thumbnails. Halo resolves earlier paths inside that
 archive and saves portable file names on the next change.

@@ -299,6 +299,13 @@ class SettingsPage(Gtk.Box):
         )
         self._add_button_row(
             locations_group,
+            "Local Favorites",
+            "Browse clips saved by all profiles on this desktop, even while signed out.",
+            "Browse",
+            self._on_local_favorites_clicked,
+        )
+        self._add_button_row(
+            locations_group,
             "Favorites Archive",
             "Open local clips for the signed-in Ring account.",
             "Open",
@@ -1226,6 +1233,11 @@ class SettingsPage(Gtk.Box):
         cfg = _config.load()
         cfg["open_folder_after_save"] = switch.get_active()
         self._save_config(cfg)
+
+    def _on_local_favorites_clicked(self, *_args) -> None:
+        from halo_gtk.local_favorites import LocalFavoritesDialog
+
+        LocalFavoritesDialog().present(self)
 
     def _on_open_favorites_folder_clicked(self, *_args) -> None:
         directory = favorites.archive_directory()
