@@ -110,7 +110,9 @@ deduplicate across reconnects while different signals remain visible.
 Current-state rendering coalesces GTK callbacks. Pending notifications are bounded
 and coalesced by semantic key, with routine work evicted before critical locations.
 Omitted work increments a visible activity-notification gap indicator. Ordinary
-mode/sensor/health events are opt-in; the legacy generic FCM Alarm prefix renderer
+mode/sensor/health events are opt-in. Panel connection loss has a separate
+default-on notice after a continuous three-minute outage. Reconnection and
+account or location removal cancel pending notices. The legacy generic FCM Alarm prefix renderer
 is suppressed because that parser does not establish a complete Alarm schema.
 Camera FCM notifications remain separate.
 

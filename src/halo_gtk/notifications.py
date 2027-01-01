@@ -247,6 +247,8 @@ def alarm_event_enabled(event: AlarmEvent, cfg: dict) -> bool:
         critical=event.critical,
     ):
         return False
+    if event.kind == "panel-outage":
+        return bool(cfg.get("notify_alarm_connection", True))
     return event.category == "alarm" or (
         event.category in {"mode", "sensor", "health"}
         and bool(cfg.get(f"notify_alarm_{event.category}", False))

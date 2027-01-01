@@ -51,7 +51,13 @@ from functools import partial, wraps
 from typing import Any
 
 from halo_gtk import account_recovery, push_listener
-from halo_gtk.alarm.events import MAX_PENDING_EVENTS, AlarmEventBuffer, AlarmEventReducer
+from halo_gtk.alarm.events import (
+    MAX_PENDING_EVENTS,
+    AlarmEvent,
+    AlarmEventBuffer,
+    AlarmEventReducer,
+    panel_outages,
+)
 from halo_gtk.alarm.models import (
     AlarmAccountSnapshot,
     AlarmConnectionStatus,
@@ -733,6 +739,7 @@ class RingClient:
         self._alarm_discovery_generation = None
         self._alarm_discovery_service = None
         self._alarm_event_reducer = AlarmEventReducer()
+        self._alarm_outages: dict[str, tuple[object, int | None]] = {}
         self._alarm_event_buffer = AlarmEventBuffer()
         self._alarm_pending_revocations: set[str] = set()
         self._alarm_withdraw_all = False
@@ -1878,6 +1885,7 @@ class RingClient:
     def _initialize_alarm_generation(self, generation: int) -> None:
         with self._alarm_snapshot_lock:
             self._alarm_generation = generation
+            self._update_alarm_outages(set(), generation)
             self._alarm_snapshot = empty_alarm_snapshot(generation)
             self._alarm_dispatch_pending = False
             self._alarm_pending_revocations.clear()
@@ -2826,6 +2834,53 @@ class RingClient:
 
     _derive_listener_state = staticmethod(push_listener.listener_state)
 
+    def _update_alarm_outages(self, unavailable: set[str], generation: int) -> None:
+        """Under the snapshot lock, keep one delayed notice per continuous outage."""
+        from gi.repository import GLib
+
+        for location_id in self._alarm_outages.keys() - unavailable:
+            _, source = self._alarm_outages.pop(location_id)
+            if source is not None:
+                GLib.source_remove(source)
+        for location_id in unavailable - self._alarm_outages.keys():
+            token = object()
+            source = GLib.timeout_add_seconds(
+                180, self._notify_alarm_outage, generation, location_id, token
+            )
+            self._alarm_outages[location_id] = (token, source)
+
+    def _notify_alarm_outage(self, generation, location_id, token) -> bool:
+        from halo_gtk.notifications import send_alarm_notification
+
+        if not _is_active_client_generation(self, generation):
+            return False
+        with self._alarm_snapshot_lock:
+            pending = self._alarm_outages.get(location_id)
+            if (
+                self._alarm_generation != generation
+                or not pending
+                or pending[0] is not token
+                or pending[1] is None
+            ):
+                return False
+            self._alarm_outages[location_id] = (token, None)
+            location = self._alarm_snapshot.find_location(location_id)
+            if location is None:
+                return False
+        send_alarm_notification(
+            AlarmEvent(
+                generation,
+                location_id,
+                "panel-outage",
+                "health",
+                "Alarm updates have been unavailable for three minutes",
+                "Check the connection in Security or the Ring app.",
+                location_name=location.name,
+                observed_at=time.time(),
+            )
+        )
+        return False
+
     def _on_alarm_snapshot(self, snapshot: AlarmAccountSnapshot) -> None:
         """Receive an Alarm snapshot on the asyncio thread and marshal it to GTK."""
         from gi.repository import GLib
@@ -2843,7 +2898,11 @@ class RingClient:
             self._alarm_generation = generation
             previous_ids = {location.location_id for location in self._alarm_snapshot.locations}
             self._alarm_snapshot = snapshot
+            unavailable = panel_outages(snapshot)
+            self._update_alarm_outages(unavailable, generation)
             for event in self._alarm_event_reducer.update(snapshot):
+                if event.kind == "connection-lost" and event.location_id in unavailable:
+                    continue
                 if alarm_event_enabled(event, cfg):
                     self._alarm_event_buffer.put(event)
             removed = previous_ids - {location.location_id for location in snapshot.locations}

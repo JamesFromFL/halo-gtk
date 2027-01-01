@@ -432,6 +432,8 @@ lighting bridge can leave the location incomplete while healthy sensors
 continue to report changes. After an interruption, check Ring for missed events.
 
 Recognized current Alarm signals can produce desktop alerts while Halo runs.
+By default, **Alarm Connection Loss** warns once after three minutes without a
+connection to a known security panel. Reconnecting resets the timer.
 Routine mode, sensor, and health notifications are opt-in; details are off by
 default because names can appear on the lock screen. Outages leave observation
 gaps. These alerts do not replace Ring's monitoring or emergency notifications.

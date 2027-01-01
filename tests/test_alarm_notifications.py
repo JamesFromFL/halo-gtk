@@ -108,3 +108,11 @@ def test_withdrawal_is_generation_and_location_scoped():
         ]
     finally:
         notifications._drop_notification(second)
+
+
+def test_panel_outage_is_enabled_separately_from_device_health():
+    outage = replace(event(), kind="panel-outage", category="health", critical=False)
+    cfg = config.defaults()
+    assert notifications.alarm_event_enabled(outage, cfg)
+    for key in ("notify_alarm_connection", "notify_alarm", "show_notifications"):
+        assert not notifications.alarm_event_enabled(outage, {**cfg, key: False})

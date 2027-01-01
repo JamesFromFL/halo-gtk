@@ -525,6 +525,11 @@ class SettingsPage(Gtk.Box):
                 "notify_alarm_sensor",
             ),
             (
+                "Alarm Connection Loss",
+                "Notify once when panel updates have been unavailable for three minutes.",
+                "notify_alarm_connection",
+            ),
+            (
                 "Alarm Device Health",
                 "Communication, power, battery, tamper and bypass changes.",
                 "notify_alarm_health",

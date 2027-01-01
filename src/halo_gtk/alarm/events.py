@@ -12,6 +12,7 @@ from halo_gtk.alarm.models import (
     AlarmInventoryStatus,
     AlarmMode,
     AlarmPhase,
+    AlarmServiceStatus,
     AlarmSignal,
     TriState,
 )
@@ -42,6 +43,24 @@ class AlarmEvent:
     critical: bool = False
     observed_at: float = 0.0
     source: str = "Halo observation"
+
+
+def panel_outages(snapshot: AlarmAccountSnapshot) -> set[str]:
+    """Only known security panels need an outage notice."""
+    return {
+        location.location_id
+        for location in snapshot.locations
+        if location.security_panel is not None
+        and (
+            not location.panel_current
+            or snapshot.status
+            in {
+                AlarmServiceStatus.OFFLINE,
+                AlarmServiceStatus.ERROR,
+                AlarmServiceStatus.AUTHENTICATION_REQUIRED,
+            }
+        )
+    }
 
 
 class AlarmEventBuffer:

@@ -221,3 +221,38 @@ def test_master_opt_out_still_advances_reducer_without_admitting_notifications(c
     # Toggling settings must not manufacture a new observed alarm episode.
     client._on_alarm_snapshot(online(signal=AlarmSignal.FIRE))
     assert client._alarm_event_buffer.drain() == ((), 0)
+
+
+def test_sustained_panel_outage_warns_once_per_gap_without_new_snapshots(client, monkeypatch):
+    capture_idle(monkeypatch)
+    timers = []
+    displayed = []
+    removed = []
+    monkeypatch.setattr(
+        GLib, "timeout_add_seconds", lambda *args: timers.append(args) or len(timers)
+    )
+    monkeypatch.setattr(GLib, "source_remove", removed.append)
+    monkeypatch.setattr(notifications, "send_alarm_notification", displayed.append)
+    current = online()
+    down = replace(online(online=False), status=AlarmServiceStatus.OFFLINE)
+    client._on_alarm_snapshot(current)
+    client._on_alarm_snapshot(down)
+    client._on_alarm_snapshot(down)
+    assert len(timers) == 1 and not displayed
+    seconds, callback, *args = timers[0]
+    assert seconds == 180
+    client._on_alarm_snapshot(current)
+    assert removed == [1]
+    assert not callback(*args) and not displayed
+    client._on_alarm_snapshot(down)
+    _, callback, *args = timers[1]
+    assert not callback(*args)
+    client._on_alarm_snapshot(down)
+    assert len(timers) == 2
+    assert [event.kind for event in displayed] == ["panel-outage"]
+    client._on_alarm_snapshot(current)
+    client._on_alarm_snapshot(down)
+    _, callback, *args = timers[2]
+    client._initialize_alarm_generation(2)
+    assert removed == [1, 3]
+    assert not callback(*args) and len(displayed) == 1

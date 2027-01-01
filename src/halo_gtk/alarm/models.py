@@ -453,6 +453,24 @@ class AlarmLocationSnapshot:
                 match = device
         return match
 
+    @property
+    def panel_current(self) -> bool:
+        """Evaluate panel observations independently of optional lighting bridges."""
+        panel = self.security_panel
+        hub = self.find_asset(panel.asset_id) if panel else None
+        return bool(
+            panel
+            and hub
+            and panel.epoch == hub.epoch == self.epoch
+            and not panel.stale
+            and not hub.stale
+            and hub.connection is AlarmConnectionStatus.ONLINE
+            and (
+                hub.inventory is AlarmInventoryStatus.COMPLETE
+                or self.inventory is AlarmInventoryStatus.COMPLETE
+            )
+        )
+
     def mode_review(self, bypass_ids: tuple[str, ...] = ()) -> tuple:
         """Bind a confirmation to this panel and any explicitly reviewed sensors."""
         panel = self.security_panel

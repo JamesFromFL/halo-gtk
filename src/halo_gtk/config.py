@@ -29,6 +29,7 @@ _DEFAULTS: dict[str, Any] = {
     "notify_alarm_mode": False,
     "notify_alarm_sensor": False,
     "notify_alarm_health": False,
+    "notify_alarm_connection": True,
     "alarm_notification_details": False,
     "notification_preview_images": True,
     "notification_summaries": True,
@@ -204,6 +205,7 @@ def _normalise_config(config: dict[str, Any]) -> dict[str, Any]:
         "notify_alarm_mode",
         "notify_alarm_sensor",
         "notify_alarm_health",
+        "notify_alarm_connection",
         "alarm_notification_details",
     ):
         data[key] = _coerce_bool(data[key], _DEFAULTS[key])
