@@ -602,9 +602,9 @@ Repair Favorites**. Halo backs up the original index in the archive folder
 before rebuilding it from usable entries. It leaves the clips untouched.
 A backup or manual recovery may be needed if the whole index is unreadable.
 If a video is temporarily unavailable, Halo hides it and keeps its details
-until the file returns. If you deleted one video and its folder is still
-readable, saving the same event again restores the clip. Removing that
-Favorite explicitly clears its saved details and thumbnail.
+until the file returns. If you deleted the `videos` folder, saving a Favorite
+recreates it. Save a missing event again to restore its clip. Removing a
+Favorite clears its saved details and thumbnail even if the video is gone.
 
 Clear Cached Previews discards images in both camera grids and retained stills.
 Allowed previews can return on a later refresh. Saved clips stay intact.

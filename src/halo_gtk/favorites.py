@@ -256,7 +256,10 @@ def _confirm_missing_clip(path: Path) -> bool:
         with os.scandir(path.parent) as files:
             return all(item.name != path.name for item in files)
     except FileNotFoundError:
-        return False
+        # A missing videos folder is also recoverable. Confirm its absence
+        # in the readable archive instead of assuming storage is available.
+        with os.scandir(path.parent.parent) as archive:
+            return all(item.name != path.parent.name for item in archive)
 
 
 def _index_entries_locked(root: Path, *, writing=False) -> list[dict[str, Any]]:
@@ -319,8 +322,6 @@ def _new_staging_path(root: Path, event) -> Path:
 def _stage_clip(root: Path) -> Path:
     _prepare_archive(root)
     videos = root / "videos"
-    if not videos.is_dir() and _read_index(root)["favorites"]:
-        raise ArchiveError("The Favorites video folder is unavailable")
     videos.mkdir(exist_ok=True, mode=0o700)
     (root / "thumbnails").mkdir(exist_ok=True, mode=0o700)
     with tempfile.NamedTemporaryFile(
