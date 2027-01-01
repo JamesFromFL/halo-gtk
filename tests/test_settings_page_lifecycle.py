@@ -230,3 +230,46 @@ def test_delayed_account_email_result_does_not_overwrite_new_account(monkeypatch
 
     assert page._account_email_cache == "new@example.com"
     assert page._account_email_loading is True
+
+
+def test_portalless_choosers_live_until_response_and_release(monkeypatch, tmp_path):
+    import gc
+    import weakref
+
+    refs = []
+
+    class Chooser:
+        def __init__(self, **kwargs):
+            refs.append(weakref.ref(self))
+
+        def connect(self, signal, callback, arg):
+            assert signal == "response"
+            self.callback, self.arg = callback, arg
+
+        def set_current_name(self, name):
+            pass
+
+        def set_current_folder(self, folder):
+            pass
+
+        def show(self):
+            pass
+
+        def destroy(self):
+            pass
+
+    monkeypatch.setattr(settings_page.Gtk, "FileChooserNative", Chooser)
+    monkeypatch.setattr(settings_page._config, "load", lambda: {"video_dir": tmp_path})
+    page = SettingsPage.__new__(SettingsPage)
+    page.get_root = lambda: None
+    page._file_choosers = set()
+    page._on_choose_folder_clicked(None, "video_dir")
+    page._choose_export_path(None, "summary")
+    gc.collect()
+    assert len(refs) == 2 and all(ref() is not None for ref in refs)
+    for ref in refs:
+        dialog = ref()
+        dialog.callback(dialog, settings_page.Gtk.ResponseType.CANCEL, dialog.arg)
+        del dialog
+    gc.collect()
+    assert all(ref() is None for ref in refs)

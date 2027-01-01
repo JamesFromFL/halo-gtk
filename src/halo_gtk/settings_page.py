@@ -53,6 +53,7 @@ class SettingsPage(Gtk.Box):
         self._rows: dict[str, Gtk.ListBoxRow] = {}
         self._refreshing = False
         self._pending_messages = {}
+        self._file_choosers: set[Gtk.FileChooserNative] = set()
         self._writing_messages = {}
         self._message_timeout = 0
         self._close_after_save = None
@@ -1170,6 +1171,20 @@ class SettingsPage(Gtk.Box):
         self.refresh()
         return False
 
+    def _show_file_chooser(self, dialog, callback, argument) -> None:
+        # Without a portal the native fallback needs a live Python owner.
+        self._file_choosers.add(dialog)
+
+        def respond(chooser, response, value):
+            self._file_choosers.discard(chooser)
+            try:
+                callback(chooser, response, value)
+            finally:
+                chooser.destroy()
+
+        dialog.connect("response", respond, argument)
+        dialog.show()
+
     def _on_choose_folder_clicked(self, _button: Gtk.Button, config_key: str) -> None:
         cfg = _config.load()
         dialog = Gtk.FileChooserNative(
@@ -1181,8 +1196,7 @@ class SettingsPage(Gtk.Box):
         )
         current = Gio.File.new_for_path(str(cfg[config_key]))
         dialog.set_current_folder(current)
-        dialog.connect("response", self._on_folder_dialog_response, config_key)
-        dialog.show()
+        self._show_file_chooser(dialog, self._on_folder_dialog_response, config_key)
 
     def _on_folder_dialog_response(
         self,
@@ -1198,7 +1212,6 @@ class SettingsPage(Gtk.Box):
                 cfg[config_key] = path
                 if self._save_config(cfg):
                     self.refresh()
-        dialog.destroy()
 
     def _on_camera_subfolders_toggled(self, switch: Gtk.Switch, _pspec) -> None:
         if self._refreshing:
@@ -1388,13 +1401,11 @@ class SettingsPage(Gtk.Box):
             cancel_label="Cancel",
         )
         dialog.set_current_name(f"halo-gtk-diagnostics-{datetime.now():%Y%m%d-%H%M%S}.zip")
-        dialog.connect("response", self._on_export_logs_response, choice == "counts")
-        dialog.show()
+        self._show_file_chooser(dialog, self._on_export_logs_response, choice == "counts")
 
     def _on_export_logs_response(self, dialog, response, include_counts=False):
         file = dialog.get_file() if response == Gtk.ResponseType.ACCEPT else None
         path = Path(file.get_path()) if file is not None and file.get_path() else None
-        dialog.destroy()
         if response != Gtk.ResponseType.ACCEPT:
             return
         if not path or path.suffix.lower() != ".zip":
