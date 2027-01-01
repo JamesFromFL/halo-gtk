@@ -969,6 +969,40 @@ class RingClient:
             auth.token_updater = self._token_updater
         self._ring = ring
         self._authenticated = True
+        if getattr(auth, "_halo_refresh_serialized", False):
+            auth._halo_refresh_failed = self._on_refresh_failure
+
+    def _on_refresh_failure(self, exc):
+        from gi.repository import GLib
+
+        generation = self._published_generation
+        if not self.is_authenticated or not is_ring_grant_rejected(exc):
+            return
+        if not _is_active_client_generation(self, generation):
+            return
+        self._authenticated = False
+        self.camera_privacy.invalidate()
+        self._stop_event.set()
+        self._signal_alarm_stop()
+        self._set_owned_listener_state(LISTENER_OFFLINE)
+        GLib.idle_add(self._show_rejected_session, generation)
+
+    def _show_rejected_session(self, generation):
+        from gi.repository import Gio
+
+        from halo_gtk.app import refresh_account_windows
+
+        app = Gio.Application.get_default()
+        if app is not None and _is_active_client_generation(self, generation):
+            window = app.get_main_window()
+            if window is not None:
+                window.stop_runtime_streams()
+            refresh_account_windows(app)
+            app._tray.set_attention("Sign in to Ring again")
+            notice = Gio.Notification.new("Ring sign-in required")
+            notice.set_body("Open Halo and sign in again to resume monitoring.")
+            app.send_notification("ring-session", notice)
+        return False
 
     def _defer_auth_token_persistence(self) -> None:
         self._defer_token_persistence = True

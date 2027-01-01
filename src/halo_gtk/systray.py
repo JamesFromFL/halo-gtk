@@ -157,6 +157,7 @@ class SystemTray:
 
     def __init__(self, app) -> None:
         self._app = app
+        self._attention = None
         self._connection: Gio.DBusConnection | None = None
         self._registration_id: int | None = None
         self._menu_registration_id: int | None = None
@@ -505,6 +506,23 @@ class SystemTray:
             GLib.idle_add(self._activate_app)
         invocation.return_value(None)
 
+    def set_attention(self, message=None):
+        if self._attention == message:
+            return
+        self._attention = message
+        if self._connection and not self._connection.is_closed():
+            status = "NeedsAttention" if message else "Active"
+            self._connection.emit_signal(
+                None,
+                _OBJECT_PATH,
+                "org.kde.StatusNotifierItem",
+                "NewStatus",
+                GLib.Variant("(s)", (status,)),
+            )
+            self._connection.emit_signal(
+                None, _OBJECT_PATH, "org.kde.StatusNotifierItem", "NewToolTip", None
+            )
+
     def _on_get_property(self, connection, sender, object_path, interface_name, property_name):
         if property_name == "IconPixmap":
             return _icon_pixmap()
@@ -512,13 +530,15 @@ class SystemTray:
             "Category": GLib.Variant("s", "ApplicationStatus"),
             "Id": GLib.Variant("s", "halo-gtk"),
             "Title": GLib.Variant("s", "Halo"),
-            "Status": GLib.Variant("s", "Active"),
+            "Status": GLib.Variant("s", "NeedsAttention" if self._attention else "Active"),
             "WindowId": GLib.Variant("i", 0),
             "IconName": GLib.Variant("s", APP_ID),
             "IconThemePath": GLib.Variant("s", ""),
             "AttentionIconName": GLib.Variant("s", ""),
             "AttentionMovieName": GLib.Variant("s", ""),
-            "ToolTip": GLib.Variant("(sa(iiay)ss)", ("", [], "Halo", "Ring home security")),
+            "ToolTip": GLib.Variant(
+                "(sa(iiay)ss)", ("", [], "Halo", self._attention or "Ring home security")
+            ),
             "ItemIsMenu": GLib.Variant("b", False),
             "Menu": GLib.Variant("o", _MENU_PATH),
         }

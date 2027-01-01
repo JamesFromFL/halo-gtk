@@ -261,3 +261,34 @@ def test_rotation_retries_latest_save_before_shutdown(signed_out, monkeypatch, f
     rc.shutdown_client()
     assert save.call_count == failures + 1
     assert save.call_args.args == ({"value": "latest"},)
+
+
+async def test_revoked_refresh_updates_ui_only_for_active_generation(signed_out, monkeypatch):
+    from gi.repository import Gio, GLib
+    from oauthlib.oauth2 import InvalidGrantError
+    from ring_doorbell import AuthenticationError
+
+    client = rc.RingClient()
+    client._published_generation = 0
+    monkeypatch.setattr(rc, "_client", client)
+    queued = []
+    monkeypatch.setattr(GLib, "idle_add", lambda fn, *args: queued.append((fn, args)))
+    application = Mock()
+    monkeypatch.setattr(Gio.Application, "get_default", lambda: application)
+    monkeypatch.setattr(app, "refresh_account_windows", Mock())
+
+    async def reject():
+        raise AuthenticationError("denied") from InvalidGrantError()
+
+    auth = SimpleNamespace(async_refresh_tokens=reject, async_query=AsyncMock())
+    rc._install_serialized_auth_refresh(auth)
+    client._finish_authentication(auth, SimpleNamespace(auth=auth))
+    for _ in range(2):
+        with pytest.raises(AuthenticationError):
+            await auth.async_refresh_tokens()
+    assert not client.is_authenticated
+    for fn, args in queued:
+        fn(*args)
+    application.send_notification.assert_called_once()
+    application._tray.set_attention.assert_called_once()
+    app.refresh_account_windows.assert_called_once()

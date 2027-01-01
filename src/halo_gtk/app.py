@@ -31,6 +31,12 @@ _RESTORE_RETRY_DELAYS = (5, 15, 45, 120, 300)
 
 def refresh_account_windows(app) -> None:
     """Refresh both windows even when sign-in was launched from Settings."""
+    from halo_gtk.ring_client import get_client
+
+    client = get_client()
+    if getattr(app, "_tray", None) and client is not None and client.is_authenticated:
+        app._tray.set_attention()
+        app.withdraw_notification("ring-session")
     main = app.get_main_window()
     if main is not None:
         main.refresh()

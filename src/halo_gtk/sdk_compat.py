@@ -150,6 +150,10 @@ def install_serialized_auth_refresh(auth) -> bool:
             try:
                 async with asyncio.timeout(30):
                     result = await original_refresh()
+            except Exception as exc:
+                if notify := getattr(auth, "_halo_refresh_failed", None):
+                    notify(exc)
+                raise
             finally:
                 REFRESH_WRITES.reset(scope)
             for write in writes:
