@@ -1125,3 +1125,62 @@ async def test_timeout_requires_mode_from_admitted_panel_and_epoch(readback):
         assert len(transport.send_calls) == 1
     finally:
         await _stop(stop, task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_send", [False, True])
+@pytest.mark.parametrize("mode,target", [("all", AlarmMode.DISARMED), ("none", AlarmMode.AWAY)])
+async def test_review_ignores_unrelated_sensor_changes(mode, target, during_send):
+    panel = _panel(mode, alarm_state="entry-delay" if mode == "all" else None)
+    service, transport, stop, task = await _start_service((panel, _contact(faulted=False)))
+    try:
+        prepared = await service.prepare_mode("location-1")
+        update = DeviceInfoDocUpdate(
+            "asset-1",
+            (DeviceDocument(zid="contact-1", data={"zid": "contact-1", "batteryLevel": 30}),),
+        )
+        if during_send:
+            original = transport.send_mode
+
+            async def delayed(*args, **kwargs):
+                await transport.on_message(update)
+                await original(*args, **kwargs)
+
+            transport.send_mode = delayed
+        else:
+            await transport.on_message(update)
+        result = await service.request_mode(
+            "location-1",
+            target,
+            expected_revision=prepared.location.revision,
+            approval_id=prepared.approval_id,
+        )
+        assert result.confirmed
+        assert len(transport.send_calls) == 1
+    finally:
+        await _stop(stop, task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("update", [_panel("some"), _contact(faulted=True)])
+async def test_review_still_rejects_changed_panel_or_new_bypass_at_admission(update):
+    service, transport, stop, task = await _start_service((_panel(), _contact(faulted=False)))
+    try:
+        prepared = await service.prepare_mode("location-1")
+        original = transport.send_mode
+
+        async def delayed(*args, **kwargs):
+            await transport.on_message(DeviceInfoDocUpdate("asset-1", (update,)))
+            await original(*args, **kwargs)
+
+        transport.send_mode = delayed
+        result = await service.request_mode(
+            "location-1",
+            AlarmMode.AWAY,
+            expected_revision=prepared.location.revision,
+            approval_id=prepared.approval_id,
+        )
+        assert not result.confirmed
+        assert not transport.send_calls
+    finally:
+        await _stop(stop, task)

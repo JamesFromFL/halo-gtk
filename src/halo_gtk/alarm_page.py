@@ -1189,7 +1189,7 @@ class AlarmPage(Gtk.Box):
             location is None
             or not preparation.approval_id
             or current is None
-            or current.revision != location.revision
+            or current.mode_review() != location.mode_review()
             or not current.can_set_mode
             or target is current.mode
             or not phase_allows_target(current.phase, target)
@@ -1239,7 +1239,7 @@ class AlarmPage(Gtk.Box):
             self._on_mode_confirmed,
             client,
             location.location_id,
-            location.revision,
+            location.mode_review(),
             target,
             self._approval_ids.get(location.location_id),
         )
@@ -1251,7 +1251,7 @@ class AlarmPage(Gtk.Box):
         response: str,
         client,
         location_id: str,
-        revision: int,
+        review: tuple,
         target: AlarmMode,
         approval_id: str | None = None,
     ) -> None:
@@ -1270,7 +1270,7 @@ class AlarmPage(Gtk.Box):
         if (
             location_id != self._selected_location_id
             or location is None
-            or location.revision != revision
+            or location.mode_review() != review
             or not location.can_set_mode
             or not phase_allows_target(location.phase, target)
         ):
@@ -1308,7 +1308,7 @@ class AlarmPage(Gtk.Box):
                 client,
                 nonce,
                 location.location_id,
-                location.revision,
+                location.mode_review(),
                 target,
                 bypass_ids,
                 completed,
@@ -1326,7 +1326,7 @@ class AlarmPage(Gtk.Box):
         client,
         nonce: int,
         location_id: str,
-        revision: int,
+        review: tuple,
         target: AlarmMode,
         submitted_bypass_ids: tuple[str, ...],
         future,
@@ -1350,7 +1350,7 @@ class AlarmPage(Gtk.Box):
             self._handle_bypass_required(
                 client,
                 result,
-                revision,
+                review,
                 target,
                 submitted_bypass_ids,
             )
@@ -1386,7 +1386,7 @@ class AlarmPage(Gtk.Box):
         self,
         client,
         result: AlarmCommandResult,
-        revision: int,
+        review: tuple,
         target: AlarmMode,
         submitted_bypass_ids: tuple[str, ...],
     ) -> None:
@@ -1396,7 +1396,7 @@ class AlarmPage(Gtk.Box):
             return
         location = self._snapshot.find_location(result.location_id)
         devices = self._resolve_bypass_devices(location, result.bypass_ids)
-        if location is None or location.revision != revision or devices is None:
+        if location is None or location.mode_review() != review or devices is None:
             self._add_toast("Alarm status changed. Review faulted sensors before trying again.")
             self.refresh()
             return
@@ -1470,7 +1470,7 @@ class AlarmPage(Gtk.Box):
             self._on_bypass_confirmed,
             client,
             location.location_id,
-            location.revision,
+            location.mode_review(bypass_ids),
             target,
             bypass_ids,
             self._approval_ids.get(location.location_id),
@@ -1483,7 +1483,7 @@ class AlarmPage(Gtk.Box):
         response: str,
         client,
         location_id: str,
-        revision: int,
+        review: tuple,
         target: AlarmMode,
         bypass_ids: tuple[str, ...],
         approval_id: str | None = None,
@@ -1502,7 +1502,7 @@ class AlarmPage(Gtk.Box):
         location = self._snapshot.find_location(location_id)
         if (
             location is None
-            or location.revision != revision
+            or location.mode_review(bypass_ids) != review
             or location.location_id != self._selected_location_id
             or not location.can_set_mode
         ):

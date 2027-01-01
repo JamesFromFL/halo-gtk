@@ -521,7 +521,7 @@ def test_bypass_confirmation_submits_exact_backend_ids_and_revision():
         "bypass",
         client,
         "home",
-        23,
+        _location(revision=23, devices=(sensor,)).mode_review(("front",)),
         AlarmMode.AWAY,
         ("front",),
     )
@@ -553,7 +553,7 @@ def test_bypass_confirmation_refuses_changed_revision():
         "bypass",
         client,
         "home",
-        23,
+        _location(revision=23, devices=(sensor,)).mode_review(("front",)),
         AlarmMode.AWAY,
         ("front",),
     )
@@ -610,7 +610,7 @@ def test_mode_dialog_from_another_selected_location_cannot_submit():
         _submit_mode=lambda *args: submitted.append(args),
     )
     AlarmPage._on_mode_confirmed(
-        page, None, "confirm", client, "home", location.revision, AlarmMode.AWAY, "approved"
+        page, None, "confirm", client, "home", location.mode_review(), AlarmMode.AWAY, "approved"
     )
     assert submitted == []
 
@@ -667,3 +667,30 @@ def test_transition_offers_only_permitted_disarm_and_rejects_stale_arming_clicks
     assert "delay" in page._command_status.label
     AlarmPage._on_mode_clicked(page, None, AlarmMode.HOME)
     assert not page._command_pending
+
+
+def test_mode_dialog_survives_an_unrelated_sensor_change():
+    reviewed = _location(mode=AlarmMode.AWAY, phase=AlarmPhase.ENTRY_DELAY)
+    current = replace(reviewed, revision=reviewed.revision + 1)
+    client = _Client(_snapshot(current))
+    submitted = []
+    page = SimpleNamespace(
+        _alarm_client=client,
+        _view_active=True,
+        _selected_location_id="home",
+        _approval_ids={"home": "approved"},
+        _snapshot=_snapshot(current),
+        _add_toast=lambda *_: None,
+        _submit_mode=lambda *args: submitted.append(args),
+    )
+    AlarmPage._on_mode_confirmed(
+        page,
+        None,
+        "confirm",
+        client,
+        "home",
+        reviewed.mode_review(),
+        AlarmMode.DISARMED,
+        "approved",
+    )
+    assert submitted == [(client, current, AlarmMode.DISARMED, ())]

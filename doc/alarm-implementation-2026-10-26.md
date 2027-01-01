@@ -52,8 +52,10 @@ continue monitoring until a complete read confirms membership.
 Mode dialogs use service-issued approval tokens, valid for sixty seconds, and
 inventory evidence no older than thirty seconds at the send boundary. Linux
 boottime is used where available so suspend does not extend those ages. Client
-generation, location/asset/panel identity, epoch, revision, authorization and
-reviewed bypass IDs are checked again immediately before sending.
+generation, location/asset/panel identity, epoch, panel revision, authorization
+and reviewed bypass devices are checked again immediately before sending. Changes
+to unrelated sensors leave a dialog valid. Arming still requires the exact
+current bypass set.
 
 Only one mode operation per location is admitted. Pending/terminal feedback
 belongs to the service, so page changes do not lose an operation that may have

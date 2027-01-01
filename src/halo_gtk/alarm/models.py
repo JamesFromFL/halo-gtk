@@ -445,6 +445,19 @@ class AlarmLocationSnapshot:
                 match = device
         return match
 
+    def mode_review(self, bypass_ids: tuple[str, ...] = ()) -> tuple:
+        """Bind a confirmation to this panel and any explicitly reviewed sensors."""
+        panel = self.security_panel
+        hub = self.find_asset(panel.asset_id) if panel else None
+        return (
+            self.location_id,
+            self.name,
+            self.epoch,
+            self.write_authorization,
+            panel,
+            tuple(hub.find_device(zid) for zid in bypass_ids) if hub else (),
+        )
+
     def find_asset(self, asset_id: str) -> AlarmAssetSnapshot | None:
         return next((asset for asset in self.assets if asset.asset_id == asset_id), None)
 

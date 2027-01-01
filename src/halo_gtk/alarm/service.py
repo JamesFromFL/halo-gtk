@@ -86,11 +86,9 @@ class _InventoryWaiter:
 @dataclass(slots=True)
 class _ModeApproval:
     token: str
-    epoch: int
-    revision: int
-    panel_asset_id: str
-    panel_zid: str
+    review: tuple
     issued_at: float
+    bypass_review: tuple | None = None
     target: AlarmMode | None = None
 
 
@@ -530,10 +528,7 @@ class RingAlarmService:
         token = secrets.token_urlsafe(24)
         self._approvals[location_id] = _ModeApproval(
             token,
-            location.epoch,
-            location.revision,
-            panel.asset_id,
-            panel.zid,
+            location.mode_review(),
             self._monotonic_clock(),
         )
         return AlarmModePreparation(location, token)
@@ -639,8 +634,6 @@ class RingAlarmService:
         uncertain_error = self._uncertain_error(location)
         if uncertain_error is not None:
             return uncertain_error
-        panel = location.security_panel
-        assert panel is not None
         if approval_id is None:
             # Compatibility for immediate provider callers. GTK uses a prepared
             # token so time spent in confirmation/bypass dialogs is bounded.
@@ -652,12 +645,7 @@ class RingAlarmService:
             or not 0 <= self._monotonic_clock() - approval.issued_at <= self._approval_lifetime
         ):
             return "approval-expired"
-        if (
-            approval.epoch != location.epoch
-            or approval.revision != location.revision
-            or approval.panel_asset_id != panel.asset_id
-            or approval.panel_zid != panel.zid
-        ):
+        if approval.review != location.mode_review():
             return "approval-stale"
         if approval.target is not None and approval.target is not target:
             return "approval-stale"
@@ -1052,7 +1040,9 @@ class RingAlarmService:
                 target,
                 code="location-unavailable",
             )
-        if expected_revision is None or expected_revision != location.revision:
+        if expected_revision is None or (
+            approval_id is None and expected_revision != location.revision
+        ):
             return self._command_result(
                 AlarmCommandStatus.STALE_REVISION,
                 location_id,
@@ -1117,6 +1107,8 @@ class RingAlarmService:
                 code="invalid-bypass-set",
             )
         if requested_bypass != required_bypass:
+            if approval_id is not None:
+                self._approvals[location_id].bypass_review = location.mode_review(required_bypass)
             return self._command_result(
                 AlarmCommandStatus.NEEDS_BYPASS,
                 location_id,
@@ -1126,6 +1118,15 @@ class RingAlarmService:
                 code="bypass-confirmation-required",
             )
 
+        review = location.mode_review(requested_bypass)
+        if (
+            approval_id is not None
+            and requested_bypass
+            and self._approvals[location_id].bypass_review != review
+        ):
+            return self._command_result(
+                AlarmCommandStatus.STALE_REVISION, location_id, target, code="approval-stale"
+            )
         loop = asyncio.get_running_loop()
         pending = _PendingCommand(
             target=target,
@@ -1154,7 +1155,12 @@ class RingAlarmService:
                     self._closed
                     or self._runtimes.get(location_id) is not runtime
                     or current is None
-                    or current.revision != expected_revision
+                    or (approval_id is None and current.revision != expected_revision)
+                    or current.mode_review(requested_bypass) != review
+                    or (
+                        target is not AlarmMode.DISARMED
+                        and self._faulted_bypass_ids(current) != requested_bypass
+                    )
                     or not self._decorate_location(current).can_set_mode
                     or not phase_allows_target(current.phase, target)
                 ):
