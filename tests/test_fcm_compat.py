@@ -80,3 +80,27 @@ async def test_web_push_with_unpadded_headers_and_unreadable_message(monkeypatch
         "valid",
     ]
     assert [(field.key, field.value) for field in valid.app_data] == original_headers
+
+
+@pytest.mark.asyncio
+async def test_receiver_distinguishes_negative_login_replies_and_resets_on_success(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from firebase_messaging.proto.mcs_pb2 import LoginResponse
+
+    monkeypatch.setattr(FcmPushClient, "_handle_message", FcmPushClient._handle_message)
+    monkeypatch.setattr(FcmPushClient, "_handle_data_message", FcmPushClient._handle_data_message)
+    assert install_fcm_header_compatibility()
+    receiver = SimpleNamespace(
+        input_stream_id=0,
+        _try_increment_error_count=Mock(return_value=False),
+        _reset_error_count=Mock(),
+    )
+    refused = LoginResponse()
+    refused.error.code = 1
+    for count in (1, 2):
+        await FcmPushClient._handle_message(receiver, refused)
+        assert receiver._halo_login_rejections == count
+    await FcmPushClient._handle_message(receiver, LoginResponse())
+    assert receiver._halo_login_rejections == 0

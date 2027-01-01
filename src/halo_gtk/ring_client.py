@@ -2803,6 +2803,32 @@ class RingClient:
             self._event_credentials_loaded = True
             self._event_listener_revision += 1
 
+    def _reject_event_credentials(self, generation, revision, credentials):
+        with _session_lock:
+            if (
+                not _is_active_client_generation(self, generation)
+                or self._event_listener_revision != revision
+                or credentials is None
+                or self._event_credentials != credentials
+            ):
+                return
+            self._event_credentials = None
+            self._event_credentials_loaded = True
+            self._event_listener_revision += 1
+            _credential_worker.submit(self._clear_rejected_registration, generation)
+
+    def _clear_rejected_registration(self, generation):
+        with _session_lock:
+            if (
+                not _is_active_client_generation(self, generation)
+                or self._event_credentials is not None
+            ):
+                return
+        try:
+            clear_ring_event_credentials()
+        except Exception:
+            _log.warning("Could not remove rejected push registration")
+
     def _on_event_credentials_updated(
         self,
         credentials: Any,

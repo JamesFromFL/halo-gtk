@@ -197,3 +197,49 @@ async def test_normal_connection_and_inventory_do_not_poll(client, monkeypatch):
     assert states == ["connecting", "connected"]
     client._ring.async_update_groups.assert_awaited_once()
     client._ring.async_update_dings.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reject", [True, False])
+async def test_only_repeated_receiver_rejection_replaces_owned_push_registration(
+    client, monkeypatch, reject
+):
+    saved = {"registration": {"token": "fixture"}}
+    client._event_credentials = saved
+    cleared = Mock()
+    monkeypatch.setattr(rc, "clear_ring_event_credentials", cleared)
+    monkeypatch.setattr(client, "_sleep_or_stop", AsyncMock())
+    seen = []
+
+    class Listener:
+        def __init__(self, _ring, *, credentials, **_kwargs):
+            seen.append(credentials)
+            self._receiver = SimpleNamespace(_halo_login_rejections=int(reject))
+
+        def add_notification_callback(self, *_):
+            pass
+
+        async def start(self):
+            if len(seen) == 3:
+                client._stop_event.set()
+            return False
+
+        async def stop(self):
+            pass
+
+    monkeypatch.setattr(ring_doorbell, "RingEventListener", Listener)
+    await push._listen(client, rc._credential_worker, time.monotonic, lambda _state: None)
+    await asyncio.wrap_future(rc._credential_worker.submit(lambda: None))
+    assert seen == [saved, saved, None if reject else saved]
+    assert cleared.call_count == int(reject)
+
+
+def test_push_registration_clear_cannot_remove_newer_credentials(client, monkeypatch):
+    cleared = Mock()
+    monkeypatch.setattr(rc, "clear_ring_event_credentials", cleared)
+    client._event_credentials = {"registration": {"token": "original"}}
+    generation, revision, previous = client._event_listener_context()
+    client._event_credentials = {"registration": {"token": "replacement"}}
+    client._reject_event_credentials(generation, revision, previous)
+    cleared.assert_not_called()
+    assert client._event_credentials["registration"]["token"] == "replacement"

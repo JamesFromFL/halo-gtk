@@ -94,6 +94,7 @@ async def _listen(client, credential_worker, clock, report) -> None:
 
     await asyncio.wrap_future(credential_worker.submit(client._load_owned_event_credentials))
     backoff = _LISTENER_RECONNECT_MIN
+    last_rejected = None
     while not client._stop_event.is_set():
         generation, listener_revision, credentials = client._event_listener_context()
         listener = RingEventListener(
@@ -121,6 +122,16 @@ async def _listen(client, credential_worker, clock, report) -> None:
         except Exception as exc:
             _log.warning("Ring push listener attempt failed (%s)", startup_failure(exc))
         finally:
+            receiver = getattr(listener, "_receiver", None)
+            errors = getattr(receiver, "_halo_login_rejections", 0)
+            if type(errors) is int and errors > 0 and credentials is not None:
+                if errors >= 2 or (not connected and credentials == last_rejected):
+                    client._reject_event_credentials(generation, listener_revision, credentials)
+                    last_rejected = None
+                else:
+                    last_rejected = credentials
+            else:
+                last_rejected = None
             client._retire_event_listener_revision(listener_revision)
             report(LISTENER_OFFLINE)
             await stop_listener(listener)
@@ -180,6 +191,9 @@ async def monitor(client, listener, clock, report) -> bool:
             _log.debug("FCM receiver phase: %s", phase)
             previous_phase = phase
         state = listener_state(listener)
+        failures = getattr(receiver, "_halo_login_rejections", 0)
+        if type(failures) is int and failures >= 2:
+            break
         if state == LISTENER_OFFLINE:
             _log.debug("FCM receiver stopped before listener shutdown")
             break

@@ -41,7 +41,7 @@ def install_fcm_header_compatibility() -> bool:
 
     code = getattr(handle_data_message, "__code__", None)
     dispatch = getattr(FcmPushClient, "_handle_message", None)
-    dispatch_code = getattr(dispatch, "__code__", None)
+    dispatch_code = getattr(inspect.unwrap(dispatch), "__code__", None)
     if (
         code is None
         or code.co_varnames[:2] != ("self", "msg")
@@ -80,6 +80,22 @@ def install_fcm_header_compatibility() -> bool:
         finally:
             for field, original in replaced:
                 field.value = original
+
+    if not getattr(dispatch, "_halo_observes_login", False):
+        from firebase_messaging.fcmpushclient import LoginResponse
+
+        @wraps(dispatch)
+        async def observe_login(receiver, msg):
+            # The SDK's LOGIN counter also includes network errors. Count only
+            # explicit negative replies, without retaining the response.
+            if isinstance(msg, LoginResponse):
+                receiver._halo_login_rejections = (
+                    getattr(receiver, "_halo_login_rejections", 0) + 1 if str(msg.error) else 0
+                )
+            return await dispatch(receiver, msg)
+
+        observe_login._halo_observes_login = True
+        FcmPushClient._handle_message = observe_login
 
     handle._halo_header_compatibility = True
     FcmPushClient._handle_data_message = handle
