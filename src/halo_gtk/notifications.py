@@ -13,8 +13,8 @@ from html import escape
 from math import isfinite
 from typing import TYPE_CHECKING
 
+from halo_gtk import activation, device_names, notification_rules
 from halo_gtk import config as _config
-from halo_gtk import device_names, notification_rules
 from halo_gtk.alarm.events import AlarmEvent
 from halo_gtk.camera_privacy import PrivacyLease, PrivacyWatch
 from halo_gtk.ring_events import event_field, normalized_event_kind
@@ -412,27 +412,31 @@ def send_alarm_notification(event: AlarmEvent) -> None:
 def _on_view_action(
     notification, action: str, target: CameraNotificationTarget | AlarmNotificationTarget
 ) -> None:
+    token = activation.notification_token(notification)
     if isinstance(target, CameraNotificationTarget):
         _camera_notifications.close(notification)
     else:
         _drop_notification(notification)
-    _open_notification_target(target)
+    _open_notification_target(target, token)
 
 
-def _open_notification_target(target: CameraNotificationTarget | AlarmNotificationTarget) -> None:
+def _open_notification_target(
+    target: CameraNotificationTarget | AlarmNotificationTarget, token=None
+) -> None:
     try:
         import gi
 
         gi.require_version("Gtk", "4.0")
         from gi.repository import GLib
 
-        GLib.idle_add(_open_notification_target_on_main, target)
+        GLib.idle_add(_open_notification_target_on_main, target, token)
     except Exception as exc:
         _log.debug("Failed to open notification target: %s", exc)
 
 
 def _open_notification_target_on_main(
     target: CameraNotificationTarget | AlarmNotificationTarget,
+    token=None,
 ) -> bool:
     import gi
 
@@ -449,7 +453,7 @@ def _open_notification_target_on_main(
     if app is None:
         return False
 
-    app.activate()
+    activation.activate(app, token)
     get_main = getattr(app, "get_main_window", None)
     win = get_main() if callable(get_main) else app.get_active_window()
     if win is None:

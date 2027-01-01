@@ -283,3 +283,31 @@ def test_glib_keeps_dispatching_while_bus_reply_is_pending(monkeypatch):
     finally:
         systray.GLib.source_remove(ticker)
         tray.shutdown()
+
+
+def test_tray_forwards_focus_token_once_to_requesting_sender(monkeypatch):
+    scheduler = Scheduler()
+    monkeypatch.setattr(systray.GLib, "idle_add", scheduler.idle)
+    seen = []
+    app = SimpleNamespace(activate=lambda: seen.append(getattr(app, "_activation_token", None)))
+    tray = systray.SystemTray(app)
+
+    def call(method, sender="sender"):
+        tray._on_method_call(
+            None,
+            sender,
+            None,
+            None,
+            method,
+            SimpleNamespace(unpack=lambda: ("synthetic",)),
+            SimpleNamespace(return_value=lambda _: None),
+        )
+
+    call("ProvideXdgActivationToken")
+    call("Activate", "other")
+    call("Activate")
+    call("SecondaryActivate")
+    scheduler.run_idle()
+    assert seen == [None, "synthetic", None]
+    assert not getattr(app, "_activation_token", None)
+    assert "ProvideXdgActivationToken" in systray._SNI_XML

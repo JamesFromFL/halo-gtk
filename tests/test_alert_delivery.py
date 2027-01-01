@@ -243,3 +243,24 @@ def test_push_registration_clear_cannot_remove_newer_credentials(client, monkeyp
     client._reject_event_credentials(generation, revision, previous)
     cleared.assert_not_called()
     assert client._event_credentials["registration"]["token"] == "replacement"
+
+
+@pytest.mark.asyncio
+async def test_receiver_skips_notifications_without_a_ding_and_keeps_listening():
+    from halo_gtk import fcm_compat
+
+    auth = SimpleNamespace(get_device_model=lambda: "synthetic")
+    listener = ring_doorbell.RingEventListener(SimpleNamespace(auth=auth))
+    fcm_compat.guard_event_parser(listener)
+    received = []
+    listener.add_notification_callback(received.append)
+    base = {"android_config": '{"category":"motion"}', "data": '{"device":{"id":42},"event":{}}'}
+    for _ in range(3):
+        listener._on_notification({"data": base}, "")
+    assert not received
+    valid = dict(
+        base,
+        data='{"device":{"id":42},"event":{"ding":{"id":"8","created_at":"2025-02-01T00:00:00Z","subtype":"motion"}}}',
+    )
+    listener._on_notification({"data": valid}, "")
+    assert len(received) == 1 and received[0].id == 8

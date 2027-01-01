@@ -20,7 +20,7 @@ gi.require_version("GLib", "2.0")
 
 from gi.repository import Gio, GLib  # noqa: E402
 
-from halo_gtk import APP_ID  # noqa: E402
+from halo_gtk import APP_ID, activation  # noqa: E402
 
 _log = logging.getLogger(__name__)
 
@@ -40,6 +40,9 @@ _SNI_XML = """
     <method name="ContextMenu">
       <arg name="x" type="i" direction="in"/>
       <arg name="y" type="i" direction="in"/>
+    </method>
+    <method name="ProvideXdgActivationToken">
+      <arg name="token" type="s" direction="in"/>
     </method>
     <method name="Activate">
       <arg name="x" type="i" direction="in"/>
@@ -157,6 +160,7 @@ class SystemTray:
 
     def __init__(self, app) -> None:
         self._app = app
+        self._focus_request = None
         self._attention = None
         self._connection: Gio.DBusConnection | None = None
         self._registration_id: int | None = None
@@ -345,6 +349,7 @@ class SystemTray:
         return GLib.SOURCE_REMOVE
 
     def _release_connection(self) -> None:
+        self._focus_request = None
         # Gio can deliver a queued name-lost callback with a NULL connection.
         # Bind callbacks to ownership lifetime, independent of watcher retries.
         self._ownership_generation += 1
@@ -502,8 +507,12 @@ class SystemTray:
         parameters,
         invocation,
     ) -> None:
-        if method_name in {"Activate", "SecondaryActivate"}:
-            GLib.idle_add(self._activate_app)
+        if method_name == "ProvideXdgActivationToken":
+            (token,) = parameters.unpack()
+            if 0 < len(token) <= 4096:
+                self._focus_request = (sender, GLib.get_monotonic_time(), token)
+        elif method_name in {"Activate", "SecondaryActivate"}:
+            self._queue_activation(sender)
         invocation.return_value(None)
 
     def set_attention(self, message=None):
@@ -544,8 +553,17 @@ class SystemTray:
         }
         return values.get(property_name)
 
-    def _activate_app(self) -> bool:
-        self._app.activate()
+    def _queue_activation(self, sender):
+        token = None
+        if self._focus_request and self._focus_request[0] == sender:
+            _, received, value = self._focus_request
+            self._focus_request = None
+            if GLib.get_monotonic_time() - received < 5_000_000:
+                token = value
+        GLib.idle_add(self._activate_app, token)
+
+    def _activate_app(self, token=None) -> bool:
+        activation.activate(self._app, token)
         return GLib.SOURCE_REMOVE
 
     def _quit_app(self) -> bool:
@@ -580,12 +598,12 @@ class SystemTray:
             invocation.return_value(GLib.Variant("(v)", (self._menu_property(item_id, name),)))
         elif method_name == "Event":
             item_id, event_id, _data, _timestamp = parameters.unpack()
-            self._handle_menu_event(item_id, event_id)
+            self._handle_menu_event(item_id, event_id, sender)
             invocation.return_value(None)
         elif method_name == "EventGroup":
             events = parameters.unpack()[0]
             for item_id, event_id, _data, _timestamp in events:
-                self._handle_menu_event(item_id, event_id)
+                self._handle_menu_event(item_id, event_id, sender)
             invocation.return_value(GLib.Variant("(ai)", ([],)))
         elif method_name == "AboutToShow":
             invocation.return_value(GLib.Variant("(b)", (False,)))
@@ -646,10 +664,10 @@ class SystemTray:
         props = self._menu_properties(item_id)
         return props.get(name, GLib.Variant("s", ""))
 
-    def _handle_menu_event(self, item_id: int, event_id: str) -> None:
+    def _handle_menu_event(self, item_id: int, event_id: str, sender=None) -> None:
         if event_id != "clicked":
             return
         if item_id == _MENU_SHOW_ID:
-            GLib.idle_add(self._activate_app)
+            self._queue_activation(sender)
         elif item_id == _MENU_QUIT_ID:
             GLib.idle_add(self._quit_app)

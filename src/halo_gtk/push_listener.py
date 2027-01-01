@@ -85,7 +85,7 @@ async def listen(client, credential_worker, clock) -> None:
 async def _listen(client, credential_worker, clock, report) -> None:
     from ring_doorbell import RingEventListener, RingEventListenerConfig
 
-    from halo_gtk.fcm_compat import install_fcm_header_compatibility
+    from halo_gtk.fcm_compat import guard_event_parser, install_fcm_header_compatibility
 
     install_fcm_header_compatibility()
     # Let the SDK retry briefly within one connection. Halo owns longer
@@ -107,6 +107,7 @@ async def _listen(client, credential_worker, clock, report) -> None:
             ),
             config=config,
         )
+        guard_event_parser(listener)
         listener.add_notification_callback(
             partial(client._on_listener_event, generation, listener_revision)
         )

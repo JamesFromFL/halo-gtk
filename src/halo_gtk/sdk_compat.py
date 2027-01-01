@@ -31,6 +31,7 @@ class Adapter(StrEnum):
     AUTH = "Ring token rotation"
     INVENTORY = "Ring inventory"
     PUSH = "Push headers"
+    PUSH_EVENTS = "Push event parsing"
     CLOSE = "Ring WebRTC cleanup"
     ASSEMBLY = "H.264 receiver"
     CODECS = "H.264 codecs"

@@ -762,3 +762,20 @@ def test_camera_notification_treats_descriptions_and_names_as_literal_text():
     )
     assert "&lt;b&gt;Gate&lt;/b&gt;" in title
     assert body == "It's &lt;a&gt;here&lt;/a&gt; &amp; there"
+
+
+def test_notification_focus_token_is_captured_before_idle(monkeypatch):
+    from gi.repository import GLib, Gtk
+
+    seen = []
+    app = SimpleNamespace(
+        activate=lambda: seen.append(getattr(app, "_activation_token", None)),
+        get_main_window=lambda: None,
+    )
+    monkeypatch.setattr(Gtk.Application, "get_default", lambda: app)
+    monkeypatch.setattr(GLib, "idle_add", lambda cb, *args: cb(*args))
+    notification = SimpleNamespace(get_activation_token=lambda: "fixture")
+    notifications._on_view_action(
+        notification, "view", notifications.AlarmNotificationTarget(1, "site")
+    )
+    assert seen == ["fixture"] and not getattr(app, "_activation_token", None)

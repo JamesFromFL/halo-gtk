@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from html import escape
 
-from halo_gtk import config, notification_rules, notifications
+from halo_gtk import activation, config, notification_rules, notifications
 from halo_gtk.light_groups import light_group_monotonic_time
 
 _active = []
@@ -25,7 +25,7 @@ def _open_target(_notification, _action, target):
     app = Gtk.Application.get_default()
     if app is None:
         return
-    app.activate()
+    activation.activate(app, activation.notification_token(_notification))
     win = app.get_main_window()
     if win is not None and hasattr(win, "open_intercom"):
         _open_current_intercom(win, target)

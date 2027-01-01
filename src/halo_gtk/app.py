@@ -122,6 +122,8 @@ class RingApplication(Adw.Application):
         win = self.get_main_window()
         if win is None:
             win = RingWindow(application=self)
+        if token := getattr(self, "_activation_token", None):
+            win.set_startup_id(token)
         win.present()
         if self.restore_retry_pending() or account_recovery.cleanup_pending():
             self._show_restore_error()

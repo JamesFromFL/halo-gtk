@@ -100,3 +100,36 @@ def install_fcm_header_compatibility() -> bool:
     handle._halo_header_compatibility = True
     FcmPushClient._handle_data_message = handle
     return True
+
+
+@checked_adapter(Adapter.PUSH_EVENTS, "ring-doorbell")
+def guard_event_parser(listener):
+    """Isolate unrecognised payloads without swallowing application callback errors."""
+    parse = getattr(listener, "_get_ring_event", None)
+    if not callable(parse) or inspect.iscoroutinefunction(parse):
+        return False
+    if getattr(parse, "_halo_guarded", False):
+        return True
+    inspect.signature(parse).bind({})
+
+    @wraps(parse)
+    def guarded(data):
+        if not isinstance(data, dict):
+            return None
+        try:
+            return parse(data)
+        except (
+            KeyError,
+            IndexError,
+            TypeError,
+            ValueError,
+            AttributeError,
+            OverflowError,
+            OSError,
+        ):
+            _log.debug("Skipped a push message without a usable camera event")
+            return None
+
+    guarded._halo_guarded = True
+    listener._get_ring_event = guarded
+    return True

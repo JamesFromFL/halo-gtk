@@ -450,7 +450,10 @@ def test_camera_preview_age_and_description_survive_redisplay(isolated_native_ui
         lease = client.camera_privacy.acquire(device, "preview")
         page._set_card_snapshot(1, CameraPreview(png.getvalue(), lease, origin="history"))
         assert page._cards[1]._timer_label.get_label() == "0s"
-        now += 71
+        now += 70.875
+        page._cards[1]._update_timer()
+        assert page._cards[1]._timer_label.get_label() == "70s"
+        now += 0.125
         page._populate_devices([device])
         tile = page._cards[1]
         assert tile._timer_label.get_label() == "71s"
