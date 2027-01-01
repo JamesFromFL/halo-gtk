@@ -503,3 +503,26 @@ def test_vp8_overload_skips_interframes_and_recovers_on_keyframe():
     assert jitter.decoder_queue.empty()
     assert jitter.add(vp8(2, True)) == (False, None)
     assert jitter.add(vp8(3, False))[1].data == b"\x00key"
+
+
+def test_large_complete_keyframe_within_packet_limit_accepts_both_representations():
+    jitter = H264JitterBuffer()
+    complete = None
+    for i in range(480):
+        header = 0x85 if i == 0 else 0x45 if i == 479 else 0x05
+        payload = bytes([0x7C, header, 0x80]) + b"x" * 1250
+        _, complete = jitter.add(packet(i, 100, payload, marker=i == 479))
+        assert jitter.buffered_bytes <= 2 * 1024 * 1024
+    assert complete is not None and len(complete.data) == 5 + 480 * 1251
+    assert jitter.buffered_bytes == 0
+
+
+def test_oversize_video_reports_byte_limit_without_logging_payload(caplog):
+    import logging
+
+    caplog.set_level(logging.DEBUG, logger="halo_gtk.receive_video")
+    jitter = H264JitterBuffer(max_bytes=300)
+    for i in range(4):
+        assert jitter.add(packet(i, i * 100, b"\x65\x80" + b"private" * 50))[1] is None
+    assert len([msg for msg in caplog.messages if "300" in msg]) == 1
+    assert "private" not in caplog.text

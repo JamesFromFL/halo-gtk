@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import logging
 import math
 import queue
 import time
@@ -22,9 +23,11 @@ from aiortc.rtcrtpreceiver import RTCRtpReceiver
 
 from halo_gtk.sdk_compat import VALIDATED, Adapter, checked_adapter
 
+_log = logging.getLogger(__name__)
+
 MAX_DECODE_BACKLOG = 12
 PACKET_CAPACITY = 512
-MAX_BUFFER_BYTES = 1024 * 1024  # payload plus aiortc's depayloaded copy
+MAX_BUFFER_BYTES = 2 * 1024 * 1024  # payload plus aiortc's depayloaded copy
 MAX_REORDER_GRACE_SECONDS = 0.250
 REORDER_GRACE_SECONDS = 0.100
 MAX_ASSEMBLY_SECONDS = 1.0
@@ -153,6 +156,7 @@ class H264JitterBuffer:
                 "recovery_requests",
                 "reorder_timeouts",
                 "assembly_timeouts",
+                "byte_overflows",
             ),
             0,
         )
@@ -373,6 +377,10 @@ class H264JitterBuffer:
                 self._discard_timestamp(previous.timestamp)
             return self._signal, None
         size = len(packet.payload) + len(packet._data)
+        if self._bytes + size > self.max_bytes:
+            self._count("byte_overflows")
+            if self._counts["byte_overflows"] == 1:
+                _log.debug("H.264 receive buffer reached its %d-byte limit", self.max_bytes)
         if size > self.max_bytes:
             self._discard_timestamp(packet.timestamp)
             return self._signal, None

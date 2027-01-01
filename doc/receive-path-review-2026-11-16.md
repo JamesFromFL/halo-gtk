@@ -37,7 +37,7 @@ uses a complete IDR to recover after loss. The existing aiortc packet handler
 continues to own NACKs, RTX unwrapping, RTCP PLI transmission and timestamp
 mapping. Other video codecs retain the generic buffer; audio is unchanged.
 
-Limits are 512 packets, 1 MiB of payload plus depayloaded copies, and one
+Limits are 512 packets, 2 MiB combined for payload and depayloaded copies, and one
 second for an incomplete picture. The reorder window starts at 100 ms. Halo
 samples available RTCP round trips every five seconds and allows 1.5 times
 the longest reported RTT, bounded to 100–250 ms. The timestamp limit scales
