@@ -863,3 +863,22 @@ def test_hidden_snapshot_refresh_defers_without_request(monkeypatch, mapped, min
     dev.name = "Camera"
     page._fallback_refresh(1)
     assert starts == [True]
+
+
+def test_preview_respects_suspended_state_only_when_supported(monkeypatch):
+    from halo_gtk import cameras_page
+
+    flags = SimpleNamespace(MINIMIZED=1)
+    monkeypatch.setattr(cameras_page, "Gdk", SimpleNamespace(ToplevelState=flags))
+    state = 2 | 4
+    surface = SimpleNamespace(get_state=lambda: state)
+    page = CamerasPage.__new__(CamerasPage)
+    page.get_mapped = lambda: True
+    page.get_root = lambda: SimpleNamespace(get_surface=lambda: surface)
+
+    # Older GDK has no SUSPENDED flag. Unrelated state bits must not pause previews.
+    assert page._preview_visible()
+    flags.SUSPENDED = 2
+    assert not page._preview_visible()
+    state &= ~flags.SUSPENDED
+    assert page._preview_visible()

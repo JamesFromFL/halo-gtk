@@ -313,10 +313,10 @@ along with camera order and density. Overview uses the first three cameras
 in the saved wall order. Move a camera into those positions and save the
 wall to feature it on Overview.
 
-Automatic preview requests pause while the page is hidden or the window is
-minimized. Visible pages check again about every 30 seconds, or every five
-minutes for cameras running on battery. A motion or doorbell event can refresh
-a visible tile sooner.
+Automatic preview requests pause when the page is hidden or the desktop
+reports that the window is minimized or suspended. Visible pages check again
+about every 30 seconds, or every five minutes for cameras running on battery.
+A motion or doorbell event can refresh a visible tile sooner.
 
 Live viewing on battery power stops after ten minutes. When **Still watching?**
 appears, choose **Keep watching** for another ten minutes on that camera. The

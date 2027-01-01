@@ -2165,7 +2165,8 @@ class CamerasPage(Gtk.Box):
             return False
         root = self.get_root()
         surface = root.get_surface() if root else None
-        return surface is not None and not (surface.get_state() & Gdk.ToplevelState.MINIMIZED)
+        hidden = Gdk.ToplevelState.MINIMIZED | getattr(Gdk.ToplevelState, "SUSPENDED", 0)
+        return surface is not None and not (surface.get_state() & hidden)
 
     def _start_refresh_timer(self, device_id: int, *, deferred: bool = False) -> None:
         tile = self._cards.get(device_id)
