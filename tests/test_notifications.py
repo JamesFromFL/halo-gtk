@@ -366,10 +366,14 @@ def test_visible_camera_notification_withdrawn_and_queued_action_inert(
             ticks[0]()
         for callback, args in pending:
             callback(*args)
-        shown.close.assert_called_once()
-        assert not notifications._camera_notifications.visible
-        assert notifications._camera_notifications.watch is None
-        assert shown not in notifications._active_notifications
+        if retirement == "expiry":
+            shown.close.assert_not_called()
+            assert notifications._camera_notifications.visible[0][1].preview_lease is None
+        else:
+            shown.close.assert_called_once()
+            assert not notifications._camera_notifications.visible
+            assert notifications._camera_notifications.watch is None
+            assert shown not in notifications._active_notifications
         app.activate.assert_not_called()
     finally:
         notifications._drop_notification(shown)
@@ -605,3 +609,18 @@ def test_notification_deadline_fires_one_banner_with_only_timely_details(
     timers[0][1]()
     assert len(shown) == 1
     assert shown[0][1] == ("A visitor" if fast else "")
+
+
+def test_expired_preview_downgrades_enriched_alert_in_place(displayed_banners, camera_event):
+    client, device, _, clock = camera_event
+    clock[0] += 121
+    notifications._camera_notifications.withdraw_retired()
+    for key in ("image", "summary"):
+        handle = displayed_banners[key]
+        handle.close.assert_not_called()
+        handle.clear_hints.assert_called_once()
+        handle.update.assert_called_once()
+        assert handle.update.call_args.args[1] == ""
+        assert handle.show.call_count == 2
+    notifications._camera_notifications.withdraw_retired()
+    assert displayed_banners["image"].show.call_count == 2

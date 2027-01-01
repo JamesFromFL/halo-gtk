@@ -92,10 +92,30 @@ class _CameraNotifications:
 
     def withdraw_retired(self):
         for notification, target in tuple(self.visible):
-            if not target.client.camera_notification_current(
-                target.generation, target.preview_lease
+            lease = target.preview_lease
+            client = target.client
+            if client.camera_notification_current(target.generation, lease):
+                continue
+            if (
+                lease is None
+                or not client.camera_notification_current(target.generation, None)
+                or client.camera_privacy.view(lease.device).reason != "stale"
             ):
                 self.close(notification)
+                continue
+            # A missed inventory refresh expires media access, not the event.
+            basic = replace(target, preview_lease=None, has_preview=False, has_summary=False)
+            index = self.visible.index((notification, target))
+            self.visible[index] = (notification, basic)
+            if target.has_preview or target.has_summary:
+                try:
+                    notification.clear_hints()
+                    notification.clear_actions()
+                    title = "Doorbell ring" if target.kind == "ding" else "Camera activity"
+                    notification.update(title, "", "security-high")
+                    notification.show()
+                except Exception:
+                    self.close(notification)
 
 
 _camera_notifications = _CameraNotifications()
