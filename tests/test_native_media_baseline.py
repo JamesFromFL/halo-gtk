@@ -400,3 +400,34 @@ def test_native_live_audio_failure_preserves_video_and_can_reopen_output(monkeyp
         view._stop_audio_output()
         view._pipeline.set_state(Gst.State.NULL)
         view._detach_bus_watch()
+
+
+def test_stopped_stream_releases_video_objects_before_worker_references_disappear(monkeypatch):
+    from halo_gtk import live_stream
+
+    Adw.init()
+    Gst.init(None)
+    view = live_stream.LiveStreamView()
+    # Simulate a retained worker reference while GTK retires this generation.
+    retained = [view]
+    view.stop()
+    view.stop()
+    assert retained[0].get_first_child() is None
+    assert all(
+        value is None
+        for value in (
+            view._video_appsrc,
+            view._paintable,
+            view._pipeline,
+            view._bus,
+            view._video_picture,
+            view._status_label,
+        )
+    )
+    monkeypatch.setattr(live_stream.GLib, "idle_add", lambda *_: None)
+    try:
+        view.start_for_device(object())
+        assert view.get_first_child() is not None
+        assert view._video_picture.get_paintable() is view._paintable
+    finally:
+        view.stop()

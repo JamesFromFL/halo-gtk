@@ -220,7 +220,7 @@ async def test_retired_receiver_does_not_republish_converted_frame(monkeypatch):
     view = make_bare_view(resources)
     view._pipeline = view._bus = None
     view._bus_handlers = []
-    view._video_appsrc = Mock()
+    source = view._video_appsrc = Mock()
 
     def convert(**_kwargs):
         view.stop()
@@ -236,4 +236,5 @@ async def test_retired_receiver_does_not_republish_converted_frame(monkeypatch):
     await view._receive_frames(SimpleNamespace(recv=recv), resources)
     await asyncio.gather(*resources.client.tasks)
     assert view._last_frame_rgb is None and not resources.tasks
-    view._video_appsrc.emit.assert_not_called()
+    assert view._video_appsrc is None
+    source.emit.assert_not_called()

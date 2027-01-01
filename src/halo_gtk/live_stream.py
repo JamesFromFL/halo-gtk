@@ -263,7 +263,7 @@ class LiveStreamView(Gtk.Box):
     # ------------------------------------------------------------------
 
     def _build_ui(self) -> None:
-        overlay = Gtk.Overlay(hexpand=True, vexpand=True)
+        overlay = self._video_overlay = Gtk.Overlay(hexpand=True, vexpand=True)
         self.append(overlay)
 
         video = self._video_picture = Gtk.Picture(
@@ -288,18 +288,22 @@ class LiveStreamView(Gtk.Box):
 
     def start_for_device(self, device) -> None:
         """Begin WebRTC negotiation for *device*.  Safe to call from GTK thread."""
+        if self._closing and self._pipeline is None:
+            self._build_pipeline()
+            self._build_ui()
         self._closing = False
         self._stream_token += 1
         stream_token = self._stream_token
         previous = self._resources
         self._resources = None
         if previous is not None:
+            previous.talkback_requested = False
             self._stop_audio_output()
             self._schedule_cleanup(previous)
         self._device = device
         self._last_frame_rgb = None
 
-        # The pipeline may be in NULL state from a previous stop() call.
+        # Natural termination may have left the reusable pipeline in NULL.
         # Transition NULL → PLAYING so that incoming appsrc buffers are accepted.
         # Reset the video appsrc caps to format-only so width/height are
         # re-negotiated from the first decoded frame of the new stream.
@@ -390,10 +394,18 @@ class LiveStreamView(Gtk.Box):
             resources.talkback_requested = False
             self._schedule_cleanup(resources)
         self._release_output()
+        # Ring callbacks may retain this wrapper after GTK detaches it. Drop
+        # the native children and paintable on their owning GTK thread now.
+        if getattr(self, "_video_overlay", None) is not None:
+            self.remove(self._video_overlay)
+            self._video_overlay = self._video_picture = self._status_label = None
+        self._video_appsrc = self._paintable = self._bus = self._pipeline = None
         # Natural termination clears _resources before its async cleanup finishes.
-        if resources is not None:
-            return resources.closed
-        return getattr(self, "_transport_closed", None)
+        closed = (
+            resources.closed if resources is not None else getattr(self, "_transport_closed", None)
+        )
+        self._transport_closed = None
+        return closed
 
     def _release_output(self):
         self._device = None
@@ -677,7 +689,9 @@ class LiveStreamView(Gtk.Box):
             pc.addTransceiver("video", direction="recvonly")
             resources.mic_track = MicrophoneTrack(
                 capture_allowed=lambda: (
-                    self._privacy_current(resources, "talkback") and resources.talkback_requested
+                    resources.talkback_requested
+                    and not resources.cleanup_started
+                    and LiveStreamView._privacy_current(resources, "talkback")
                 )
             )
             pc.addTransceiver(resources.mic_track, direction="sendrecv")
@@ -878,7 +892,8 @@ class LiveStreamView(Gtk.Box):
             and self._is_current_stream_token(resources.token)
         )
 
-    def _privacy_current(self, resources, purpose="live") -> bool:
+    @staticmethod
+    def _privacy_current(resources, purpose="live") -> bool:
         lease = resources.privacy_lease
         return (
             lease is not None
@@ -892,8 +907,9 @@ class LiveStreamView(Gtk.Box):
             # GStreamer state changes are thread-safe. Flush queued audio and
             # video at revocation before GTK gets its next idle callback.
             self._last_frame_rgb = None
-            if self._pipeline is not None:
-                self._pipeline.set_state(Gst.State.NULL)
+            pipeline = self._pipeline
+            if pipeline is not None:
+                pipeline.set_state(Gst.State.NULL)
             resources.talkback_requested = False
             audio = getattr(self, "_audio_pipeline", None)
             if audio is not None:
@@ -1067,11 +1083,14 @@ class LiveStreamView(Gtk.Box):
                 else:
                     raw = rgb.tobytes()
 
+                source = self._video_appsrc
+                if source is None or not self._is_current_resources(resources):
+                    break
                 if video_dimensions != (w_caps, h):
                     caps = Gst.Caps.from_string(
                         f"video/x-raw,format=RGB,width={w_caps},height={h},framerate=0/1"
                     )
-                    self._video_appsrc.set_property("caps", caps)
+                    source.set_property("caps", caps)
                     video_dimensions = (w_caps, h)
                     if w_caps != w:
                         _log.debug("Video stream: %dx%d (padded to %dx%d)", w, h, w_caps, h)
@@ -1087,14 +1106,12 @@ class LiveStreamView(Gtk.Box):
                     buffer.set_flags(Gst.BufferFlags.DISCONT)
                 result = None
 
-                probe.submit(
-                    getattr(self, "_pipeline", None), self._video_appsrc, timestamp, received_at
-                )
+                probe.submit(getattr(self, "_pipeline", None), source, timestamp, received_at)
 
-                def push(buffer=buffer):
+                def push(buffer=buffer, source=source):
                     nonlocal result
                     if self._is_current_resources(resources):
-                        result = self._video_appsrc.emit("push-buffer", buffer)
+                        result = source.emit("push-buffer", buffer)
 
                 if not resources.privacy_lease.policy.apply(resources.privacy_lease, push):
                     break

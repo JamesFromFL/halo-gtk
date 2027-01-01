@@ -465,6 +465,7 @@ def test_worker_submission_failure_releases_unused_intercom_admission(monkeypatc
     policy.set_enabled(True)
     view = LiveStreamView.__new__(LiveStreamView)
     view._stream_token, view._resources, view._pipeline = 0, None, None
+    view._closing = False
     view._requested_volume = 0
     view._media_authority = policy
     view._paintable = None
