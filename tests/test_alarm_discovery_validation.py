@@ -244,3 +244,16 @@ async def test_unconfirmed_membership_suspends_and_recovers_on_next_read(discove
     records[0]["location_id"] = "home"
     assert await client._async_refresh_alarm_discovery()
     assert reconciled == [None, ("home",)]
+
+
+async def test_optional_names_failure_does_not_invalidate_hub_inventory(discovery):
+    client, records, calls, reconciled = discovery
+
+    async def request(url):
+        if url != DEVICES_ENDPOINT:
+            raise TimeoutError
+        return {"base_stations": [{"location_id": "home"}]}
+
+    client._alarm_gateway.request_json = request
+    assert await client._async_refresh_alarm_discovery()
+    assert reconciled == [("home",)]

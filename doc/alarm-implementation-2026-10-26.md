@@ -45,7 +45,9 @@ refresh receipt metadata without fabricating semantic changes. Partial initial
 sync gets bounded retries; healthy connections reconcile inventory every five
 minutes. Manual refresh has a five-second cooldown. Manual refresh/preflight also
 reconcile bounded Alarm-only device/location discovery without replacing the
-camera SDK's device objects. A failed/malformed read is not authoritative removal.
+camera SDK's device objects. Location names are optional. An incomplete hub read
+blocks new commands and revokes pending approvals while existing connections
+continue monitoring until a complete read confirms membership.
 
 Mode dialogs use service-issued approval tokens, valid for sixty seconds, and
 inventory evidence no older than thirty seconds at the send boundary. Linux

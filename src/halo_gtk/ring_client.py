@@ -1454,12 +1454,20 @@ class RingClient:
         self._alarm_discovery_at = None
         devices = None
         service.beams.update_owners(None)
+
+        async def optional_names():
+            try:
+                async with asyncio.timeout(_ALARM_LOCATION_DISCOVERY_TIMEOUT):
+                    return await gateway.request_json(LOCATIONS_ENDPOINT)
+            except Exception:
+                return None
+
         try:
             async with asyncio.timeout(12):
                 gateway = self._get_alarm_gateway()
                 async with asyncio.TaskGroup() as group:
                     device_task = group.create_task(gateway.request_json(DEVICES_ENDPOINT))
-                    location_task = group.create_task(gateway.request_json(LOCATIONS_ENDPOINT))
+                    location_task = group.create_task(optional_names())
                 devices, locations = device_task.result(), location_task.result()
                 seeds = validated_alarm_seeds(devices, locations)
         except Exception:
@@ -2789,6 +2797,8 @@ class RingClient:
                 # Revoke memory authority immediately, even when every disk worker
                 # is busy. Regrant needs a fresh cloud receipt and a new serial.
                 present = {location.location_id for location in snapshot.locations}
+                if snapshot.error_code == "discovery-unavailable":
+                    present.clear()
                 self._history_access_receipts = {
                     identity: received
                     for identity, received in self._history_access_receipts.items()

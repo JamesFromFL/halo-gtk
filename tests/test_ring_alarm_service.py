@@ -408,6 +408,11 @@ async def test_reconcile_adds_and_removes_locations_without_restarting_healthy_s
         )
     )
 
+    await service.reconcile(None)
+    retained = service.snapshot.find_location("first")
+    assert retained and not retained.can_set_mode
+    assert not transports["first"].closed
+    assert service.snapshot.error_code == "discovery-unavailable"
     await service.reconcile((_owned_seed("first"), _owned_seed("second")))
     await _wait_until(
         lambda: (

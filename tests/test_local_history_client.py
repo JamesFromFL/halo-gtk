@@ -648,7 +648,8 @@ async def test_partial_and_malformed_routine_discovery_suspend_history_until_res
             payload["base_stations"] = malformed
             await refresh()
             assert service.snapshot.error_code == "discovery-unavailable"
-            assert service.snapshot.locations == ()
+            assert {loc.location_id for loc in service.snapshot.locations} == {"home", "work"}
+            assert not any(loc.can_set_mode for loc in service.snapshot.locations)
             for location in ("home", "work"):
                 with pytest.raises(LocalHistoryError):
                     active.saved_alarm_history(location)

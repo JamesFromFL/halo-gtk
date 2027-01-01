@@ -303,7 +303,12 @@ class RingAlarmService:
         if self._closed:
             return
         self._discovery_incomplete = locations is None
-        updated = _index_seeds(locations or ())
+        if locations is None:
+            # A failed inventory read revokes approval, not a live connection.
+            self._approvals.clear()
+            self._publish()
+            return
+        updated = _index_seeds(locations)
         retired = []
         removed = set(self._seeds) - set(updated)
         for location_id in removed:
@@ -1410,6 +1415,8 @@ class RingAlarmService:
         reason: str | None = None
         if self._closed:
             reason = "service-stopped"
+        elif self._discovery_incomplete:
+            reason = "discovery-unavailable"
         elif runtime is None or not runtime.transport.connected:
             reason = "connection-unavailable"
         elif len(panels) > 1:
