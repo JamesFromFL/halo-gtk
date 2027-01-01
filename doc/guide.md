@@ -344,6 +344,9 @@ arrive late. Check **Activity** for gaps. The checks stop automatically when
 instant alerts reconnect. If both routes fail, Halo shows an offline warning.
 **Settings → Account** lists camera alerts and Ring Alarm separately.
 
+Select **Refresh Activity** or press **F5** in Activity for the latest events
+with the current filters. A failed initial load offers **Retry**.
+
 When one camera's history is unavailable, Activity keeps the other cameras'
 events. Select **Retry Cameras** to fetch the missing camera
 from its last successful position. A recording playback error also offers

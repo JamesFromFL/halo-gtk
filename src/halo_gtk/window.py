@@ -57,7 +57,7 @@ class RingWindow(Adw.ApplicationWindow):
         self._resume_after_hide = True
         self.connect("close-request", self._on_close_request)
         self.connect("map", self._on_map)
-        for name in (*DESTINATIONS, "back", "search"):
+        for name in (*DESTINATIONS, "back", "search", "refresh-activity"):
             action = Gio.SimpleAction.new(name, None)
             action.connect("activate", self._navigate, name)
             self.add_action(action)
@@ -377,6 +377,9 @@ class RingWindow(Adw.ApplicationWindow):
     def _navigate(self, _action, _parameter, name):
         if name == "back":
             self._on_back_clicked()
+        elif name == "refresh-activity":
+            if self._active_page_name == "history":
+                self._history_page.refresh_activity()
         elif name == "search":
             if self._active_page_name != "devices":
                 self._show_page("devices")

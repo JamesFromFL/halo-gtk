@@ -12,6 +12,7 @@ DESTINATIONS = {
 
 ACCELERATORS = {
     **{f"win.{page}": f"<alt>{i}" for i, page in enumerate(DESTINATIONS, 1)},
+    "win.refresh-activity": "F5",
     "win.back": "<alt>Left",
     "win.search": "<primary>f",
     "app.settings": "<primary>comma",

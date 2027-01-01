@@ -452,6 +452,11 @@ class HistoryPage(Gtk.Box):
         )
         self._filter_panel_button.connect("clicked", self._show_filter_panel)
         controls_row.append(self._filter_panel_button)
+        refresh = Gtk.Button(
+            icon_name="view-refresh-symbolic", tooltip_text="Refresh Activity (F5)"
+        )
+        refresh.connect("clicked", self.refresh_activity)
+        controls_row.append(refresh)
 
         # Event list.
         scroll = Gtk.ScrolledWindow(
@@ -481,6 +486,9 @@ class HistoryPage(Gtk.Box):
             title="No events",
             description="No recorded events found.",
         )
+        self._retry_button = Gtk.Button(label="Retry", visible=False, halign=Gtk.Align.CENTER)
+        self._retry_button.connect("clicked", self.refresh_activity)
+        self._list_placeholder.set_child(self._retry_button)
         self._list_stack.add_named(self._list_placeholder, "empty")
         self._list_stack.set_visible_child_name("empty")
         self._paging_actions = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
@@ -766,6 +774,10 @@ class HistoryPage(Gtk.Box):
             view.deactivate(clear=True)
         self._player.deactivate()
         self._nav_split.set_show_content(False)
+
+    def refresh_activity(self, *_args) -> None:
+        selected = self._selected_history_device_ids()
+        self.refresh(filter_device_id=next(iter(selected)) if selected else None)
 
     def refresh(
         self,
@@ -1215,6 +1227,7 @@ class HistoryPage(Gtk.Box):
             return GLib.SOURCE_REMOVE
         self._history_loading = False
         self._pending_event_id = None
+        self._retry_button.set_visible(True)
         self._list_placeholder.set_title("Failed to load events")
         self._list_placeholder.set_description(message)
         return GLib.SOURCE_REMOVE
@@ -1801,6 +1814,7 @@ class HistoryPage(Gtk.Box):
     # ------------------------------------------------------------------
 
     def _clear_event_list(self) -> None:
+        self._retry_button.set_visible(False)
         self._timeline.update([])
         self._paging_actions.remove_all()
         self._list_stack.set_visible_child_name("empty")

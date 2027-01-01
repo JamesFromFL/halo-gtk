@@ -18,3 +18,42 @@ def test_wall_and_activity_follow_desktop_clock(monkeypatch, format_name, expect
 def test_keyboard_map_has_distinct_actions_for_all_views():
     assert len(set(ACCELERATORS.values())) == len(ACCELERATORS)
     assert all(f"win.{page}" in ACCELERATORS for page in DESTINATIONS)
+
+
+def test_f5_refreshes_activity_only_and_keeps_camera():
+    from halo_gtk.history_page import HistoryPage
+    from halo_gtk.window import RingWindow
+
+    assert ACCELERATORS["win.refresh-activity"] == "F5"
+    requests = []
+    page = SimpleNamespace(
+        _selected_history_device_ids=lambda: {12}, refresh=lambda **kwargs: requests.append(kwargs)
+    )
+    page.refresh_activity = lambda: HistoryPage.refresh_activity(page)
+    window = SimpleNamespace(_active_page_name="history", _history_page=page)
+    RingWindow._navigate(window, None, None, "refresh-activity")
+    assert requests == [{"filter_device_id": 12}]
+    window._active_page_name = "alarm"
+    RingWindow._navigate(window, None, None, "refresh-activity")
+    assert len(requests) == 1
+
+
+def test_retry_only_shown_for_active_history_failure():
+    from unittest.mock import Mock
+
+    from halo_gtk.history_page import HistoryPage
+
+    page = SimpleNamespace(
+        _history_request_generation=3,
+        _retry_button=Mock(),
+        _list_placeholder=Mock(),
+        _list_stack=Mock(),
+        _timeline=Mock(),
+        _paging_actions=Mock(),
+    )
+    HistoryPage._show_fetch_error(page, "old", 2)
+    page._retry_button.set_visible.assert_not_called()
+    HistoryPage._show_fetch_error(page, "offline", 3)
+    page._retry_button.set_visible.assert_called_once_with(True)
+    HistoryPage._clear_event_list(page)
+    page._retry_button.set_visible.assert_called_with(False)
