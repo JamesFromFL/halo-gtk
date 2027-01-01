@@ -804,3 +804,56 @@ async def test_unrelated_refresh_leaves_other_homes_backoff_alone():
     finally:
         stop.set()
         await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other_online", [False, True])
+async def test_unexpected_alarm_address_survives_retry_and_clears_on_open(other_online):
+    reconnecting = asyncio.Event()
+    allow_open = asyncio.Event()
+
+    class RefusedOnce(_StreamingTransport):
+        async def connect_once(self, **kwargs):
+            if not self.calls:
+                self.calls += 1
+                raise AlarmTransportError("invalid-ticket-host")
+            reconnecting.set()
+            await allow_open.wait()
+            await super().connect_once(**kwargs)
+
+    assets = (AlarmTicketAsset("hub", "base_station_v1", "online"),)
+    messages = (DeviceInfoDocList("hub", (_panel(),)),)
+    transports = {"first": RefusedOnce(assets, messages)}
+    if other_online:
+        transports["other"] = _StreamingTransport(assets, messages)
+    snapshots = []
+    service = RingAlarmService(
+        _Gateway(),
+        tuple(_owned_seed(key) for key in transports),
+        snapshots.append,
+        transport_factory=lambda _request, seed: transports[seed.location_id],
+        jitter=lambda _: 0,
+        poll_interval=0.001,
+    )
+    stop = asyncio.Event()
+    task = asyncio.create_task(service.run(stop))
+    try:
+        await asyncio.wait_for(reconnecting.wait(), 2)
+        if other_online:
+            await _wait_until(lambda: service.snapshot.find_location("other").panel_current)
+            assert service.snapshot.status is AlarmServiceStatus.DEGRADED
+        else:
+            assert service.snapshot.status is AlarmServiceStatus.RECONNECTING
+            assert any(
+                item.status is AlarmServiceStatus.OFFLINE
+                and item.error_code == "invalid-ticket-host"
+                for item in snapshots
+            )
+        assert service.snapshot.error_code == "invalid-ticket-host"
+        assert not service.snapshot.find_location("first").can_set_mode
+        allow_open.set()
+        await _wait_until(lambda: service.snapshot.status is AlarmServiceStatus.ONLINE)
+        assert service.snapshot.error_code is None
+    finally:
+        stop.set()
+        await task

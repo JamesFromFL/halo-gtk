@@ -15,6 +15,9 @@ from ring-mqtt 5.9.3 at `d28fdbd56a850d57cce2fdf43a438033e78f1e6b`.
 
 Socket tickets are accepted only for subdomains of `ring.com` and
 `rings.solutions`, without redirects. A different endpoint requires review.
+On refusal, Security shows “Ring returned an unexpected Alarm address”
+during retries. The warning logs only the hostname when it can be shown
+safely. Malformed addresses and ticket values are omitted.
 The ticket route uses `https://prd-api-us.prd.rings.solutions/api/v1/clap/tickets`.
 The returned WSS host receives the ticket on the exact `/ws` path. Its separate
 session has no cookies, OAuth headers or environment proxy credentials. There is

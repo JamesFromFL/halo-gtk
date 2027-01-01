@@ -927,3 +927,33 @@ def test_snapshot_generation_change_retires_open_mode_approval():
     )
     AlarmPage._accept_snapshot(page, latest)
     assert not approvals
+
+
+@pytest.mark.parametrize("has_locations", [True, False])
+def test_unexpected_alarm_address_is_visible_and_recovery_clears_it(has_locations):
+    from unittest.mock import Mock
+
+    page = Mock(spec=AlarmPage)
+    page._selected_location_id = None
+    page._service_banner = Mock()
+    page._page_stack = Mock()
+    page._selected_location.return_value = None
+    page._empty_state_copy = AlarmPage._empty_state_copy.__get__(page)
+    page._update_service_banner = AlarmPage._update_service_banner.__get__(page)
+    snapshot = AlarmAccountSnapshot(
+        status=AlarmServiceStatus.OFFLINE,
+        locations=(_location(),) if has_locations else (),
+        error_code="invalid-ticket-host",
+    )
+    AlarmPage._render_snapshot(page, snapshot)
+    if has_locations:
+        page._service_banner.set_revealed.assert_called_with(True)
+        page._service_banner.set_title.assert_called_with(
+            "Ring returned an unexpected Alarm address"
+        )
+    else:
+        assert (
+            page._set_status_page.call_args.args[0] == "Ring returned an unexpected Alarm address"
+        )
+    AlarmPage._render_snapshot(page, _snapshot(_location()))
+    page._service_banner.set_revealed.assert_called_with(False)

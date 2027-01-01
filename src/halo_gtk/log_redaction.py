@@ -12,19 +12,18 @@ _SENSITIVE_KEY = (
     r"(?:authorization|access[_-]?token|refresh[_-]?token|oauth[_-]?token|"
     r"id[_-]?token|session[_-]?token|token|password|passwd|client[_-]?secret|"
     r"api[_-]?key|authcode|ticket|hardware[_-]?id|email|security[_-]?token|"
-    r"private[_-]?key|public[_-]?key|p256dh|auth|auth[_-]?secret|"
+    r"private(?:[_-]?key)?|public(?:[_-]?key)?|secret|p256dh|auth|auth[_-]?secret|"
     r"registration[_-]?token|push[_-]?token|android[_-]?id|fcm[_-]?token)"
 )
-_AUTHORIZATION_RE = re.compile(
-    rf"(?i)(\b{_SENSITIVE_KEY}\b\s*[:=]\s*)"
-    r"(?:bearer|basic|digest)?\s*[^\s,;}\]]+"
-)
-_QUOTED_VALUE_RE = re.compile(
+# A mapping can have quoted keys with either quoted strings or bare numbers.
+# Consume escaped quotes inside a value and preserve the key's quote style.
+_SENSITIVE_VALUE_RE = re.compile(
     rf"""(?ix)
-    (\b{_SENSITIVE_KEY}\b["']?\s*[:=]\s*)
-    (["'])
-    .*?
-    \2
+    (?P<prefix>\b{_SENSITIVE_KEY}\b(?P<key_quote>["']?)\s*[:=]\s*)
+    (?:
+        (?P<quote>["']) (?:\\.|(?!(?P=quote))[^\\])* (?P=quote)
+        | (?:(?:bearer|basic|digest)\s*)? [^\s,;}}\]]+
+    )
     """
 )
 _EMAIL_RE = re.compile(r"[^\s@<>\"',;:=]+@[^\s@<>\"',;:=]+")
@@ -36,8 +35,7 @@ def redact_text(value: object) -> str:
     """Return diagnostic text with common secret representations removed."""
     text = str(value)
     text = _URL_RE.sub(_redact_url_match, text)
-    text = _QUOTED_VALUE_RE.sub(r"\1\2<redacted>\2", text)
-    text = _AUTHORIZATION_RE.sub(r"\1<redacted>", text)
+    text = _SENSITIVE_VALUE_RE.sub(r"\g<prefix>\g<key_quote><redacted>\g<key_quote>", text)
     text = _BEARER_RE.sub("Bearer <redacted>", text)
     text = _EMAIL_RE.sub("<redacted>", text)
     return _JWT_RE.sub("<redacted>", text)

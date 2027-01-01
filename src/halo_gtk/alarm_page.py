@@ -34,6 +34,8 @@ from halo_gtk.alarm.policy import phase_allows_target  # noqa: E402
 from halo_gtk.overview_state import last_alarm_title, signal_label  # noqa: E402
 from halo_gtk.ring_client import get_client  # noqa: E402
 
+_UNEXPECTED_ADDRESS = "Ring returned an unexpected Alarm address"
+
 _WORKING_STATUSES = frozenset(
     {
         AlarmServiceStatus.DISCOVERING,
@@ -822,7 +824,10 @@ class AlarmPage(Gtk.Box):
                 self._invalidate_command_state()
                 self._selected_location_id = None
             title, description = self._empty_state_copy(snapshot.status)
-            if snapshot.error_code == "discovery-unavailable":
+            if snapshot.error_code == "invalid-ticket-host":
+                title = _UNEXPECTED_ADDRESS
+                description = "Halo refused the connection and will retry automatically."
+            elif snapshot.error_code == "discovery-unavailable":
                 title = "Alarm monitoring interrupted"
                 description = (
                     "Halo could not verify your locations. Alerts and controls are unavailable "
@@ -837,7 +842,7 @@ class AlarmPage(Gtk.Box):
             return
 
         self._page_stack.set_visible_child_name("content")
-        self._update_service_banner(snapshot.status)
+        self._update_service_banner(snapshot)
         self._rebuild_location_selector(snapshot.locations)
         location = self._selected_location()
         if location is not None:
@@ -902,7 +907,7 @@ class AlarmPage(Gtk.Box):
             self._status_page.set_child(None)
         self._page_stack.set_visible_child_name("status")
 
-    def _update_service_banner(self, status: AlarmServiceStatus) -> None:
+    def _update_service_banner(self, snapshot: AlarmAccountSnapshot) -> None:
         titles = {
             AlarmServiceStatus.DEGRADED: "Some Ring Alarm data is unavailable",
             AlarmServiceStatus.RECONNECTING: "Reconnecting to Ring Alarm",
@@ -914,7 +919,11 @@ class AlarmPage(Gtk.Box):
             AlarmServiceStatus.DISCOVERING: "Looking for Ring Alarm locations",
             AlarmServiceStatus.STOPPED: "The Ring Alarm service is stopped",
         }
-        title = titles.get(status)
+        title = (
+            _UNEXPECTED_ADDRESS
+            if snapshot.error_code == "invalid-ticket-host"
+            else titles.get(snapshot.status)
+        )
         self._service_banner.set_revealed(title is not None)
         if title is not None:
             self._service_banner.set_title(title)

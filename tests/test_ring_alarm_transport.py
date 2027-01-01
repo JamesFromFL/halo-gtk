@@ -567,3 +567,37 @@ async def test_alarm_websocket_disallows_redirects():
         assert session.trace_configs
         with pytest.raises(AlarmTransportError):
             await session.trace_configs[0].on_request_redirect.send(session, None, None)
+
+
+@pytest.mark.parametrize(
+    "host,reported",
+    [
+        ("Socket.Example.test:9443", "socket.example.test"),
+        ("request-code.example.test", None),
+        ("name:password@outside.test", None),
+        ("outside.test/path?authcode=request-code", None),
+        ("outside.test\nextra", None),
+        ("bad..example.test", None),
+        (None, None),
+    ],
+)
+def test_refused_address_logs_only_a_safe_hostname(caplog, host, reported):
+    from halo_gtk.alarm.transport import _parse_ticket
+
+    with pytest.raises(AlarmTransportError, match="invalid-ticket-host"):
+        _parse_ticket(_ticket(host=host, token="request-code"))
+    warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+    assert len(warnings) == 1
+    expected = "Ring returned an unexpected Alarm address"
+    if reported:
+        expected += f" ({reported})"
+    assert warnings[0].getMessage() == expected
+    assert "request-code" not in str(warnings[0].args)
+
+
+@pytest.mark.parametrize("host", ["alarm.ring.com", "fixture.prd.rings.solutions:443"])
+def test_accepted_ticket_address_is_not_logged(host, caplog):
+    from halo_gtk.alarm.transport import _parse_ticket
+
+    assert _parse_ticket(_ticket(host=host)).assets
+    assert not caplog.records

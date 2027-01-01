@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import logging
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractContextManager
@@ -35,6 +36,7 @@ from halo_gtk.alarm.provider import (
 )
 from halo_gtk.alarm.rest import TICKET_ENDPOINT
 
+_log = logging.getLogger(__name__)
 _TICKET_ENDPOINT = TICKET_ENDPOINT
 _MAX_TICKET_LENGTH = 16_384
 _MAX_HOST_LENGTH = 512
@@ -427,8 +429,8 @@ class RingAlarmTransport:
 def _parse_ticket(payload: object) -> _Ticket:
     if not isinstance(payload, Mapping):
         raise AlarmTransportError("invalid-ticket-response")
-    host = _bounded_text(payload.get("host"), "invalid-ticket-host", _MAX_HOST_LENGTH)
     ticket = _bounded_text(payload.get("ticket"), "invalid-ticket-token", _MAX_TICKET_LENGTH)
+    url = _build_wss_url(payload.get("host"), ticket)
     assets_value = payload.get("assets")
     if not isinstance(assets_value, list | tuple) or len(assets_value) > _MAX_ASSETS:
         raise AlarmTransportError("invalid-ticket-assets")
@@ -467,21 +469,29 @@ def _parse_ticket(payload: object) -> _Ticket:
         )
     if not assets:
         raise AlarmTransportError("no-supported-assets")
-    return _Ticket(url=_build_wss_url(host, ticket), assets=tuple(assets))
+    return _Ticket(url=url, assets=tuple(assets))
 
 
-def _build_wss_url(host: str, ticket: str) -> str:
-    if not _HOST_RE.fullmatch(host) or len(host) > _MAX_HOST_LENGTH:
-        raise AlarmTransportError("invalid-ticket-host")
+def _unexpected_address(hostname: str | None = None) -> AlarmTransportError:
+    if hostname is None:
+        _log.warning("Ring returned an unexpected Alarm address")
+    else:
+        _log.warning("Ring returned an unexpected Alarm address (%s)", hostname)
+    return AlarmTransportError("invalid-ticket-host")
+
+
+def _build_wss_url(host: object, ticket: str) -> str:
+    if not isinstance(host, str) or len(host) > _MAX_HOST_LENGTH or not _HOST_RE.fullmatch(host):
+        raise _unexpected_address()
     parsed = urlsplit(f"wss://{host}")
     try:
         port = parsed.port
     except ValueError:
-        raise AlarmTransportError("invalid-ticket-host") from None
+        raise _unexpected_address() from None
+    hostname = parsed.hostname
     if (
         parsed.scheme != "wss"
-        or parsed.hostname is None
-        or not parsed.hostname.endswith((".ring.com", ".rings.solutions"))
+        or hostname is None
         or parsed.username is not None
         or parsed.password is not None
         or parsed.path
@@ -489,10 +499,19 @@ def _build_wss_url(host: str, ticket: str) -> str:
         or parsed.fragment
         or (port is not None and not 1 <= port <= 65535)
     ):
-        raise AlarmTransportError("invalid-ticket-host")
-    labels = parsed.hostname.split(".")
+        raise _unexpected_address()
+    labels = hostname.split(".")
     if any(not label or label.startswith("-") or label.endswith("-") for label in labels):
-        raise AlarmTransportError("invalid-ticket-host")
+        raise _unexpected_address()
+    if not hostname.endswith((".ring.com", ".rings.solutions")):
+        # Only report a bare DNS name, never a raw ticket field or signed URL.
+        if (
+            len(hostname) > 253
+            or any(len(label) > 63 for label in labels)
+            or ticket.lower() in hostname
+        ):
+            raise _unexpected_address()
+        raise _unexpected_address(hostname)
     query = urlencode({"authcode": ticket, "ack": "false"})
     return urlunsplit(("wss", parsed.netloc, "/ws", query, ""))
 

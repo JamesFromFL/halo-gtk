@@ -1,5 +1,6 @@
 """Tests for logging-time secret redaction."""
 
+import json
 import logging
 
 from halo_gtk.log_redaction import RedactingFormatter, redact_text
@@ -62,6 +63,40 @@ def test_redaction_hides_email_hardware_and_push_credentials():
     )
     assert "sensitive" not in result
     assert "user@" not in result
+
+
+def test_push_key_bundle_and_numeric_registration_are_redacted():
+    keys = {"public": "key-one", "private": "key-two", "secret": "key-three"}
+    registration = {"token": "key-four", "android_id": 123456789, "security_token": 987654321}
+    credentials = {"keys": keys, "gcm": registration, "attempt": 3}
+    expected = {
+        "keys": dict.fromkeys(keys, "<redacted>"),
+        "gcm": dict.fromkeys(registration, "<redacted>"),
+        "attempt": 3,
+    }
+    assert redact_text(credentials) == str(expected)
+    assert json.loads(redact_text(json.dumps(credentials))) == expected
+
+
+def test_dotted_push_fields_hide_bare_values_without_hiding_other_fields():
+    assert redact_text("keys.public=opaque gcm.android_id=123 status=404") == (
+        "keys.public=<redacted> gcm.android_id=<redacted> status=404"
+    )
+
+
+def test_rendered_push_fields_keep_unrelated_diagnostics():
+    record = logging.LogRecord(
+        "halo_gtk.test",
+        logging.DEBUG,
+        __file__,
+        1,
+        "push %s status=403",
+        (json.dumps({"secret": 'part"tail', "keys": {"private": "sensitive"}}),),
+        None,
+    )
+    assert RedactingFormatter("%(message)s").format(record) == (
+        'push {"secret": "<redacted>", "keys": {"private": "<redacted>"}} status=403'
+    )
 
 
 def test_log_rotation_keeps_the_directory_and_files_private(tmp_path):

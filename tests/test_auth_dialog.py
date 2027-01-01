@@ -2,7 +2,11 @@
 
 from types import SimpleNamespace
 
+import pytest
+from ring_doorbell import AuthenticationError, RingError, RingTimeout
+
 from halo_gtk.auth_dialog import AuthDialog
+from halo_gtk.secret_store import SecretStoreError
 
 
 def test_loading_guard_rejects_programmatic_enter_key_resubmission():
@@ -35,8 +39,6 @@ def test_loading_disables_and_reenables_the_verification_code_entry():
 
 
 def test_dismissing_during_auth_cannot_publish_or_save_credentials(monkeypatch):
-    import pytest
-
     from halo_gtk import ring_client as rc
 
     previous = object()
@@ -104,11 +106,22 @@ def test_sign_in_refreshes_main_and_settings(monkeypatch):
     assert calls == ["main", "settings"]
 
 
-def test_sign_in_never_shows_raw_provider_errors(monkeypatch):
+@pytest.mark.parametrize(
+    ("error", "advice"),
+    [
+        (RuntimeError("Private diagnostic"), "Ring did not respond as expected"),
+        (RingTimeout("Private diagnostic"), "Ring did not respond as expected"),
+        (RingError("Private status code 500"), "Ring did not respond as expected"),
+        (SecretStoreError("Private diagnostic"), "Unlock your keyring"),
+        (AuthenticationError("Private diagnostic"), "Check your Ring email"),
+        (RingError("Cannot connect to host Private"), "Check your network connection"),
+    ],
+)
+def test_sign_in_never_shows_raw_provider_errors(monkeypatch, error, advice):
     from halo_gtk import auth_dialog, ring_client
 
     def fail(*args, **kwargs):
-        raise RuntimeError("Private diagnostic")
+        raise error
 
     monkeypatch.setattr(ring_client, "init_client", fail)
     monkeypatch.setattr(auth_dialog.GLib, "idle_add", lambda fn, *args: fn(*args))
@@ -116,3 +129,5 @@ def test_sign_in_never_shows_raw_provider_errors(monkeypatch):
     dialog = SimpleNamespace(_attempt=None, _dismissed=False, _show_error=shown.append)
     AuthDialog._authenticate(dialog, "fixture", "fixture", None)
     assert shown and "Private" not in shown[0]
+    assert advice in shown[0]
+    assert ("keyring" in shown[0]) is isinstance(error, SecretStoreError)

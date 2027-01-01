@@ -11,6 +11,7 @@ import contextlib
 import inspect
 import json as json_module
 import math
+import re
 import ssl
 from collections import deque
 from collections.abc import Callable, Mapping
@@ -495,6 +496,64 @@ def _retry_after(value):
     return min(300.0, max(0.0, result)) if math.isfinite(result) else None
 
 
+_INVALID_TEXT = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+_MACHINE_SUFFIX = re.compile(
+    r"(?:^|_)(?:id|ids|zid|zids|uuid|uuids|uid|uids|guid|guids|identifier|identifiers|serial|mac|"
+    r"key|keys|token|tokens|ticket|secret|password|host|hostname|url|urls|uri|href|cursor|"
+    r"kind|type|status|mode|state|code|timestamp|enabled|disabled)$"
+)
+_MACHINE_FIELDS = {
+    "public",
+    "private",
+    "auth",
+    "authcode",
+    "authorization",
+    "p256dh",
+    "serial_number",
+    "connection",
+    "on_battery",
+    "owned",
+    "msg",
+    "datatype",
+    "event_occurred_ts_ms",
+    "volume",
+    "seconds_left",
+    "firmware_version",
+    "firmware",
+    "latest_signal_category",
+    "latest_signal_strength",
+    "deactivated_at",
+    "stolen",
+    "battery_life",
+    "ring_to_open",
+    "deleted_at",
+    "lights_on",
+    "next",
+    "next_page",
+    "has_more",
+    "has_next_page",
+    "truncated",
+    "is_truncated",
+    "partial",
+    "incomplete",
+    "complete",
+    "is_complete",
+    "total",
+    "total_count",
+    "total_entries",
+    "total_results",
+    "count",
+    "offset",
+    "page",
+}
+
+
+def _machine_field(key):
+    # Ring mixes camelCase and snake_case, including ID and Id suffixes.
+    name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).replace("-", "_").lower()
+    return name in _MACHINE_FIELDS or _MACHINE_SUFFIX.search(name) is not None
+
+
 def _decode_json(data, max_depth, max_nodes, *, display_text=True):
     try:
         text = data.decode("utf-8")
@@ -520,21 +579,8 @@ def _decode_json(data, max_depth, max_nodes, *, display_text=True):
         def pairs(items):
             result = {}
             for key, value in items:
-                if key in result:
+                if key in result or _INVALID_TEXT.search(key):
                     raise ValueError
-                # Repair display text only. Never alter an identifier, field name,
-                # authenticated request body or other machine-readable value.
-                if (
-                    display_text
-                    and key in {"name", "description", "roomName", "room_name", "location_name"}
-                    and isinstance(value, str)
-                ):
-                    value = "".join(
-                        "�"
-                        if ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF
-                        else char
-                        for char in value
-                    )
                 result[key] = value
             return result
 
@@ -553,23 +599,27 @@ def _decode_json(data, max_depth, max_nodes, *, display_text=True):
             parse_float=number,
             parse_constant=invalid_constant,
         )
-        pending = [result]
         nodes = 0
-        while pending:
-            value = pending.pop()
-            nodes += 1
+
+        def normalize(value, field=""):
+            nonlocal nodes
+            # Depth is already bounded. Count object keys as nodes as before.
+            nodes += 1 + (len(value) if isinstance(value, dict) else 0)
             if nodes > max_nodes:
                 raise ValueError
             if isinstance(value, dict):
-                pending.extend(value)
-                pending.extend(value.values())
+                for key, child in value.items():
+                    value[key] = normalize(child, key)
             elif isinstance(value, list):
-                pending.extend(value)
-            elif isinstance(value, str) and any(
-                ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF
-                for char in value
-            ):
-                raise ValueError
-        return result
+                # Lists of IDs must stay just as strict as a scalar ID.
+                for index, child in enumerate(value):
+                    value[index] = normalize(child, field)
+            elif isinstance(value, str) and _INVALID_TEXT.search(value):
+                if not display_text or _machine_field(field):
+                    raise ValueError
+                return _INVALID_TEXT.sub("�", value)
+            return value
+
+        return normalize(result)
     except (UnicodeError, ValueError, RecursionError):
         raise RingJsonError("invalid-response") from None

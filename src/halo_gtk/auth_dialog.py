@@ -161,9 +161,15 @@ class AuthDialog(Adw.Dialog):
             from ring_doorbell import AuthenticationError, Requires2FAError
 
             from halo_gtk.ring_client import is_ring_session_rejected
+            from halo_gtk.secret_store import SecretStoreError
 
             if isinstance(exc, Requires2FAError):
                 GLib.idle_add(self._show_otp_prompt)
+            elif isinstance(exc, SecretStoreError):
+                GLib.idle_add(
+                    self._show_error,
+                    "Could not sign in to Ring. Unlock your keyring and try again.",
+                )
             elif is_ring_session_rejected(exc):
                 GLib.idle_add(
                     self._show_error,
@@ -180,8 +186,7 @@ class AuthDialog(Adw.Dialog):
                 )
             else:
                 GLib.idle_add(
-                    self._show_error,
-                    "Could not sign in to Ring. Unlock your keyring and try again.",
+                    self._show_error, "Ring did not respond as expected. Please try again."
                 )
 
     def _on_auth_success(self) -> bool:

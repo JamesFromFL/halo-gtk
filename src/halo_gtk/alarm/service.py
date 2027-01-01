@@ -72,6 +72,7 @@ class _LocationRuntime:
     seed: AlarmLocationSeed
     transport: RingAlarmTransport
     phase: str = "connecting"
+    address_refused: bool = False
     epoch: int = 0
     backoff: float = 1.0
     refresh_revision: int = 0
@@ -845,6 +846,7 @@ class RingAlarmService:
                 runtime.stable_task = None
             runtime.connected_at = None
             attempts += 1
+            runtime.address_refused = error.code == "invalid-ticket-host"
             runtime.phase = (
                 "authentication-required" if error.code == "authentication-required" else "offline"
             )
@@ -898,6 +900,7 @@ class RingAlarmService:
             self._store.record_ticket_power(
                 runtime.seed.location_id, asset.asset_id, runtime.epoch, asset.on_battery
             )
+        runtime.address_refused = False
         runtime.phase = "syncing"
         runtime.connected_at = asyncio.get_running_loop().time()
         if runtime.sync_task is not None:
@@ -1561,6 +1564,8 @@ class RingAlarmService:
             return "discovery-unavailable"
         if any(runtime.phase == "authentication-required" for runtime in self._runtimes.values()):
             return "authentication-required"
+        if any(runtime.address_refused for runtime in self._runtimes.values()):
+            return "invalid-ticket-host"
         return None
 
     def _should_stop(self) -> bool:

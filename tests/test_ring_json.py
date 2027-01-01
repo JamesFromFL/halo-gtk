@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 
 import aiohttp
@@ -467,8 +468,6 @@ async def test_write_guard_preserves_session_middleware_and_blocks_its_replay():
 
 
 def test_large_inventory_repairs_display_names_without_relaxing_identifiers():
-    import json
-
     payload = {
         "devices": [
             {"id": n, "name": "Door\nBell", "description": "Lamp\ud800"} for n in range(8000)
@@ -480,6 +479,84 @@ def test_large_inventory_repairs_display_names_without_relaxing_identifiers():
         ring_json._decode_json(json.dumps({"id": "bad\nvalue"}).encode(), 32, 100)
     with pytest.raises(RingJsonError):
         ring_json._decode_json(json.dumps(payload).encode(), 32, 50000)
+
+
+def test_response_repairs_text_in_nested_objects_and_arrays_without_a_field_allowlist():
+    payload = {
+        "devices": [
+            {
+                "wifi_name": "Net\tone",
+                "address1": "Street\nUnit",
+                "initiatingEntityName": "User\x07",
+                "lastName": "A\0B",
+                "text": "A\nB",
+                "value": ["A\x7fB", ["C\ud800D"], {"futureLabel": "É\x85東"}],
+            }
+        ]
+    }
+    assert ring_json._decode_json(json.dumps(payload).encode(), 32, 100)["devices"] == [
+        {
+            "wifi_name": "Net�one",
+            "address1": "Street�Unit",
+            "initiatingEntityName": "User�",
+            "lastName": "A�B",
+            "text": "A�B",
+            "value": ["A�B", ["C�D"], {"futureLabel": "É�東"}],
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "id",
+        "location_id",
+        "locationId",
+        "deviceGroupID",
+        "authcode",
+        "private",
+        "assetUUID",
+        "zid",
+        "initiatingEntityId",
+        "kind",
+        "host",
+        "ticket",
+        "status",
+        "connection",
+        "type",
+        "impulseType",
+        "msg",
+        "datatype",
+        "eventOccurredTsMs",
+        "deactivated_at",
+        "code",
+        "nextPageToken",
+        "stream_url",
+        "device_id",
+        "serial_number",
+        "lights_on",
+        "motion_detection_enabled",
+        "live_view_disabled",
+    ],
+)
+def test_machine_strings_cannot_be_repaired(key):
+    payload = {"devices": [{"text": "fix\nme", key: "bad\nfield"}]}
+    with pytest.raises(RingJsonError, match="invalid-response"):
+        ring_json._decode_json(json.dumps(payload).encode(), 32, 100)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [{"label\n": "text"}, {"asset_ids": ["ok", ["bad\ud800id"]]}, {"deviceIds": ["bad\nid"]}],
+)
+def test_json_keys_and_identifier_lists_remain_strict(payload):
+    with pytest.raises(RingJsonError, match="invalid-response"):
+        ring_json._decode_json(json.dumps(payload).encode(), 32, 100)
+
+
+def test_display_repair_is_disabled_for_outgoing_requests():
+    with pytest.raises(RingJsonError, match="invalid-response"):
+        ring_json._decode_json(b'{"labels":["bad\\ntext"]}', 32, 100, display_text=False)
 
 
 async def test_write_rejection_renews_before_next_explicit_attempt_without_replay():
