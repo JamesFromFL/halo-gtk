@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -202,3 +203,22 @@ def test_security_failures_do_not_fall_back(monkeypatch):
     )
     with pytest.raises(preview_worker.PreviewError, match="entity_changed"):
         preview_worker.recording_preview("https://example.invalid/", preview_worker.Budget())
+
+
+@pytest.mark.asyncio
+async def test_worker_starts_with_only_the_application_import_root(monkeypatch):
+    captured = {}
+    monkeypatch.setenv("PYTHONPATH", ".::relative")
+    monkeypatch.setenv("UNRELATED_APPLICATION_VALUE", "private")
+
+    def inspect(command, **kwargs):
+        captured.update(command=command, **kwargs)
+        raise preview.PreviewError("captured")
+
+    monkeypatch.setattr(subprocess, "Popen", inspect)
+    with pytest.raises(preview.PreviewError, match="captured"):
+        await preview.PreviewManager().normalize_image(png_bytes())
+    assert "-P" in captured["command"]
+    assert captured["cwd"] == "/"
+    assert captured["env"]["PYTHONPATH"] == str(Path(preview.__file__).resolve().parents[1])
+    assert "UNRELATED_APPLICATION_VALUE" not in captured["env"]

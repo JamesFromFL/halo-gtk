@@ -28,7 +28,7 @@ class CachedSnapshot(bytes):
 
 
 def _worker_command():
-    return [sys.executable, "-m", "halo_gtk.preview_worker"]
+    return [sys.executable, "-P", "-m", "halo_gtk.preview_worker"]
 
 
 class PreviewManager:
@@ -94,16 +94,23 @@ class PreviewManager:
                 source.write(control)
                 source.write(data)
                 source.seek(0)
-                environment = dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
-                source_root = str(Path(__file__).resolve().parent.parent)
-                environment["PYTHONPATH"] = (
-                    source_root + os.pathsep + environment.get("PYTHONPATH", "")
+                environment = {
+                    key: os.environ[key]
+                    for key in ("LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR")
+                    if key in os.environ
+                }
+                environment.update(
+                    OPENBLAS_NUM_THREADS="1",
+                    OMP_NUM_THREADS="1",
+                    PYTHONDONTWRITEBYTECODE="1",
+                    PYTHONPATH=str(Path(__file__).resolve().parent.parent),
                 )
                 child = subprocess.Popen(
                     _worker_command(),
                     stdin=source,
                     stdout=output,
                     stderr=subprocess.DEVNULL,
+                    cwd="/",
                     env=environment,
                     close_fds=True,
                 )
