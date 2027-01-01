@@ -646,9 +646,7 @@ def test_panel_fault_list_cannot_match_same_zid_from_foreign_asset():
             AlarmAssetSnapshot("location-1", "bridge-asset", devices=(foreign,)),
         ),
     )
-    service = RingAlarmService(_Gateway(), (), lambda _snapshot: None)
-
-    assert service._faulted_bypass_ids(location) is None
+    assert location.faulted_bypass_ids() is None
 
 
 @pytest.mark.asyncio
@@ -1215,5 +1213,114 @@ async def test_dialog_lifetime_is_independent_of_cached_panel_age(age):
             assert result.confirmed
             assert len(transport.send_calls) == 1
             assert len(transport.inventory_requests) == 2
+    finally:
+        await _stop(stop, task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["dialog", "renewal", "admission"])
+@pytest.mark.parametrize("change", ["grow", "clear", "battery", "mode", "phase", "alarm"])
+async def test_disarm_review_only_tracks_panel_and_authority(stage, change):
+    now = [100.0]
+    panel = _panel("all", alarm_state="entry-delay", faulted_devices=("contact-1",))
+    panel = DeviceDocument(panel.zid, {**panel.data, "batteryLevel": 90})
+    motion = DeviceDocument("motion", {"zid": "motion", "deviceType": "sensor.motion"})
+    sensors = (_contact(faulted=False), motion)
+    service, transport, stop, task = await _start_service(
+        (panel, *sensors), monotonic_clock=lambda: now[0]
+    )
+    try:
+        prepared = await service.prepare_mode("location-1")
+        assert prepared.approval_id
+        faults = {"grow": ("contact-1", "motion"), "clear": ()}.get(change, ("contact-1",))
+        updated = _panel(
+            "some" if change == "mode" else "all",
+            alarm_state={"phase": "none", "alarm": "burglar-alarm"}.get(change, "entry-delay"),
+            faulted_devices=faults,
+        )
+        updated = DeviceDocument(
+            updated.zid, {**updated.data, "batteryLevel": 89 if change == "battery" else 90}
+        )
+        update = DeviceInfoDocUpdate("asset-1", (updated,))
+        if stage == "renewal":
+            now[0] += 59
+            transport.documents = (updated, *sensors)
+        elif stage == "admission":
+            send = transport.send_mode
+
+            async def delayed(*args, **kwargs):
+                await transport.on_message(update)
+                await send(*args, **kwargs)
+
+            transport.send_mode = delayed
+        else:
+            await transport.on_message(update)
+        result = await service.request_mode(
+            "location-1",
+            AlarmMode.DISARMED,
+            expected_revision=prepared.location.revision,
+            approval_id=prepared.approval_id,
+        )
+        allowed = change in {"grow", "clear", "battery"}
+        assert result.confirmed is allowed
+        assert len(transport.send_calls) == int(allowed)
+        assert len(transport.inventory_requests) == (2 if stage == "renewal" else 1)
+    finally:
+        await _stop(stop, task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("panel_list", [False, True])
+@pytest.mark.parametrize("during_bypass", [False, True])
+async def test_arming_approval_rejects_changed_fault_set(panel_list, during_bypass):
+    def docs(faulted):
+        faults = ("contact-1",) if faulted else ()
+        return _panel(alarm_state="none", faulted_devices=faults if panel_list else None), _contact(
+            faulted=faulted
+        )
+
+    service, transport, stop, task = await _start_service(docs(during_bypass))
+    try:
+        prepared = await service.prepare_mode("location-1")
+
+        async def submit(bypass=()):
+            return await service.request_mode(
+                "location-1",
+                AlarmMode.HOME,
+                expected_revision=prepared.location.revision,
+                approval_id=prepared.approval_id,
+                bypass_zids=bypass,
+            )
+
+        if during_bypass:
+            assert (await submit()).status is AlarmCommandStatus.NEEDS_BYPASS
+        await transport.on_message(DeviceInfoDocUpdate("asset-1", docs(not during_bypass)))
+        result = await submit(("contact-1",) if during_bypass else ())
+        assert result.code == "approval-stale"
+        assert not transport.send_calls
+    finally:
+        await _stop(stop, task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("renamed", [True, False])
+async def test_arming_review_tracks_bypass_identity_without_battery_telemetry(renamed):
+    service, transport, stop, task = await _start_service((_panel(), _contact(faulted=True)))
+    try:
+        prepared = await service.prepare_mode("location-1")
+        args = dict(expected_revision=prepared.location.revision, approval_id=prepared.approval_id)
+        first = await service.request_mode("location-1", AlarmMode.AWAY, **args)
+        assert first.status is AlarmCommandStatus.NEEDS_BYPASS
+        update = {"name": "Different sensor"} if renamed else {"batteryLevel": 89}
+        await transport.on_message(
+            DeviceInfoDocUpdate(
+                "asset-1", (DeviceDocument("contact-1", {"zid": "contact-1", **update}),)
+            )
+        )
+        result = await service.request_mode(
+            "location-1", AlarmMode.AWAY, bypass_zids=first.bypass_ids, **args
+        )
+        assert result.confirmed is (not renamed)
+        assert len(transport.send_calls) == int(not renamed)
     finally:
         await _stop(stop, task)

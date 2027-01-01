@@ -91,3 +91,40 @@ def test_transition_notice_has_no_countdown_for_ambiguous_timestamps():
         assert not page._transition_label.get_visible()
     finally:
         page.close()
+
+
+@pytest.mark.parametrize("change", ["faults", "mode", "phase"])
+def test_open_disarm_dialog_checks_panel_state_instead_of_telemetry(change):
+    Adw.init()
+    Gtk.Settings.get_default().set_property("gtk-enable-animations", False)
+    location = _location(mode=AlarmMode.AWAY, phase=AlarmPhase.ENTRY_DELAY)
+    client = _Client(_snapshot(location))
+    page = AlarmPage()
+    page._snapshot = client.snapshot
+    page._alarm_client = client
+    page._selected_location_id = "home"
+    page._approval_ids["home"] = "approved"
+    window = Adw.Window(default_width=480, default_height=760)
+    window.set_content(page)
+    window.present()
+    try:
+        page._present_mode_confirmation(client, location, AlarmMode.DISARMED)
+        settle()
+        dialog = window.get_visible_dialog()
+        current = _location(
+            mode=AlarmMode.HOME if change == "mode" else location.mode,
+            phase=AlarmPhase.IDLE if change == "phase" else location.phase,
+            revision=5,
+        )
+        if change == "faults":
+            panel = replace(current.security_panel, faulted_device_ids=("front",), battery_level=89)
+            current = replace(
+                current, assets=(replace(current.assets[0], devices=(panel, _device("front"))),)
+            )
+        page._snapshot = _snapshot(current)
+        dialog.emit("response", "confirm")
+        assert len(client.requests) == int(change == "faults")
+        dialog.force_close()
+    finally:
+        window.destroy()
+        settle()

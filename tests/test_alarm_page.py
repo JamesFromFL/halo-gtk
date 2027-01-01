@@ -534,7 +534,7 @@ def test_bypass_confirmation_submits_exact_backend_ids_and_revision():
         "bypass",
         client,
         "home",
-        _location(revision=23, devices=(sensor,)).mode_review(("front",)),
+        _location(revision=22, devices=(sensor,)).mode_review(AlarmMode.AWAY, ("front",)),
         AlarmMode.AWAY,
         ("front",),
         "approved",
@@ -544,9 +544,9 @@ def test_bypass_confirmation_submits_exact_backend_ids_and_revision():
     assert toasts == []
 
 
-def test_bypass_confirmation_refuses_changed_revision():
+def test_bypass_confirmation_refuses_changed_sensor_label():
     sensor = _device(zid="front")
-    location = _location(revision=24, devices=(sensor,))
+    location = _location(revision=24, devices=(replace(sensor, name="Other door"),))
     snapshot = _snapshot(location)
     client = _Client(snapshot)
     submitted = []
@@ -569,7 +569,7 @@ def test_bypass_confirmation_refuses_changed_revision():
         "bypass",
         client,
         "home",
-        _location(revision=23, devices=(sensor,)).mode_review(("front",)),
+        _location(revision=23, devices=(sensor,)).mode_review(AlarmMode.AWAY, ("front",)),
         AlarmMode.AWAY,
         ("front",),
         "approved",
@@ -627,7 +627,14 @@ def test_mode_dialog_from_another_selected_location_cannot_submit():
         _submit_mode=lambda *args: submitted.append(args),
     )
     AlarmPage._on_mode_confirmed(
-        page, None, "confirm", client, "home", location.mode_review(), AlarmMode.AWAY, "approved"
+        page,
+        None,
+        "confirm",
+        client,
+        "home",
+        location.mode_review(AlarmMode.AWAY),
+        AlarmMode.AWAY,
+        "approved",
     )
     assert submitted == []
 
@@ -705,7 +712,7 @@ def test_mode_dialog_survives_an_unrelated_sensor_change():
         "confirm",
         client,
         "home",
-        reviewed.mode_review(),
+        reviewed.mode_review(AlarmMode.DISARMED),
         AlarmMode.DISARMED,
         "approved",
     )
@@ -834,7 +841,7 @@ def test_preflight_and_bypass_review_do_not_imply_a_mode_change_was_sent():
         AlarmCommandStatus.NEEDS_BYPASS, "home", AlarmMode.AWAY, bypass_ids=("front",)
     )
     AlarmPage._handle_bypass_required(
-        page, client, result, location.mode_review(), AlarmMode.AWAY, ()
+        page, client, result, location.mode_review(AlarmMode.AWAY), AlarmMode.AWAY, ()
     )
     assert "Review" in page._command_status.label
     assert not client.requests
@@ -875,3 +882,48 @@ def test_no_submit_without_current_approval():
     page._refresh_mode_controls = lambda *_: None
     AlarmPage._submit_mode(page, client, _location(), AlarmMode.HOME, ())
     assert not client.requests
+
+
+@pytest.mark.parametrize("target", [AlarmMode.DISARMED, AlarmMode.HOME])
+def test_preflight_rechecks_faults_only_for_arming(target):
+    from halo_gtk.alarm.provider import AlarmModePreparation
+
+    reviewed = _location(mode=AlarmMode.AWAY)
+    panel = replace(reviewed.security_panel, faulted_device_ids=("front",), revision=5)
+    current = replace(
+        reviewed, assets=(replace(reviewed.assets[0], devices=(panel, _device("front"))),)
+    )
+    client = _Client(_snapshot(current))
+    shown = []
+    page = SimpleNamespace(
+        _closed=False,
+        _view_active=True,
+        _alarm_client=client,
+        _command_nonce=1,
+        _selected_location_id="home",
+        _clear_command_pending=lambda: None,
+        _selected_location=lambda: current,
+        _approval_ids={},
+        refresh=lambda: None,
+        _add_toast=lambda *_: None,
+        _present_mode_confirmation=lambda *args: shown.append(args),
+    )
+    AlarmPage._finish_prepare_mode(
+        page, client, "home", target, 1, _Future(AlarmModePreparation(reviewed, "approved"))
+    )
+    assert bool(shown) is (target is AlarmMode.DISARMED)
+
+
+def test_snapshot_generation_change_retires_open_mode_approval():
+    current = _snapshot(_location(), generation=7)
+    latest = replace(current, generation=8)
+    approvals = {"home": "approved"}
+    page = SimpleNamespace(
+        _alarm_client=_Client(latest),
+        _closed=False,
+        _snapshot=current,
+        _render_snapshot=lambda *_: None,
+        _invalidate_command_state=approvals.clear,
+    )
+    AlarmPage._accept_snapshot(page, latest)
+    assert not approvals

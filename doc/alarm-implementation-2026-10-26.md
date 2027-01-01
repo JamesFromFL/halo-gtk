@@ -71,10 +71,11 @@ If the panel inventory is over thirty seconds old when confirmed, Halo reads
 it again without extending the approval. The same freshness check applies
 immediately before sending. Linux
 boottime is used where available so suspend does not extend those ages. Client
-generation, location/asset/panel identity, epoch, panel revision, authorization
-and reviewed bypass devices are checked again immediately before sending. Changes
-to unrelated sensors leave a dialog valid. Arming still requires the exact
-current bypass set.
+generation, location, hub and panel identity, connection epoch, mode, phase
+and authorization are checked again immediately before sending. Battery and
+timestamp changes leave approvals valid. During an entry delay, a door opening
+or closing does not invalidate Disarm. Arming requires the same fault set and,
+when a bypass is needed, the exact sensor identities and labels reviewed.
 
 Only one mode operation per location is admitted. Pending/terminal feedback
 belongs to the service, so page changes do not lose an operation that may have

@@ -482,18 +482,65 @@ class AlarmLocationSnapshot:
             )
         )
 
-    def mode_review(self, bypass_ids: tuple[str, ...] = ()) -> tuple:
-        """Bind a confirmation to this panel and any explicitly reviewed sensors."""
+    def faulted_bypass_ids(self) -> tuple[str, ...] | None:
+        """Exact fault set for an arming review, or None for unresolved faults."""
+        panel = self.security_panel
+        if panel is None or not panel.faulted_devices_valid:
+            return None
+        hub = self.find_asset(panel.asset_id)
+        if hub is None:
+            return None
+        bypassable_kinds = {
+            AlarmDeviceKind.CONTACT_SENSOR,
+            AlarmDeviceKind.MOTION_SENSOR,
+            AlarmDeviceKind.GLASS_BREAK_SENSOR,
+            AlarmDeviceKind.TILT_SENSOR,
+            AlarmDeviceKind.RETROFIT_ZONE,
+        }
+        panel_devices = tuple(device for device in hub.devices if not device.stale)
+        bypassable = {
+            device.zid: device
+            for device in panel_devices
+            if device.kind in bypassable_kinds and AlarmCapability.BYPASS in device.capabilities
+        }
+        if panel.faulted_device_ids is not None:
+            if len(panel.faulted_device_ids) > 256 or any(
+                zid not in bypassable for zid in panel.faulted_device_ids
+            ):
+                return None
+            return tuple(sorted(panel.faulted_device_ids))
+        if any(
+            device.faulted is TriState.ACTIVE
+            and AlarmCapability.BYPASS in device.capabilities
+            and device.kind not in bypassable_kinds
+            for device in panel_devices
+        ):
+            return None
+        faulted = tuple(
+            sorted(zid for zid, device in bypassable.items() if device.faulted is TriState.ACTIVE)
+        )
+        return faulted if len(faulted) <= 256 else None
+
+    def mode_review(self, target: AlarmMode, bypass_ids: tuple[str, ...] = ()) -> tuple:
+        """Keep approval identity separate from telemetry and independent safety gates."""
         panel = self.security_panel
         hub = self.find_asset(panel.asset_id) if panel else None
-        return (
+        review = (
             self.location_id,
-            self.name,
             self.epoch,
             self.write_authorization,
-            panel,
-            tuple(hub.find_device(zid) for zid in bypass_ids) if hub else (),
+            (panel.asset_id, panel.zid, panel.epoch, hub.epoch) if panel and hub else None,
+            self.mode,
+            self.phase,
         )
+        if target is AlarmMode.DISARMED or hub is None:
+            return review
+        # Bind explicit bypass consent to the sensor identities and labels shown.
+        sensors = tuple(
+            (device.zid, device.kind, device.epoch, device.name, device.room) if device else None
+            for device in (hub.find_device(zid) for zid in bypass_ids)
+        )
+        return (*review, self.faulted_bypass_ids(), sensors)
 
     def find_asset(self, asset_id: str) -> AlarmAssetSnapshot | None:
         return next((asset for asset in self.assets if asset.asset_id == asset_id), None)

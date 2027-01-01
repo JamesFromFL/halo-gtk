@@ -17,7 +17,6 @@ from halo_gtk.alarm.beams import BeamsController
 from halo_gtk.alarm.keypads import KeypadController
 from halo_gtk.alarm.models import (
     AlarmAccountSnapshot,
-    AlarmCapability,
     AlarmConnectionStatus,
     AlarmDeviceKind,
     AlarmInventoryStatus,
@@ -27,7 +26,6 @@ from halo_gtk.alarm.models import (
     AlarmOperationStatus,
     AlarmServiceStatus,
     AlarmWriteAuthorization,
-    TriState,
     alarm_monotonic_time,
     empty_alarm_snapshot,
 )
@@ -94,7 +92,8 @@ class _InventoryWaiter:
 @dataclass(slots=True)
 class _ModeApproval:
     token: str
-    review: tuple
+    disarm_review: tuple
+    arm_review: tuple
     issued_at: float
     bypass_review: tuple | None = None
     target: AlarmMode | None = None
@@ -549,7 +548,9 @@ class RingAlarmService:
         token = secrets.token_urlsafe(24)
         self._approvals[location_id] = _ModeApproval(
             token,
-            location.mode_review(),
+            # The service learns the target at confirmation. Home and Away review the same faults.
+            location.mode_review(AlarmMode.DISARMED),
+            location.mode_review(AlarmMode.AWAY),
             self._monotonic_clock(),
         )
         return AlarmModePreparation(location, token)
@@ -642,7 +643,10 @@ class RingAlarmService:
                 or not 0 <= self._monotonic_clock() - approval.issued_at <= self._approval_lifetime
             ):
                 return "approval-expired"
-            if approval.review != location.mode_review():
+            reviewed = (
+                approval.disarm_review if target is AlarmMode.DISARMED else approval.arm_review
+            )
+            if reviewed != location.mode_review(target):
                 return "approval-stale"
             if approval.target is not None and approval.target is not target:
                 return "approval-stale"
@@ -1144,9 +1148,7 @@ class RingAlarmService:
                 code="already-set",
             )
 
-        required_bypass = (
-            self._faulted_bypass_ids(location) if target is not AlarmMode.DISARMED else ()
-        )
+        required_bypass = location.faulted_bypass_ids() if target is not AlarmMode.DISARMED else ()
         if required_bypass is None:
             return self._command_result(
                 AlarmCommandStatus.UNAVAILABLE,
@@ -1167,7 +1169,9 @@ class RingAlarmService:
             )
         if requested_bypass != required_bypass:
             if approval_id is not None:
-                self._approvals[location_id].bypass_review = location.mode_review(required_bypass)
+                self._approvals[location_id].bypass_review = location.mode_review(
+                    target, required_bypass
+                )
             return self._command_result(
                 AlarmCommandStatus.NEEDS_BYPASS,
                 location_id,
@@ -1177,7 +1181,7 @@ class RingAlarmService:
                 code="bypass-confirmation-required",
             )
 
-        review = location.mode_review(requested_bypass)
+        review = location.mode_review(target, requested_bypass)
         if (
             approval_id is not None
             and requested_bypass
@@ -1215,10 +1219,10 @@ class RingAlarmService:
                     or self._runtimes.get(location_id) is not runtime
                     or current is None
                     or (approval_id is None and current.revision != expected_revision)
-                    or current.mode_review(requested_bypass) != review
+                    or current.mode_review(target, requested_bypass) != review
                     or (
                         target is not AlarmMode.DISARMED
-                        and self._faulted_bypass_ids(current) != requested_bypass
+                        and current.faulted_bypass_ids() != requested_bypass
                     )
                     or not self._decorate_location(current).can_set_mode
                     or not phase_allows_target(current.phase, target)
@@ -1411,49 +1415,6 @@ class RingAlarmService:
         if pending is not None and not pending.future.done():
             pending.future.set_exception(_CommandConnectionLost("connection-replaced"))
 
-    def _faulted_bypass_ids(
-        self,
-        location: AlarmLocationSnapshot,
-    ) -> tuple[str, ...] | None:
-        panel = location.security_panel
-        bypassable_kinds = {
-            AlarmDeviceKind.CONTACT_SENSOR,
-            AlarmDeviceKind.MOTION_SENSOR,
-            AlarmDeviceKind.GLASS_BREAK_SENSOR,
-            AlarmDeviceKind.TILT_SENSOR,
-            AlarmDeviceKind.RETROFIT_ZONE,
-        }
-        panel_devices = tuple(
-            device
-            for device in location.devices
-            if not device.stale and panel is not None and device.asset_id == panel.asset_id
-        )
-        bypassable = {
-            device.zid: device
-            for device in panel_devices
-            if device.kind in bypassable_kinds and AlarmCapability.BYPASS in device.capabilities
-        }
-        if panel is not None:
-            if not panel.faulted_devices_valid:
-                return None
-            if panel.faulted_device_ids is not None:
-                if len(panel.faulted_device_ids) > 256 or any(
-                    zid not in bypassable for zid in panel.faulted_device_ids
-                ):
-                    return None
-                return tuple(sorted(panel.faulted_device_ids))
-        if any(
-            device.faulted is TriState.ACTIVE
-            and AlarmCapability.BYPASS in device.capabilities
-            and device.kind not in bypassable_kinds
-            for device in panel_devices
-        ):
-            return None
-        faulted = tuple(
-            sorted(zid for zid, device in bypassable.items() if device.faulted is TriState.ACTIVE)
-        )
-        return faulted if len(faulted) <= 256 else None
-
     def _publish(self, *, status: AlarmServiceStatus | None = None) -> None:
         base = self.keypads.decorate(self._store.snapshot)
         self.beams.publish(base)
@@ -1523,7 +1484,7 @@ class RingAlarmService:
                 )
                 if reason == "panel-offline":
                     reason = "panel-not-online"
-                if reason is None and self._faulted_bypass_ids(location) is None:
+                if reason is None and location.faulted_bypass_ids() is None:
                     reason = "faulted-device-unresolved"
         return replace(
             location,
