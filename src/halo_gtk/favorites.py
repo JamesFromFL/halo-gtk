@@ -30,8 +30,8 @@ FAVORITE_THUMBNAILS_DIR = FAVORITES_DIR / "thumbnails"
 FAVORITES_INDEX = FAVORITES_DIR / "index.json"
 
 # Cache the set of favorited ids (keyed by index mtime) for the cheap per-row
-# is_favorited() check while building history lists. Unlike index_entries() this
-# does not prune missing media. Invalidated whenever the index is rewritten.
+# is_favorited() check while building history lists. No media presence check here.
+# Invalidated whenever the index is rewritten.
 _ids_lock = threading.Lock()
 _cached_ids: set[str] | None = None
 _cached_ids_key: tuple[str, float | None] | None = None
@@ -270,7 +270,7 @@ def _invalidate_favorite_ids_cache() -> None:
 
 
 def index_entries() -> list[dict[str, Any]]:
-    """Read a profile's index, pruning only confirmed missing media."""
+    """List playable entries without dropping records for unavailable media."""
     root = archive_directory()
     if root is None:
         return []
@@ -294,12 +294,12 @@ def _index_entries_locked(root: Path, *, writing=False) -> list[dict[str, Any]]:
     if index.get("_skipped"):
         if writing:
             raise ArchiveError("Repair Favorites in Settings before editing")
-        return [row for row in entries if _file_present(Path(row["video_path"]))]
-    _recover_add(root, entries)
-    valid = [row for row in entries if _file_present(Path(row["video_path"]))]
-    if len(valid) != len(entries):
-        _write_index(root, valid)
-    return valid
+    else:
+        _recover_add(root, entries)
+    # An absent clip can also mean the storage is temporarily unavailable.
+    if writing:
+        return entries
+    return [row for row in entries if _file_present(Path(row["video_path"]))]
 
 
 def favorite_events() -> list[dict[str, Any]]:
@@ -375,6 +375,8 @@ def _write_favorite_locked(root, event, staging_path, thumbnail_bytes):
     favorite_id = favorite_id_for_event(event)
     for item in entries:
         if item["favorite_id"] == favorite_id:
+            if not _file_present(Path(item["video_path"])):
+                raise ArchiveError("The archived clip is unavailable")
             return item
     video_path = root / "videos" / _video_filename(event)
     thumb = root / "thumbnails" / f"{video_path.stem}.png" if thumbnail_bytes else None
@@ -488,8 +490,9 @@ def _remove_favorite_locked(root: Path, event_or_id) -> bool:
             continue
         if expected and entry["video_path"] != expected:
             return False
-        # Leave the metadata intact until the clip really is gone. If the
-        # final index update fails, the next scan prunes the missing clip.
+        if not _file_present(Path(entry["video_path"])):
+            return False
+        # Leave the metadata intact until the clip really is gone.
         if entry.get("thumbnail_path"):
             Path(entry["thumbnail_path"]).unlink(missing_ok=True)
         Path(entry["video_path"]).unlink()

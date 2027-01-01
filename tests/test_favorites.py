@@ -89,7 +89,7 @@ def test_add_favorite_downloads_clip_and_indexes_metadata(monkeypatch, tmp_path)
     assert events[0]["_metadata_missing"] is False
 
 
-def test_index_entries_prunes_missing_media(monkeypatch, tmp_path):
+def test_index_entries_hides_but_retains_missing_media(monkeypatch, tmp_path):
     root = _redirect_favorites(monkeypatch, tmp_path)
     favorites.FAVORITE_VIDEOS_DIR.mkdir(parents=True)
     present = favorites.FAVORITE_VIDEOS_DIR / "present.mp4"
@@ -112,7 +112,9 @@ def test_index_entries_prunes_missing_media(monkeypatch, tmp_path):
     entries = favorites.index_entries()
 
     assert [entry["favorite_id"] for entry in entries] == ["present"]
-    assert "missing" not in favorites.FAVORITES_INDEX.read_text(encoding="utf-8")
+    assert "missing" in favorites.FAVORITES_INDEX.read_text(encoding="utf-8")
+    missing.write_bytes(b"returned")
+    assert {e["favorite_id"] for e in favorites.index_entries()} == {"present", "missing"}
 
 
 def test_favorite_events_shows_orphaned_clip_as_missing_metadata(monkeypatch, tmp_path):
@@ -139,7 +141,7 @@ def test_is_favorited_checks_index_not_media_presence(monkeypatch, tmp_path):
     )
 
     # is_favorited() is the cheap per-row check: it reflects the index, and does
-    # not stat/prune media (that stays index_entries()' responsibility).
+    # not need media presence.
     assert favorites.is_favorited(_event()) is True
 
 
@@ -533,3 +535,18 @@ def test_rebuild_never_overwrites_unknown_versions_or_another_account(monkeypatc
     with pytest.raises(favorites.ArchiveError):
         favorites.rebuild_index(root)
     assert json.loads(index.read_text())["favorites"] == [None]
+
+
+def test_missing_metadata_survives_add_and_remove_of_another_clip(monkeypatch, tmp_path):
+    root = _redirect_favorites(monkeypatch, tmp_path)
+    _staged_download(monkeypatch)
+    entry = favorites.add_favorite(_event(), "synthetic")
+    path = Path(entry["video_path"])
+    path.rename(root / "offline.mp4")
+    second = favorites.add_favorite({**_event(), "id": 203}, "synthetic")
+    with pytest.raises(favorites.ArchiveError):
+        favorites.add_favorite(_event(), "synthetic")
+    assert favorites.remove_favorite(second["favorite_id"])
+    assert not favorites.favorite_events()
+    (root / "offline.mp4").rename(path)
+    assert favorites.index_entries() == [entry]

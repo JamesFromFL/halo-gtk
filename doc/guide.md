@@ -530,6 +530,8 @@ without metadata. Editing pauses until you choose **Settings → Storage →
 Repair Favorites**. Halo backs up the original index in the archive folder
 before rebuilding it from usable entries. It leaves the clips untouched.
 A backup or manual recovery may be needed if the whole index is unreadable.
+If a video is temporarily unavailable, Halo hides it and keeps its details
+until the file returns.
 
 Clear Cached Previews discards images in both camera grids and retained stills.
 Allowed previews can return on a later refresh. Saved clips stay intact.
