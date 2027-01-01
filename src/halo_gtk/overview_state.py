@@ -41,6 +41,9 @@ def security_summary(snapshot: AlarmAccountSnapshot | None, *, signed_in: bool) 
         return SecuritySummary(
             "Alarm reported", f"{names} · Open Security for current details.", "error"
         )
+    locations = tuple(loc for loc in locations if not loc.lighting_only)
+    if not locations:
+        return SecuritySummary("Smart Lighting", "Open Devices to manage lights and groups.")
     current = tuple(loc for loc in locations if loc.panel_current)
     if not current or snapshot.status not in {
         AlarmServiceStatus.ONLINE,

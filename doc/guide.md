@@ -426,6 +426,7 @@ and other Alarm configuration are outside these controls. Keep the official
 Ring app or keypad available for critical response. See
 [Alarm implementation and acceptance notes](alarm-implementation-2026-10-26.md).
 
+Locations with only Smart Lighting bridges have no Alarm mode controls.
 Overview and Security give active sensor signals priority over the panel mode.
 A missed inventory deadline marks affected readings stale. A disconnected
 lighting bridge can leave the location incomplete while healthy sensors

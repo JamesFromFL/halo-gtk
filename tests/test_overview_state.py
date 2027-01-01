@@ -219,3 +219,31 @@ def test_unrelated_gaps_do_not_hide_a_current_panel(other, phase, title):
     assert result.title == title
     assert "Home" in result.detail
     assert "unavailable" in result.detail
+
+
+def test_lighting_only_locations_do_not_request_alarm_attention():
+    from halo_gtk.alarm_page import _location_state_title
+
+    lights = AlarmLocationSnapshot(
+        "yard",
+        assets=(
+            AlarmAssetSnapshot(
+                "yard",
+                "hub",
+                kind="beams_bridge_v1",
+                connection=AlarmConnectionStatus.ONLINE,
+                inventory=AlarmInventoryStatus.COMPLETE,
+            ),
+        ),
+        connection=AlarmConnectionStatus.ONLINE,
+        inventory=AlarmInventoryStatus.COMPLETE,
+    )
+    summary = security_summary(_snapshot(lights), signed_in=True)
+    assert summary.severity == "neutral"
+    assert _location_state_title(lights) == "Smart Lighting"
+    home = _location(mode=AlarmMode.HOME)
+    assert security_summary(_snapshot(lights, home), signed_in=True) == security_summary(
+        _snapshot(home), signed_in=True
+    )
+    missing = replace(lights, assets=(replace(lights.assets[0], kind="base_station_v1"),))
+    assert security_summary(_snapshot(missing), signed_in=True).severity == "warning"

@@ -181,6 +181,8 @@ def _signal_label(signal: AlarmSignal) -> str:
 def _location_state_title(location: AlarmLocationSnapshot) -> str:
     if signals := location.active_signals:
         return " · ".join(f"{_signal_label(signal)} active" for signal in sorted(signals))
+    if location.lighting_only:
+        return "Smart Lighting"
     if location.phase is AlarmPhase.ENTRY_DELAY:
         return "Entry delay"
     if location.phase is AlarmPhase.EXIT_DELAY:
@@ -581,6 +583,7 @@ class AlarmPage(Gtk.Box):
         self._command_status = Gtk.Label(label="", xalign=0, wrap=True, hexpand=True)
         self._command_status.add_css_class("dim-label")
         command_status.append(self._command_status)
+        self._command_status_box = command_status
         overview.append(command_status)
 
         sensor_heading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -931,6 +934,8 @@ class AlarmPage(Gtk.Box):
 
     def _render_location(self, location: AlarmLocationSnapshot) -> None:
         self._state_title.set_label(_location_state_title(location))
+        self._mode_buttons_box.set_visible(not location.lighting_only)
+        self._command_status_box.set_visible(not location.lighting_only)
         health = (
             f"{_connection_label(location.connection)} · {_inventory_label(location.inventory)}"
         )
@@ -965,6 +970,9 @@ class AlarmPage(Gtk.Box):
         if location.active_signals:
             icon = "alarm-symbolic"
             semantic = "error"
+        elif location.lighting_only:
+            icon = "weather-clear-symbolic"
+            semantic = "neutral"
         elif location.phase in {AlarmPhase.ENTRY_DELAY, AlarmPhase.EXIT_DELAY}:
             icon = "dialog-warning-symbolic"
             semantic = "warning"

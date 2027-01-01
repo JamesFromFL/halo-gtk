@@ -707,3 +707,25 @@ def test_mode_preflight_and_expiry_have_specific_reasons():
         "busy",
     ):
         assert alarm_page_module._UNAVAILABLE_REASONS[code]
+
+
+def test_alarm_controls_hide_only_for_lighting_locations():
+    visibility = []
+    label = SimpleNamespace(set_label=lambda *_: None)
+    controls = SimpleNamespace(set_visible=visibility.append)
+    page = SimpleNamespace(
+        _alarm_client=None,
+        _state_title=label,
+        _state_detail=label,
+        _mode_buttons_box=controls,
+        _command_status_box=controls,
+        _update_countdown=lambda *_: None,
+        _set_state_symbol=lambda *_: None,
+        _refresh_mode_controls=lambda *_: None,
+        _rebuild_device_groups=lambda *_: None,
+    )
+    home = _location()
+    lighting = replace(home, assets=(replace(home.assets[0], kind="beams_bridge_v1", devices=()),))
+    AlarmPage._render_location(page, lighting)
+    AlarmPage._render_location(page, home)
+    assert visibility == [False, False, True, True]

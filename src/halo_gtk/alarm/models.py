@@ -454,6 +454,15 @@ class AlarmLocationSnapshot:
         return match
 
     @property
+    def lighting_only(self) -> bool:
+        """A missing panel on a base station can still mean incomplete discovery."""
+        return bool(self.assets) and all(
+            asset.kind.startswith("beams_bridge")
+            and not any(device.kind is AlarmDeviceKind.SECURITY_PANEL for device in asset.devices)
+            for asset in self.assets
+        )
+
+    @property
     def panel_current(self) -> bool:
         """Evaluate panel observations independently of optional lighting bridges."""
         panel = self.security_panel
