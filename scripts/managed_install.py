@@ -474,6 +474,17 @@ class Manager:
             env = os.environ.copy()
             for variable in ("PYTHONPATH", "PYTHONHOME", "GI_TYPELIB_PATH", "LD_PRELOAD"):
                 env.pop(variable, None)
+            # Keep the runtime's per-user plugins visible after isolating all
+            # account, settings and registry paths for the capability check.
+            data = Path(env.get("XDG_DATA_HOME") or self.home / ".local/share")
+            if not data.is_absolute():
+                data = self.home / ".local/share"
+            plugins = data / "gstreamer-1.0/plugins"
+            if plugins.is_dir() and os.pathsep not in str(plugins):
+                key = "GST_PLUGIN_PATH_1_0" if "GST_PLUGIN_PATH_1_0" in env else "GST_PLUGIN_PATH"
+                paths = env.get(key, "").split(os.pathsep) if env.get(key) else []
+                if str(plugins) not in paths:
+                    env[key] = os.pathsep.join([*paths, str(plugins)])
             env.update(
                 HOME=temporary,
                 GSETTINGS_BACKEND="memory",

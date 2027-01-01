@@ -548,7 +548,15 @@ def test_command_nonzero_retains_actionable_log(tmp_path):
         )
 
 
-def test_health_is_isolated_and_does_not_start_account_or_media(manager, repository, monkeypatch):
+@pytest.mark.parametrize("plugin_var", ["GST_PLUGIN_PATH", "GST_PLUGIN_PATH_1_0"])
+def test_health_is_isolated_and_does_not_start_account_or_media(
+    manager, repository, monkeypatch, plugin_var
+):
+    data = manager.home / "custom-data"
+    plugins = data / "gstreamer-1.0/plugins"
+    plugins.mkdir(parents=True)
+    monkeypatch.setenv("XDG_DATA_HOME", str(data))
+    monkeypatch.setenv(plugin_var, "/existing")
     name = stage(manager, repository)
     calls = []
 
@@ -563,6 +571,8 @@ def test_health_is_isolated_and_does_not_start_account_or_media(manager, reposit
     fresh.Manager._health(manager, manager.release(name))
     assert len(calls) == 2
     for _arguments, kwargs in calls:
+        assert kwargs["env"][plugin_var].split(os.pathsep) == ["/existing", str(plugins)]
+        assert kwargs["env"]["XDG_DATA_HOME"] != str(data)
         assert kwargs["env"]["HOME"] != str(manager.home)
         assert kwargs["env"]["GSETTINGS_BACKEND"] == "memory"
         assert "/no-session-bus" in kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"]

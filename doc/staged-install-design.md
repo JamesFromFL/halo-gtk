@@ -85,6 +85,8 @@ at its final absolute path with system site-packages, then performs a frozen,
 noneditable production install. It compiles the release-local schema with strict
 validation. Native qualification checks the required GI namespaces, libadwaita
 minimum, media plugins, all application imports and the installed CLI help path.
+The check includes per-user GStreamer plugins from the usual data directory
+while keeping its own temporary home, settings, data and registry.
 Health checks use temporary HOME/XDG directories, an in-memory GSettings backend
 and an unavailable session bus. They do not log in, contact Ring, instantiate
 media capture elements or read the user's Secret Service credentials.
