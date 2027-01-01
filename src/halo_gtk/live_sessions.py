@@ -8,6 +8,7 @@ focused camera page can present the same camera stream without reconnecting.
 from __future__ import annotations
 
 import logging
+import weakref
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
@@ -263,10 +264,14 @@ class LiveSessionManager:
             if closing is None or closing.done():
                 self._closing.pop(device_id, None)
             else:
-                closing.add_done_callback(lambda _done: GLib.idle_add(self._finish_close, session))
+                # The registry owns the session until GTK handles the close.
+                # A completed Future must not keep the widget alive on the worker.
+                retired = weakref.ref(session)
+                closing.add_done_callback(lambda _done: GLib.idle_add(self._finish_close, retired))
 
-    def _finish_close(self, retired: LiveStreamSession) -> bool:
-        if self._closing.get(retired.device_id) is retired:
+    def _finish_close(self, reference: weakref.ReferenceType[LiveStreamSession]) -> bool:
+        retired = reference()
+        if retired is not None and self._closing.get(retired.device_id) is retired:
             self._closing.pop(retired.device_id)
             self._admit_waiters()
         return GLib.SOURCE_REMOVE

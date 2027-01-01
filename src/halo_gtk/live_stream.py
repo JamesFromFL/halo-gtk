@@ -16,6 +16,7 @@ import contextlib
 import logging
 import time
 import uuid
+import weakref
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -370,6 +371,22 @@ class LiveStreamView(Gtk.Box):
         self._resources = resources
         self._begin_battery_watch(resources)
         self._transport_closed = resources.closed
+        # Keep this generation alive through worker teardown. Future retains
+        # done callbacks, so empty the holder on GTK even if the Future lives on.
+        owner = [self]
+
+        def release_view(_):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                # Failed submission completes synchronously on GTK.
+                owner.clear()
+            else:
+                # Let the task that called cleanup unwind before GTK can
+                # dispatch the idle callback and drop the last reference.
+                loop.call_soon(GLib.idle_add, owner.clear)
+
+        resources.closed.add_done_callback(release_view)
         self.set_volume(self._requested_volume)
         self._video_picture.set_paintable(self._paintable)
         resources.privacy_callback = lambda: self._privacy_changed(resources)
@@ -724,10 +741,15 @@ class LiveStreamView(Gtk.Box):
             )
             pc.addTransceiver(resources.mic_track, direction="sendrecv")
 
+            # The SDK and peer can retain callbacks after close. The GTK
+            # owner above keeps the widget alive until cleanup starts.
+            view = weakref.proxy(self)
+
             def is_current_stream() -> bool:
                 return (
-                    self._is_current_resources(resources)
-                    and self._privacy_current(resources)
+                    not resources.cleanup_started
+                    and view._is_current_resources(resources)
+                    and view._privacy_current(resources)
                     and getattr(pc, "signalingState", None) != "closed"
                 )
 
@@ -739,7 +761,7 @@ class LiveStreamView(Gtk.Box):
                 except Exception as exc:
                     if is_current_stream():
                         _log.debug("Ring stream answer failed (%s)", type(exc).__name__)
-                        await self._terminate_resources(
+                        await view._terminate_resources(
                             resources,
                             "failed",
                             "Could not negotiate camera video. Try again.",
@@ -747,7 +769,7 @@ class LiveStreamView(Gtk.Box):
                 finally:
                     retain_aiortc_connect_tasks(
                         pc,
-                        lambda task, label: self._retain_resource_task(
+                        lambda task, label: LiveStreamView._retain_resource_task(
                             resources,
                             task,
                             label,
@@ -766,7 +788,7 @@ class LiveStreamView(Gtk.Box):
                 if not is_current_stream():
                     return
                 if getattr(msg, "answer", None):
-                    self._spawn_resource_task(
+                    view._spawn_resource_task(
                         resources,
                         safe_set_remote_description(msg.answer),
                         "Ring stream answer",
@@ -779,7 +801,7 @@ class LiveStreamView(Gtk.Box):
                         candidate = candidate_from_sdp(msg.candidate)
                         candidate.sdpMLineIndex = msg.sdp_m_line_index
                         candidate.sdpMid = str(msg.sdp_m_line_index)
-                        self._spawn_resource_task(
+                        view._spawn_resource_task(
                             resources,
                             safe_add_ice_candidate(candidate),
                             "Ring ICE candidate",
@@ -787,9 +809,9 @@ class LiveStreamView(Gtk.Box):
                     except Exception as exc:
                         _log.debug("ICE candidate parse error: %s", exc)
                 elif getattr(msg, "error_code", None) is not None:
-                    self._spawn_resource_task(
+                    view._spawn_resource_task(
                         resources,
-                        self._terminate_resources(
+                        view._terminate_resources(
                             resources,
                             "failed",
                             "Ring ended the stream. Select Play to retry.",
@@ -800,7 +822,7 @@ class LiveStreamView(Gtk.Box):
             @pc.on("icecandidate")
             def on_icecandidate(candidate) -> None:
                 if candidate is not None and is_current_stream():
-                    self._spawn_resource_task(
+                    view._spawn_resource_task(
                         resources,
                         resources.device.on_webrtc_candidate(
                             resources.session_id,
@@ -813,9 +835,9 @@ class LiveStreamView(Gtk.Box):
             @pc.on("connectionstatechange")
             def on_connectionstatechange() -> None:
                 if getattr(pc, "connectionState", None) == "failed" and is_current_stream():
-                    self._spawn_resource_task(
+                    view._spawn_resource_task(
                         resources,
-                        self._terminate_resources(
+                        view._terminate_resources(
                             resources,
                             "failed",
                             "WebRTC connection failed",
@@ -829,16 +851,16 @@ class LiveStreamView(Gtk.Box):
                     return
                 _log.debug("Received %s track from Ring", track.kind)
                 if track.kind == "video":
-                    self._spawn_resource_task(
+                    view._spawn_resource_task(
                         resources,
-                        self._receive_frames(track, resources),
+                        view._receive_frames(track, resources),
                         "Video receiver",
                     )
                 elif track.kind == "audio":
                     _log.debug("Ring audio track received; starting audio receiver")
-                    self._spawn_resource_task(
+                    view._spawn_resource_task(
                         resources,
-                        self._receive_audio_frames(track, resources),
+                        view._receive_audio_frames(track, resources),
                         "Audio receiver",
                     )
 
@@ -848,7 +870,7 @@ class LiveStreamView(Gtk.Box):
             await pc.setLocalDescription(offer)
             retain_aiortc_connect_tasks(
                 pc,
-                lambda task, label: self._retain_resource_task(
+                lambda task, label: LiveStreamView._retain_resource_task(
                     resources,
                     task,
                     label,
@@ -892,6 +914,8 @@ class LiveStreamView(Gtk.Box):
         finally:
             if start_task is not None:
                 resources.tasks.discard(start_task)
+                # A cancelled task retains its traceback, including this frame.
+                start_task = None
             if not started:
                 was_current = self._is_current_resources(resources)
                 if was_current:
@@ -1361,8 +1385,10 @@ class LiveStreamView(Gtk.Box):
         return future
 
     def _schedule_cleanup(self, resources: _StreamResources) -> None:
-        if resources.start_future is not None and not resources.start_future.done():
-            resources.start_future.cancel()
+        # A cancelled startup Future can retain its task and traceback.
+        start, resources.start_future = resources.start_future, None
+        if start is not None and not start.done():
+            start.cancel()
         self._submit(
             resources.client,
             resources.cleanup(),
@@ -1381,8 +1407,8 @@ class LiveStreamView(Gtk.Box):
             label,
         )
 
+    @staticmethod
     def _retain_resource_task(
-        self,
         resources: _StreamResources,
         task: asyncio.Task,
         label: str,

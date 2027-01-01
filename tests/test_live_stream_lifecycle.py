@@ -592,7 +592,7 @@ async def test_stop_during_offer_cleans_only_stopped_generation(monkeypatch):
     view._pipeline = None
     view._bus = None
     view._bus_handlers = []
-    old_resources.start_future = asyncio.create_task(view._async_start(old_resources))
+    startup = old_resources.start_future = asyncio.create_task(view._async_start(old_resources))
     await asyncio.sleep(0)
     await asyncio.wait_for(peers[0].offer_started.wait(), timeout=1)
 
@@ -606,7 +606,8 @@ async def test_stop_during_offer_cleans_only_stopped_generation(monkeypatch):
     view._closing = False
     view._resources = replacement
     await asyncio.gather(*client.tasks, return_exceptions=True)
-    await asyncio.gather(old_resources.start_future, return_exceptions=True)
+    await asyncio.gather(startup, return_exceptions=True)
+    assert old_resources.start_future is None
 
     assert view._resources is replacement
     assert old_resources.cleanup_started is True

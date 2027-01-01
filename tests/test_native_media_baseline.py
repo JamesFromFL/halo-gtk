@@ -437,3 +437,93 @@ def test_stopped_stream_releases_video_objects_before_worker_references_disappea
         assert view._video_picture.get_paintable() is view._paintable
     finally:
         view.stop()
+
+
+@pytest.mark.parametrize("case", ["failed-close", "cancelled-start", "managed"])
+def test_native_live_view_is_finalized_on_gtk_after_worker_cleanup(monkeypatch, case):
+    import asyncio
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import aiortc
+
+    from halo_gtk import live_sessions, live_stream
+    from tests.privacy_helpers import grant
+    from tests.test_live_stream_lifecycle import FakeStartPeerConnection
+
+    Adw.init()
+    Gst.init(None)
+    device = SimpleNamespace(
+        id=1,
+        name="Fixture",
+        get_ice_servers=lambda: [],
+        generate_async_webrtc_stream=AsyncMock(),
+        close_webrtc_stream=AsyncMock(),
+    )
+    started = threading.Event()
+
+    async def blocked_start(*_args, **_kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    if case == "cancelled-start":
+        device.generate_async_webrtc_stream = blocked_start
+    disposed = []
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+    manager = live_sessions.LiveSessionManager()
+    monkeypatch.setattr(aiortc, "RTCPeerConnection", FakeStartPeerConnection)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        running = worker.submit(loop.run_forever)
+        client = grant(
+            SimpleNamespace(
+                submit=lambda coro: asyncio.run_coroutine_threadsafe(coro, loop),
+                retain_media_resources=lambda _: None,
+                release_media_resources=lambda _: None,
+            ),
+            device,
+        )
+        monkeypatch.setattr(ring_client, "get_client", lambda: client)
+        try:
+            if case == "managed":
+                view = manager.acquire(device, owner="fixture").view
+            else:
+                view = live_stream.LiveStreamView()
+                view.start_for_device(device)
+            view.weak_ref(lambda: disposed.append(threading.get_ident()))
+            resources = view._resources
+            if case == "cancelled-start":
+                assert started.wait(3)
+            else:
+                resources.start_future.result(timeout=3)
+            if case == "failed-close":
+                resources.pc.handlers.clear()
+                device.generate_async_webrtc_stream.reset_mock()
+                device.close_webrtc_stream.side_effect = RuntimeError("synthetic close failure")
+            # Make the worker drop the last privacy callback only after
+            # GTK has detached the widget and returned from stop.
+            loop.call_soon_threadsafe(ready.wait, 3)
+            if case == "managed":
+                manager.release(device.id, owner="fixture")
+            else:
+                view.stop()
+            del view
+            ready.set()
+            resources.closed.result(timeout=3)
+            client.submit(asyncio.sleep(0)).result(timeout=3)
+            assert not disposed
+            # A closed peer, late SDK callback or completed Future may live
+            # beyond teardown. None may keep the GTK wrapper alive.
+            _wait_until(lambda: disposed and not manager.active_count())
+            assert disposed == [threading.get_ident()]
+            if case == "managed":
+                resources.pc.handlers["track"](SimpleNamespace(kind="video"))
+            elif case == "failed-close":
+                assert resources.cleanup_failed
+        finally:
+            ready.set()
+            loop.call_soon_threadsafe(loop.stop)
+            running.result(timeout=3)
+            loop.close()
