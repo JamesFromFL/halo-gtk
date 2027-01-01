@@ -1002,7 +1002,7 @@ class LiveStreamView(Gtk.Box):
         terminal_state = "stopped"
         terminal_message = "Stream ended"
         # A decoded frame can be superseded without losing H.264 reference
-        # pictures. Never discard input from the encoded packet/decoder queues.
+        # pictures. Encoded overload requires keyframe recovery upstream.
         pending = asyncio.Queue(maxsize=2)
         dropped = 0
 

@@ -12,6 +12,7 @@ import asyncio
 import functools
 import inspect
 import math
+import queue
 import time
 from collections import deque
 
@@ -21,6 +22,7 @@ from aiortc.rtcrtpreceiver import RTCRtpReceiver
 
 from halo_gtk.sdk_compat import VALIDATED, Adapter, checked_adapter
 
+MAX_DECODE_BACKLOG = 12
 PACKET_CAPACITY = 512
 MAX_BUFFER_BYTES = 1024 * 1024  # payload plus aiortc's depayloaded copy
 MAX_REORDER_GRACE_SECONDS = 0.250
@@ -318,9 +320,11 @@ class H264JitterBuffer:
             return None
         return None
 
-    def add(self, packet):
+    def add(self, packet, *, decoder_overflow=False):
         now = self.clock()
         self._signal = False
+        if decoder_overflow:
+            self._loss()
         identity = (packet.ssrc, packet.payload_type)
         sequence = packet.sequence_number
         if self._high is not None:
@@ -386,6 +390,23 @@ class H264JitterBuffer:
         return self._signal, frame
 
 
+class _VideoDecodeQueue(queue.Queue):
+    """Single RTP producer, one decoder thread, never wait on the Ring loop."""
+
+    def discard_pending(self):
+        while True:
+            try:
+                self.get_nowait()
+            except queue.Empty:
+                return
+
+    def put(self, item, block=True, timeout=None):
+        if item is None:
+            # aiortc joins the decoder synchronously after this sentinel.
+            self.discard_pending()
+        super().put(item, block=False)
+
+
 class VideoJitterBuffer:
     """H.264-only dispatch without changing aiortc's packet-handler contract."""
 
@@ -394,6 +415,8 @@ class VideoJitterBuffer:
         # Retaining the receiver would create a cycle holding buffered media.
         self._codecs = receiver._RTCRtpReceiver__codecs
         self._capacity = PACKET_CAPACITY
+        self.decoder_queue = _VideoDecodeQueue()
+        self._waiting_for_vp8_keyframe = False
         self._h264 = H264JitterBuffer()
         self._fallback = JitterBuffer(capacity=PACKET_CAPACITY, is_video=True)
         self._kind = None
@@ -406,12 +429,27 @@ class VideoJitterBuffer:
         codec = self._codecs.get(packet.payload_type)
         kind = str(getattr(codec, "mimeType", "")).lower()
         if self._kind is not None and kind != self._kind:
+            self._waiting_for_vp8_keyframe = False
             self._h264 = H264JitterBuffer()
             self._fallback = JitterBuffer(capacity=PACKET_CAPACITY, is_video=True)
         self._kind = kind
+        # The pinned receiver feeds at most one frame per add(). Discard
+        # stale work before assembly so an incoming IDR can recover at once.
+        overflow = self.decoder_queue.qsize() >= MAX_DECODE_BACKLOG
+        if overflow:
+            self.decoder_queue.discard_pending()
         if kind == "video/h264":
-            return self._h264.add(packet)
-        return self._fallback.add(packet)
+            return self._h264.add(packet, decoder_overflow=overflow)
+        if overflow and kind == "video/vp8":
+            self._waiting_for_vp8_keyframe = True
+        pli, frame = self._fallback.add(packet)
+        if self._waiting_for_vp8_keyframe and frame is not None:
+            # VP8's depayloaded frame tag has its low bit set for interframes.
+            if not frame.data or frame.data[0] & 1:
+                frame = None
+            else:
+                self._waiting_for_vp8_keyframe = False
+        return pli or overflow, frame
 
     def snapshot(self):
         return self._h264.snapshot() if self._kind == "video/h264" else None
@@ -459,6 +497,7 @@ def install_video_receiver_patch() -> bool:
         or init_code.co_varnames[:3] != ("self", "kind", "transport")
         or not {
             "_RTCRtpReceiver__codecs",
+            "_RTCRtpReceiver__decoder_queue",
             "_RTCRtpReceiver__jitter_buffer",
             "JitterBuffer",
         }.issubset(init_code.co_names)
@@ -479,7 +518,9 @@ def install_video_receiver_patch() -> bool:
     def initialize(self, kind, transport):
         original_init(self, kind, transport)
         if kind == "video":
-            self._RTCRtpReceiver__jitter_buffer = VideoJitterBuffer(self)
+            jitter = VideoJitterBuffer(self)
+            self._RTCRtpReceiver__jitter_buffer = jitter
+            self._RTCRtpReceiver__decoder_queue = jitter.decoder_queue
 
     RTCRtpReceiver.__init__ = initialize
     RTCRtpReceiver._halo_jitter_buffer_patch_applied = True

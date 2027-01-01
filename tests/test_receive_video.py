@@ -453,3 +453,53 @@ async def test_connection_rtt_adapts_bounded_repair_time(rtt, expected):
     jitter.add(packet(3, 300, b"\x61\x80p"))
     now[0] = 0.12
     assert bool(jitter.add(packet(2, 200, b"\x61\x80p"))[1]) == (expected > 0.12)
+
+
+@pytest.mark.asyncio
+async def test_stalled_decoder_bounds_backlog_waits_for_idr_and_prioritizes_stop():
+    receiver = RTCRtpReceiver("video", SimpleNamespace(state="new"))
+    receiver._RTCRtpReceiver__codecs[96] = RTCRtpCodecParameters(
+        mimeType="video/H264", clockRate=90000, payloadType=96
+    )
+    queue = receiver._RTCRtpReceiver__decoder_queue
+    receiver._RTCRtpReceiver__decoder_thread = True
+    feedback = []
+
+    async def pli(ssrc):
+        feedback.append(ssrc)
+
+    receiver._send_rtcp_pli = pli
+    try:
+        # A stalled decoder takes nothing from the real receiver's input queue.
+        await receiver._handle_rtp_packet(packet(0, 0), 0)
+        for i in range(1, 120):
+            await receiver._handle_rtp_packet(packet(i, i * 3000, b"\x61\x80p"), i * 33)
+            assert queue.qsize() <= 12
+        assert feedback == [7] and queue.empty()
+        await receiver._handle_rtp_packet(packet(120, 120 * 3000), 120 * 33)
+        assert queue.qsize() == 1
+        assert queue.get_nowait()[1].data.endswith(b"\x65\x80\x11")
+        await receiver._handle_rtp_packet(packet(121, 121 * 3000, b"\x61\x80p"), 121 * 33)
+        assert queue.qsize() == 1
+        queue.put(None)
+        assert queue.get_nowait() is None and queue.empty()
+    finally:
+        receiver._RTCRtpReceiver__decoder_thread = None
+
+
+def test_vp8_overload_skips_interframes_and_recovers_on_keyframe():
+    jitter = VideoJitterBuffer(
+        SimpleNamespace(_RTCRtpReceiver__codecs={96: SimpleNamespace(mimeType="video/VP8")})
+    )
+    for i in range(12):
+        jitter.decoder_queue.put(i)
+
+    def vp8(sequence, keyframe):
+        picture = packet(sequence, sequence * 100)
+        picture._data = b"\x00key" if keyframe else b"\x01delta"
+        return picture
+
+    assert jitter.add(vp8(1, False)) == (True, None)
+    assert jitter.decoder_queue.empty()
+    assert jitter.add(vp8(2, True)) == (False, None)
+    assert jitter.add(vp8(3, False))[1].data == b"\x00key"

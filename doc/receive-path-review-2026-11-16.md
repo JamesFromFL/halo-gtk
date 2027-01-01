@@ -47,6 +47,10 @@ PLI signals are rate limited to one per second. Limits advance on packet
 arrival; idle sources allocate no additional timer or growing queue. Healthy
 complete pictures acquire no new playout delay.
 
+If the decoder falls 12 encoded pictures behind, Halo discards that backlog
+and requests a new keyframe. Dependent pictures are withheld until recovery.
+On stop, the decoder finishes the current picture and skips queued work.
+
 The receiver hook checks the pinned version and the constructor/packet-handler
 contracts before installation, is idempotent, and does not retain a reference
 cycle from the buffer back to its receiver. No HomeKit packetization,
