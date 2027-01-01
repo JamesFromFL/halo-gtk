@@ -125,10 +125,21 @@ def install_serialized_auth_refresh(auth) -> bool:
         finally:
             request_refresh_generation.reset(token)
 
+    renewals = set()
+
     async def serialized_refresh():
+        # A timeout on an individual camera read must not interrupt rotation.
+        task = asyncio.create_task(renew(completed_refreshes, request_refresh_generation.get()))
+        renewals.add(task)
+        task.add_done_callback(renewals.discard)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            task.add_done_callback(_report_detached_save)
+            raise
+
+    async def renew(observed_refreshes, request_generation):
         nonlocal completed_refreshes, last_result
-        observed_refreshes = completed_refreshes
-        request_generation = request_refresh_generation.get()
         async with refresh_lock:
             if request_generation is not None and completed_refreshes != request_generation:
                 return last_result
@@ -137,7 +148,8 @@ def install_serialized_auth_refresh(auth) -> bool:
             writes = []
             scope = REFRESH_WRITES.set(writes)
             try:
-                result = await original_refresh()
+                async with asyncio.timeout(30):
+                    result = await original_refresh()
             finally:
                 REFRESH_WRITES.reset(scope)
             for write in writes:

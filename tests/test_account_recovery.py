@@ -216,3 +216,30 @@ def test_network_recovery_replaces_pending_timer_and_stops_when_no_token(signed_
     source_remove.assert_called_once_with(42)
     load.assert_called_once()
     assert not harness.restore_retry_pending()
+
+
+async def test_cancelled_caller_leaves_renewal_running(signed_out, monkeypatch):
+    client = SimpleNamespace(_published_generation=0)
+    monkeypatch.setattr(rc, "_client", client)
+    entered, release = asyncio.Event(), asyncio.Event()
+    saved = []
+    monkeypatch.setattr(rc, "_save_token", saved.append)
+
+    async def rotate():
+        entered.set()
+        await release.wait()
+        rc._save_token_for_client(client, 0, {"value": "rotated"})
+
+    auth = SimpleNamespace(async_refresh_tokens=rotate, async_query=AsyncMock())
+    assert rc._install_serialized_auth_refresh(auth)
+    caller = asyncio.create_task(auth.async_refresh_tokens())
+    await entered.wait()
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    release.set()
+    for _ in range(100):
+        if saved:
+            break
+        await asyncio.sleep(0.005)
+    assert saved == [{"value": "rotated"}]
