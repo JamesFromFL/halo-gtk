@@ -352,14 +352,22 @@ class LightingActions:
                 try:
                     # The call begins only after acknowledgement. Its inventory
                     # lock prevents joining a GET already in flight before it.
-                    await self._client._async_refresh_devices(None, -1)
-                    require_budget()
-                    admission()
+                    for attempt in range(2):
+                        if attempt:
+                            await asyncio.sleep(1.25)
+                            require_budget()
+                            admission()
+                            self._set_operation(device, operation, token)
+                        await self._client._async_refresh_devices(None, -1)
+                        require_budget()
+                        admission()
+                        if self.view(device).phase == "observed":
+                            break
                 except Exception:
                     self._set_operation(device, replace(operation, phase="uncertain"), token)
                     return self.view(device)
                 view = self.view(device)
-                if view.phase != "observed":
+                if view.phase != "observed" or view.light is not on:
                     self._set_operation(device, replace(operation, phase="uncertain"), token)
                 return self.view(device)
         except (TimeoutError, asyncio.CancelledError) as exc:

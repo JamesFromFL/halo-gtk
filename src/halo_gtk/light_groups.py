@@ -855,7 +855,9 @@ class LightGroupsService:
                             *(asyncio.shield(read) for read in existing), return_exceptions=True
                         )
                         require_budget()
-                    for _ in range(2):
+                    for attempt in range(2):
+                        if attempt:
+                            await asyncio.sleep(1.25)
                         require_budget()
                         group = self._snapshot.find_group(target.location_id, target.group_id)
                         if (

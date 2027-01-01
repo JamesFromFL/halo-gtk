@@ -1077,3 +1077,22 @@ async def test_visible_group_polls_renew_inventory_before_command_expiry():
         assert service.snapshot.find_group("home", "garden").can_write
     assert not gateway.writes
     await service.close()
+
+
+@pytest.mark.asyncio
+async def test_delayed_report_has_time_to_catch_up(monkeypatch):
+    service, gateway, _, _ = await ready()
+    gateway.apply = False
+    original = asyncio.sleep
+
+    async def delay(seconds):
+        if seconds < 1:
+            await original(seconds)
+            return
+        assert seconds >= 1
+        gateway.reports[("home", "garden")]["lights_on"] = True
+
+    monkeypatch.setattr(asyncio, "sleep", delay)
+    assert (await request(service)).status == Status.REPORTED
+    assert len(gateway.writes) == 1
+    await service.close()

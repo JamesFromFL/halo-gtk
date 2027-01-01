@@ -304,3 +304,23 @@ async def test_cancellation_before_owned_task_starts_cannot_leave_pending(monkey
     assert calls == [] and actions._active is None and not actions._tasks
     monkeypatch.setattr(lighting_actions.asyncio, "create_task", create)
     await actions.close()
+
+
+@pytest.mark.asyncio
+async def test_delayed_lamp_report_reconciles_without_resending(monkeypatch):
+    import asyncio
+
+    client, device, actions, calls = fixture()
+
+    async def delay(seconds):
+        if seconds >= 1:
+            device._attrs["led_status"] = "on"
+
+    async def read(*_):
+        observe(actions, [device])
+
+    monkeypatch.setattr(asyncio, "sleep", delay)
+    client._async_refresh_devices = read
+    assert (await actions.camera_light(device, True)).phase == "observed"
+    assert calls == [True]
+    await actions.close()

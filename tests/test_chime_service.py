@@ -690,3 +690,22 @@ async def test_inventory_started_before_write_cannot_confirm_volume():
     assert gateway.reads == 4  # Initial, old concurrent read, two post-write reads.
     assert len(gateway.writes) == 1
     await service.close()
+
+
+@pytest.mark.asyncio
+async def test_delayed_volume_confirmation_does_not_repeat_the_write(monkeypatch):
+    service, gateway, _ = await ready()
+    gateway.apply_volume = False
+    original = asyncio.sleep
+
+    async def delay(seconds):
+        if seconds < 1:
+            await original(seconds)
+            return
+        if seconds >= 1:
+            gateway.payload["chimes"][0]["settings"]["volume"] = 5
+
+    monkeypatch.setattr(asyncio, "sleep", delay)
+    assert (await volume(service)).status == Status.REPORTED
+    assert len(gateway.writes) == 1
+    await service.close()

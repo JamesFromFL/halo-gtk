@@ -832,7 +832,9 @@ class ChimeService:
                     existing = self._reads.get("inventory")
                     if existing is not None:
                         await self._consume("inventory", self._read_inventory)
-                    for _ in range(2):
+                    for attempt in range(2):
+                        if attempt:
+                            await asyncio.sleep(1.25)
                         await self.refresh(force=True)
                         device = self._snapshot.find_device(api_id)
                         if (

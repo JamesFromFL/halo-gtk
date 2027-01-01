@@ -16,7 +16,8 @@ One no-queue reservation covers camera, group and Beams lighting intents. A
 mutation revision advances at send admission and again after camera/group HTTP
 acceptance. Inventory GETs carry the revision sampled before they start, so a GET
 started before or during the write cannot masquerade as a post-acceptance
-observation. A camera request performs one bounded readback begun after acceptance.
+observation. After acceptance Halo reads the light state immediately and checks again
+after 1.25 seconds if it differs. Neither check repeats the command.
 It does not repeatedly poll or resend the write. A group or Beams mutation
 conservatively invalidates previous camera lighting observations.
 
