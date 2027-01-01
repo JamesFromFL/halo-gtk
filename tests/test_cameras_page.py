@@ -756,3 +756,26 @@ def test_dragging_writes_only_on_save_and_failed_save_restores_wall(monkeypatch)
     page._save_camera_order()
     assert page._order == [1, 2, 3] and len(writes) == 1
     assert len(errors) == 1 and "Could not save" in errors[0]
+
+
+def test_return_from_focus_restarts_cancelled_first_inventory_only(monkeypatch):
+    from halo_gtk import cameras_page
+
+    client = SimpleNamespace(is_authenticated=True, _published_generation=3)
+    monkeypatch.setattr(cameras_page, "get_client", lambda: client)
+    calls = []
+    page = SimpleNamespace(
+        _inventory_bound=False,
+        _preference_generation=3,
+        _cards={},
+        refresh=lambda: calls.append("refresh"),
+        _activate_snapshot_updates=lambda owner: calls.append(owner),
+        _refresh_monitoring_inspector=lambda: None,
+        _update_monitoring_buttons=lambda: None,
+    )
+    CamerasPage.resume_after_focused(page)
+    page._inventory_bound = True
+    CamerasPage.resume_after_focused(page)
+    client._published_generation = 4
+    CamerasPage.resume_after_focused(page)
+    assert calls == ["refresh", client, "refresh"]

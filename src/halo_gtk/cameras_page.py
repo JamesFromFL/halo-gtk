@@ -2037,7 +2037,12 @@ class CamerasPage(Gtk.Box):
     def resume_after_focused(self) -> None:
         """Resume event updates without rebuilding and disconnecting reused streams."""
         client = get_client()
-        if client is None or not client.is_authenticated:
+        if (
+            client is None
+            or not client.is_authenticated
+            or not self._inventory_bound
+            or self._preference_generation != getattr(client, "_published_generation", None)
+        ):
             self.refresh()
             return
         self._activate_snapshot_updates(client)
