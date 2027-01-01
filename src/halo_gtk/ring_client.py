@@ -714,6 +714,7 @@ class RingClient:
         self._local_alarm_history = None
         self._history_denied_locations: set[str] = set()
         self._history_access_suspended = False
+        self._history_cloud_locations: set[str] = set()
         self._history_access_receipts: dict[str, float] = {}
         self._history_reconciled_locations: frozenset[str] | None = None
         self._history_reconcile_pending = False
@@ -1268,12 +1269,20 @@ class RingClient:
                 and self._history_location_allowed(location_id)
             )
 
-    def alarm_history_result_available(self, location_id):
-        """Fence queued cloud rows after a newer denial, without requiring opt-in storage."""
+    def alarm_history_result_available(self, location_id, *, displayed=False):
+        """Keep already displayed cloud history through temporary connection gaps."""
         with _session_lock, self._alarm_snapshot_lock:
-            return _is_active_client_generation(
-                self, self._published_generation
-            ) and self._history_location_allowed(location_id)
+            if not _is_active_client_generation(self, self._published_generation):
+                return False
+            if displayed:
+                return (
+                    not self._history_access_suspended
+                    and location_id in self._history_cloud_locations
+                    and location_id not in self._history_denied_locations
+                    and self._alarm_snapshot.status
+                    is not AlarmServiceStatus.AUTHENTICATION_REQUIRED
+                )
+            return self._history_location_allowed(location_id)
 
     def _admit_local_history_result(self, result, generation):
         from halo_gtk.alarm.history import AlarmHistoryPage, AlarmHistoryStatus
@@ -1289,9 +1298,11 @@ class RingClient:
             self._history_result_revisions[result.location_id] = version
             if result.status is AlarmHistoryStatus.AUTHENTICATION_REQUIRED:
                 self._history_access_suspended = True
+                self._history_cloud_locations.clear()
                 self._history_access_receipts.clear()
                 return None
             if result.status is AlarmHistoryStatus.PERMISSION_DENIED:
+                self._history_cloud_locations.discard(result.location_id)
                 self._history_denied_locations.add(result.location_id)
                 self._history_access_receipts.pop(result.location_id, None)
                 self._history_reconciled_locations = None
@@ -1303,6 +1314,7 @@ class RingClient:
             }:
                 self._history_access_suspended = False
                 self._history_denied_locations.discard(result.location_id)
+                self._history_cloud_locations.add(result.location_id)
                 self._history_access_receipts[result.location_id] = alarm_monotonic_time()
             if store is not None and self._history_location_allowed(result.location_id):
                 return store, False, (result.location_id, version)
@@ -2905,6 +2917,18 @@ class RingClient:
                     continue
                 if alarm_event_enabled(event, cfg):
                     self._alarm_event_buffer.put(event)
+            if (
+                snapshot.status
+                in {
+                    AlarmServiceStatus.ONLINE,
+                    AlarmServiceStatus.DEGRADED,
+                    AlarmServiceStatus.NO_SYSTEM,
+                }
+                and snapshot.error_code != "discovery-unavailable"
+            ):
+                self._history_cloud_locations.intersection_update(
+                    location.location_id for location in snapshot.locations
+                )
             removed = previous_ids - {location.location_id for location in snapshot.locations}
             if snapshot.error_code == "discovery-unavailable" or snapshot.status in {
                 AlarmServiceStatus.ONLINE,

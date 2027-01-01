@@ -211,7 +211,7 @@ class AlarmHistoryView(Gtk.Box):
             if self._events and not (
                 client.saved_alarm_history_available(self._location_id)
                 if getattr(self, "_saved_mode", False)
-                else client.alarm_history_result_available(self._location_id)
+                else client.alarm_history_result_available(self._location_id, displayed=True)
             ):
                 self._cancel.set()
                 self._generation += 1

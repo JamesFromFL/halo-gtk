@@ -670,3 +670,24 @@ async def test_partial_and_malformed_routine_discovery_suspend_history_until_res
     finally:
         stop.set()
         await task
+
+
+def test_displayed_cloud_history_outlives_saved_receipt_and_reconnect(active):
+    active._admit_local_history_result(page(), 1)
+    from halo_gtk.alarm_history import AlarmHistoryView
+    from tests.test_alarm_history_view import event, view
+
+    obj = view(active)
+    obj._location_id = "home"
+    obj._events = [event()]
+    active._history_access_receipts["home"] -= 301
+    assert not active.saved_alarm_history_available("home")
+    AlarmHistoryView._watch_client(obj)
+    assert obj._events
+    active._alarm_snapshot = snapshot(status=AlarmServiceStatus.RECONNECTING)
+    active._history_access_receipts.clear()
+    AlarmHistoryView._watch_client(obj)
+    assert obj._events
+    active._admit_local_history_result(page(status=AlarmHistoryStatus.PERMISSION_DENIED), 1)
+    AlarmHistoryView._watch_client(obj)
+    assert not obj._events

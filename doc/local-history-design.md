@@ -39,7 +39,10 @@ permission-denied response immediately revokes the in-memory permission receipt
 and schedules private-file removal. A session-wide increasing response serial
 prevents a removed/regranted location from reusing an older operation's authority.
 Delayed work rechecks ownership and response revision at atomic commit and at
-result publication. Queued and visible UI rows also recheck current access.
+result publication. Queued and visible saved rows also recheck current access. Already displayed
+cloud rows stay visible when the saved-copy receipt expires or the hub
+reconnects, until account change, removal or denial. This does not permit
+reading a saved copy or publishing queued rows.
 Cleanup failures remain retryable; unreadable revoked copies are not represented
 as successfully deleted.
 

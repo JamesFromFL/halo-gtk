@@ -67,7 +67,7 @@ def test_saved_access_revocation_clears_display_or_discards_queued_page(monkeypa
 @pytest.mark.parametrize("checkpoint", ["watch", "publish"])
 def test_cloud_access_revocation_clears_display_or_discards_queued_page(monkeypatch, checkpoint):
     client = Client()
-    client.alarm_history_result_available = lambda _: False
+    client.alarm_history_result_available = lambda _, **kw: False
     obj = view(client)
     obj._events = [event()]
     monkeypatch.setattr(ui, "get_client", lambda: client)
