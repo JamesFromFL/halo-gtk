@@ -102,3 +102,17 @@ def test_sign_in_refreshes_main_and_settings(monkeypatch):
     monkeypatch.setattr(auth_dialog.Gtk.Application, "get_default", lambda: instance)
     assert AuthDialog._on_auth_success(SimpleNamespace(force_close=lambda: None)) is False
     assert calls == ["main", "settings"]
+
+
+def test_sign_in_never_shows_raw_provider_errors(monkeypatch):
+    from halo_gtk import auth_dialog, ring_client
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("Private diagnostic")
+
+    monkeypatch.setattr(ring_client, "init_client", fail)
+    monkeypatch.setattr(auth_dialog.GLib, "idle_add", lambda fn, *args: fn(*args))
+    shown = []
+    dialog = SimpleNamespace(_attempt=None, _dismissed=False, _show_error=shown.append)
+    AuthDialog._authenticate(dialog, "fixture", "fixture", None)
+    assert shown and "Private" not in shown[0]

@@ -302,3 +302,31 @@ async def test_a_failed_panel_preflight_cannot_use_recent_cached_data():
     finally:
         stop.set()
         await task
+
+
+@pytest.mark.asyncio
+async def test_location_removal_during_inventory_returns_unavailable():
+    service, transport, stop, task = await _start(refresh_timeout=1)
+    transport.gate = asyncio.Event()
+    try:
+        pending = asyncio.create_task(service.refresh("loc"))
+        await transport.requested.wait()
+        await service.reconcile(())
+        assert (await pending).status is AlarmRefreshStatus.UNAVAILABLE
+    finally:
+        stop.set()
+        await task
+
+
+@pytest.mark.asyncio
+async def test_resume_refreshes_short_suspend_before_regular_poll():
+    now = [100.0]
+    service, transport, stop, task = await _start(monotonic_clock=lambda: now[0])
+    try:
+        now[0] += 10
+        await asyncio.sleep(1.1)
+        assert transport.requests
+        assert service.snapshot.locations[0].inventory_monotonic == now[0]
+    finally:
+        stop.set()
+        await task

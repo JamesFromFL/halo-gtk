@@ -60,7 +60,7 @@ class AuthDialog(Adw.Dialog):
         # OTP group — hidden until Ring asks for it
         self._otp_group = Adw.PreferencesGroup(
             title="Two-Factor Authentication",
-            description="Enter the code sent to your email or phone.",
+            description="Enter the code from your authenticator app, phone or email.",
             visible=False,
         )
         box.append(self._otp_group)
@@ -158,7 +158,7 @@ class AuthDialog(Adw.Dialog):
             if self._dismissed:
                 return
             from aiohttp import ClientConnectorError
-            from ring_doorbell import Requires2FAError
+            from ring_doorbell import AuthenticationError, Requires2FAError
 
             from halo_gtk.ring_client import is_ring_session_rejected
 
@@ -174,8 +174,15 @@ class AuthDialog(Adw.Dialog):
                     self._show_error,
                     "Cannot reach Ring. Check your network connection and try again.",
                 )
+            elif isinstance(exc, AuthenticationError):
+                GLib.idle_add(
+                    self._show_error, "Check your Ring email, password and verification code."
+                )
             else:
-                GLib.idle_add(self._show_error, str(exc))
+                GLib.idle_add(
+                    self._show_error,
+                    "Could not sign in to Ring. Unlock your keyring and try again.",
+                )
 
     def _on_auth_success(self) -> bool:
         from halo_gtk.app import refresh_account_windows

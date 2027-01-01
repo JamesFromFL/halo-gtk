@@ -466,6 +466,22 @@ async def test_write_guard_preserves_session_middleware_and_blocks_its_replay():
     assert auth._session._middlewares == (retry,)
 
 
+def test_large_inventory_repairs_display_names_without_relaxing_identifiers():
+    import json
+
+    payload = {
+        "devices": [
+            {"id": n, "name": "Door\nBell", "description": "Lamp\ud800"} for n in range(8000)
+        ]
+    }
+    parsed = ring_json._decode_json(json.dumps(payload).encode(), 32, ring_json.MAX_JSON_NODES)
+    assert parsed["devices"][-1] == {"id": 7999, "name": "Door�Bell", "description": "Lamp�"}
+    with pytest.raises(RingJsonError):
+        ring_json._decode_json(json.dumps({"id": "bad\nvalue"}).encode(), 32, 100)
+    with pytest.raises(RingJsonError):
+        ring_json._decode_json(json.dumps(payload).encode(), 32, 50000)
+
+
 async def test_write_rejection_renews_before_next_explicit_attempt_without_replay():
     rejected = Response(status=401)
     auth, calls, _ = fake_auth(rejected, Response())

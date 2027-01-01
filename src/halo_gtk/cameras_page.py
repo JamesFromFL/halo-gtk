@@ -878,7 +878,7 @@ class CamerasPage(Gtk.Box):
                 _log.error(
                     "Live Monitoring stream gate denied %s after reaching max; "
                     "stopping all streams",
-                    tile.device.name,
+                    device_names.ring_name(tile.device),
                 )
                 self.stop_live_monitoring()
                 return
@@ -893,7 +893,7 @@ class CamerasPage(Gtk.Box):
                 _log.error(
                     "Live Monitoring stream manager denied %s after reaching max; "
                     "stopping all streams",
-                    tile.device.name,
+                    device_names.ring_name(tile.device),
                 )
                 self.stop_live_monitoring()
                 return
@@ -1828,7 +1828,9 @@ class CamerasPage(Gtk.Box):
         if device_id not in self._cards:
             return
         tile = self._cards[device_id]
-        _log.debug("Refreshing snapshot for %s after %s event", tile.device.name, kind)
+        _log.debug(
+            "Refreshing snapshot for %s after %s event", device_names.ring_name(tile.device), kind
+        )
         self._cancel_refresh_timer(device_id)
         self._queue_snapshot_load(tile.device, event, restart_timer=True)
 
@@ -2035,7 +2037,7 @@ class CamerasPage(Gtk.Box):
         return GLib.SOURCE_REMOVE
 
     def _present_device_command_error(self, heading: str, device, error: Exception) -> None:
-        _log.warning("%s for %s: %s", heading, device.name, error)
+        _log.warning("%s for %s: %s", heading, device_names.ring_name(device), error)
         summary = device_commands.command_failure_summary(device_names.display_name(device), error)
         dialog = Adw.AlertDialog(
             heading=heading,
@@ -2189,7 +2191,7 @@ class CamerasPage(Gtk.Box):
         if tile is None:
             self._refresh_timers.pop(device_id, None)
             return GLib.SOURCE_REMOVE
-        _log.debug("Fallback snapshot refresh for %s", tile.device.name)
+        _log.debug("Fallback snapshot refresh for %s", device_names.ring_name(tile.device))
         self._refresh_timers.pop(device_id, None)  # clear stale id before re-arming
         self._queue_snapshot_load(tile.device, restart_timer=True)
         return GLib.SOURCE_REMOVE

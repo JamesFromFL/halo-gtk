@@ -36,7 +36,7 @@ Transient failures back off and rate limits are honored, capped at 300 seconds.
 Inventory admits at most 512 other-device rows and 128 Intercoms. Invalid or
 oversized inventories retain stale evidence rather than authoritatively removing
 it. Shared HTTP limits are 10 seconds, 1 MiB reads and 64 KiB write replies,
-depth 32 and 50,000 JSON nodes. Whole release ownership is bounded by 30 seconds
+depth 32 and 100,000 JSON nodes. Whole release ownership is bounded by 30 seconds
 including auth/slot waits and joined cleanup. Only the current view's read
 consumer is canceled; admitted release work remains owned by the service.
 

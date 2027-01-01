@@ -64,7 +64,7 @@ groups, 128 members per group and 8192 cached members. Exceeding a limit does no
 truncate data into authority. Requests use the client-owned JSON transport's
 two aggregate slots. Alarm recovery gets first priority, then commands, then
 background reads. A single write may run alongside an active read. Group
-HTTP has a ten-second request budget, 1 MiB read limit, depth 32/node 50,000 JSON
+HTTP has a ten-second request budget, 1 MiB read limit, depth 32/node 100,000 JSON
 limits and 64 KiB write-reply limit. Camera SDK/media/OAuth limits are separate.
 Command evidence expires after 30 seconds measured across suspend.
 

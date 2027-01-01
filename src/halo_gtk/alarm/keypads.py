@@ -226,6 +226,9 @@ class KeypadController:
         key = (location_id, asset_id, zid)
         if key in self._pending:
             return KeypadResult("rejected", "busy")
+        if self._service._discovery_incomplete:
+            return KeypadResult("rejected", "discovery-unavailable")
+        discovery_epoch = self._service._discovery_epoch
         runtime = self._service._runtimes.get(location_id)
         observed = self._observed.get(key)
         if runtime is None or observed is None:
@@ -240,7 +243,7 @@ class KeypadController:
 
         @contextlib.contextmanager
         def admission():
-            with self._service._command_admission():
+            with self._service._device_command_admission(discovery_epoch):
                 self._check(key, revision, intent, runtime, observed)
                 pending[0] = True
                 pending[2] = observed.serial
@@ -258,7 +261,7 @@ class KeypadController:
                     # A report may wake us just as logout, authorization loss,
                     # a newer report or a replacement connection retires it.
                     # Local relocking cannot recall an already submitted write.
-                    with self._service._command_admission():
+                    with self._service._device_command_admission(discovery_epoch):
                         location, asset, device = self._device(key)
                         current = (
                             not self._closed
@@ -288,7 +291,13 @@ class KeypadController:
         finally:
             self._requests.discard(task)
             self._pending.pop(key, None)
-            if pending[0] and not confirmed:
+            if (
+                pending[0]
+                and not confirmed
+                and self._observed.get(key) is observed
+                and self._service._runtimes.get(location_id) is runtime
+                and runtime.epoch == observed.epoch
+            ):
                 self._uncertain[key] = observed.serial
             if not pending[3].done():
                 pending[3].cancel()

@@ -292,3 +292,15 @@ async def test_revoked_refresh_updates_ui_only_for_active_generation(signed_out,
     application.send_notification.assert_called_once()
     application._tray.set_attention.assert_called_once()
     app.refresh_account_windows.assert_called_once()
+
+
+def test_background_restore_failure_raises_one_notice_and_marks_tray(signed_out):
+    harness = RestoreHarness()
+    harness._start_background = True
+    harness._restore_retry_generation = 0
+    harness.send_notification = Mock()
+    harness._tray = Mock()
+    harness._show_restore_error()
+    harness._show_restore_error()
+    harness.send_notification.assert_called_once()
+    assert harness._tray.set_attention.call_args.args[0]

@@ -724,6 +724,10 @@ class AlarmPage(Gtk.Box):
             return
         previous = self._alarm_client
         self._alarm_client = None
+        pending, self._refresh_future = self._refresh_future, None
+        if pending is not None:
+            pending.cancel()
+        self._refresh_button.set_sensitive(True)
         if previous is not None:
             previous.remove_alarm_callback(self._alarm_callback)
         self._invalidate_command_state()
@@ -785,6 +789,9 @@ class AlarmPage(Gtk.Box):
 
     def _render_snapshot(self, snapshot: AlarmAccountSnapshot) -> None:
         if not snapshot.locations:
+            if self._selected_location_id is not None:
+                self._invalidate_command_state()
+                self._selected_location_id = None
             title, description = self._empty_state_copy(snapshot.status)
             if snapshot.error_code == "discovery-unavailable":
                 title = "Alarm monitoring interrupted"
@@ -890,6 +897,8 @@ class AlarmPage(Gtk.Box):
     ) -> None:
         ids = tuple(location.location_id for location in locations)
         if self._selected_location_id not in ids:
+            if self._selected_location_id is not None:
+                self._invalidate_command_state()
             self._selected_location_id = ids[0]
         selected = ids.index(self._selected_location_id)
         names = []

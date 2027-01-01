@@ -229,7 +229,8 @@ class SettingsPage(Gtk.Box):
         self._logout_button = self._add_button_row(
             group,
             "Log Out",
-            "Remove the saved Ring session from this computer.",
+            "Only signs out on this computer. Remove access in Ring Control Center "
+            "under Authorized Client Devices.",
             "Log Out",
             self._on_logout_clicked,
             destructive=True,
@@ -1627,7 +1628,9 @@ class SettingsPage(Gtk.Box):
                 f"Logged out of Ring, but local credentials could not be cleared: {error}"
             )
         else:
-            self._set_account_message("Logged out of Ring.")
+            self._set_account_message(
+                "Signed out on this computer. Manage device access in Ring Control Center."
+            )
         self._account_email_cache = None
         self._account_email_loading = False
         self.refresh()

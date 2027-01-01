@@ -13,6 +13,8 @@ The maintained reference is `dgreif/ring` release 14.3.0 at
 `c72026d72c7b9ccb9ef45b4f64c6affd86d85df2`. History consumer evidence also comes
 from ring-mqtt 5.9.3 at `d28fdbd56a850d57cce2fdf43a438033e78f1e6b`.
 
+Socket tickets are accepted only for subdomains of `ring.com` and
+`rings.solutions`, without redirects. A different endpoint requires review.
 The ticket route uses `https://prd-api-us.prd.rings.solutions/api/v1/clap/tickets`.
 The returned WSS host receives the ticket on the exact `/ws` path. Its separate
 session has no cookies, OAuth headers or environment proxy credentials. There is
@@ -24,7 +26,7 @@ refresh-generation coordinator. Failed responses close before refresh; safe read
 can replay once after coordinated token rotation. Token-save failures stop replay.
 Camera requests and SDK-wide headers are unchanged.
 
-JSON response policy: 1 MiB accepted bytes, depth 32, 50,000 nodes, verified TLS,
+JSON response policy: 1 MiB accepted bytes, depth 32, 100,000 nodes, verified TLS,
 no redirects or compressed responses, ten-second requests, at most two active
 reads. History uses one active request and at most two pending/coalesced keys;
 recovery reads retain admission priority. Whole-operation deadlines include slot
@@ -43,7 +45,8 @@ Inventory refresh registers its completion waiter before request admission and
 requires a complete matching current-epoch list after sending. Identical lists
 refresh receipt metadata without fabricating semantic changes. Partial initial
 sync gets bounded retries; healthy connections reconcile inventory every five
-minutes. Manual refresh has a five-second cooldown. Manual refresh/preflight also
+minutes. Resume invalidates observations and starts a fresh read when Linux
+boot time advances ahead of the event loop clock. Manual refresh has a five-second cooldown. Manual refresh/preflight also
 reconcile bounded Alarm-only device/location discovery without replacing the
 camera SDK's device objects. Location names are optional. An incomplete hub read
 blocks new commands and revokes pending approvals while existing connections

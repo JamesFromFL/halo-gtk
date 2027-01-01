@@ -167,6 +167,12 @@ def parse_history(
         # Entity type/ID is not a person's display name. No enrichment POST.
         unique_types = tuple(dict.fromkeys(types))
         kind, title = _TITLES.get(unique_types[0], ("other", "Unrecognized Alarm event"))
+        if (
+            kind == "other"
+            and unique_types[0].startswith("security-panel.")
+            and "alarm" in unique_types[0].lower()
+        ):
+            kind, title = "alarm", "Panel alarm update"
         if len(unique_types) > 1:
             kind, title = "other", "Multiple Alarm updates"
         partial = occurred is None or any(t not in _TITLES for t in unique_types)

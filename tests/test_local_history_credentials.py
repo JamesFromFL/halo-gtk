@@ -8,6 +8,12 @@ from halo_gtk import secret_store as store
 
 
 class FakeSecret:
+    class SearchFlags:
+        ALL = 2
+
+    def password_search_sync(self, *args):
+        return []
+
     COLLECTION_DEFAULT = "default"
 
     def __init__(self):

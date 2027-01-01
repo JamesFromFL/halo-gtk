@@ -132,10 +132,42 @@ def _schema():
     )
 
 
+def _read_saved_value(Secret, attributes):
+    value = Secret.password_lookup_sync(_schema(), dict(attributes), None)
+    if value is None and Secret.password_search_sync(
+        _schema(), dict(attributes), Secret.SearchFlags.ALL, None
+    ):
+        raise SecretStoreError("Saved sign-in is locked or access was dismissed")
+    return value
+
+
+def installation_id(legacy: str | None) -> str:
+    """Pin a per-installation identity, preserving the SDK identity on upgrade."""
+    Secret = _secret_module()
+    attributes = {"service": "ring", "account": "installation-id"}
+    saved = _read_saved_value(Secret, attributes)
+    if saved is not None:
+        try:
+            return str(uuid.UUID(saved))
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise SecretStoreError("Invalid stored installation identity") from exc
+    identity = str(uuid.UUID(legacy)) if legacy else str(uuid.uuid4())
+    if not Secret.password_store_sync(
+        _schema(),
+        attributes,
+        Secret.COLLECTION_DEFAULT,
+        "Halo installation identity",
+        identity,
+        None,
+    ):
+        raise SecretStoreError("Could not store the Halo installation identity")
+    return identity
+
+
 def load_ring_token() -> dict[str, Any] | None:
     """Load the Ring OAuth token from Secret Service."""
     Secret = _secret_module()
-    raw_token = Secret.password_lookup_sync(_schema(), dict(_ATTRIBUTES), None)
+    raw_token = _read_saved_value(Secret, _ATTRIBUTES)
     if raw_token:
         try:
             token = json.loads(raw_token)

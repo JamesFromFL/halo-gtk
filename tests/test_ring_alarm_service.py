@@ -228,7 +228,7 @@ async def test_public_service_api_reports_no_system_and_stops_cleanly():
     assert service.snapshot.generation == 7
     assert service.snapshot.locations == ()
 
-    await service.request_refresh()
+    await service.refresh()
     stop.set()
     await task
     assert service.snapshot.status is AlarmServiceStatus.STOPPED
@@ -679,13 +679,14 @@ async def test_reconciliation_never_shortens_server_retry_after():
         lambda _: None,
         transport_factory=lambda *_: transport,
         poll_interval=0.001,
+        refresh_timeout=0.01,
         jitter=lambda _: 0.01,
     )
     task = asyncio.create_task(service.run(stop))
     try:
         await _wait_until(lambda: bool(transport.calls))
         await service.reconcile(seeds)
-        await service.request_refresh()
+        await service.refresh("location-1", force=True)
         await asyncio.wait_for(task, timeout=1)
         assert transport.calls[1] - transport.calls[0] >= 0.03
     finally:
@@ -741,6 +742,65 @@ async def test_partial_device_batch_preserves_alarm_then_requires_inventory(inve
         assert (
             service.snapshot.find_location("location-1").inventory is AlarmInventoryStatus.COMPLETE
         )
+    finally:
+        stop.set()
+        await task
+
+
+def test_failed_publication_retries_without_logging_household_details(caplog):
+    snapshots = []
+
+    def publish(snapshot):
+        if not snapshots:
+            snapshots.append(None)
+            raise ValueError("private fixture")
+        snapshots.append(snapshot)
+
+    service = RingAlarmService(_Gateway(), (), publish)
+    service._publish(status=AlarmServiceStatus.OFFLINE)
+    service._publish(status=AlarmServiceStatus.OFFLINE)
+    assert snapshots == [None, service.snapshot]
+    assert "ValueError" in caplog.text and "private fixture" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_unrelated_refresh_leaves_other_homes_backoff_alone():
+    attempts = []
+
+    class Offline:
+        assets = ()
+        connected = False
+
+        async def connect_once(self, **kwargs):
+            attempts.append(True)
+            raise AlarmTransportError("offline")
+
+        async def close(self):
+            pass
+
+    active = _StreamingTransport(
+        (AlarmTicketAsset("asset-1", "base_station_v1", "online"),),
+        (DeviceInfoDocList("asset-1", (_panel(),)),),
+    )
+    seeds = (AlarmLocationSeed("offline"), AlarmLocationSeed("active"))
+    service = RingAlarmService(
+        _Gateway(),
+        seeds,
+        lambda _: None,
+        transport_factory=lambda _, seed: Offline() if seed.location_id == "offline" else active,
+        poll_interval=0.001,
+        reconnect_min=30,
+        reconnect_max=30,
+        refresh_timeout=0.01,
+    )
+    stop = asyncio.Event()
+    task = asyncio.create_task(service.run(stop))
+    try:
+        await _wait_until(lambda: bool(attempts) and active.connected)
+        await service.refresh("active", force=True)
+        await service.reconcile(seeds)
+        await asyncio.sleep(0.01)
+        assert len(attempts) == 1
     finally:
         stop.set()
         await task

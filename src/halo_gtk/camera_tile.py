@@ -493,7 +493,11 @@ class CameraTile(Gtk.Frame):
             self._displayed_obscured = None
             loaded = True
         except Exception as exc:
-            _log.debug("CameraTile.set_snapshot failed for %s: %s", self.device.name, exc)
+            _log.debug(
+                "CameraTile.set_snapshot failed for %s: %s",
+                device_names.ring_name(self.device),
+                exc,
+            )
 
         if not self._show_snapshot_timer or origin == "obscured":
             self._timer_label.set_visible(False)
@@ -671,7 +675,11 @@ class CameraTile(Gtk.Frame):
         except StreamLimitExceeded:
             raise
         except Exception as exc:
-            _log.debug("Failed to start monitoring stream for %s: %s", self.device.name, exc)
+            _log.debug(
+                "Failed to start monitoring stream for %s: %s",
+                device_names.ring_name(self.device),
+                exc,
+            )
             self._stream_start_failed = True
             self._set_stream_state("Stream failed", "dialog-error-symbolic", "offline")
             return False

@@ -416,3 +416,9 @@ async def test_aggregate_coverage_counts_partial_rows_across_pages():
     assert page.source_rows == 3 and page.unsupported_rows == 1
     assert len(page.events) == 2
     assert page.status is AlarmHistoryStatus.PARTIAL and page.truncated
+
+
+def test_future_panel_alarm_impulses_have_a_generic_alarm_label():
+    event = parsed([row("security-panel.fixture-alarm")]).events[0]
+    assert event.kind == "alarm" and "Unrecognized" not in event.title
+    assert parsed([row("sensor.fixture-alarm")]).events[0].kind == "other"

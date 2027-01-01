@@ -60,7 +60,7 @@ class View(SimpleNamespace):
 
 
 class Client:
-    def alarm_history_result_available(self, _location):
+    def alarm_history_result_available(self, _location, *, displayed=False):
         return True
 
     def get_alarm_snapshot(self):
@@ -411,3 +411,22 @@ def test_alarm_rows_use_literal_text_and_no_camera_action(monkeypatch):
     assert constructed[0].use_markup is False
     assert constructed[0]._alarm_history_event.event_id is None
     assert "Ring cloud history" in constructed[0].subtitle
+
+
+def test_temporary_cloud_gap_keeps_previously_authorized_rows_and_selection(monkeypatch):
+    client = Client()
+    client.alarm_history_result_available = lambda location, *, displayed=False: displayed
+    obj = view(client)
+    monkeypatch.setattr(alarm_history, "get_client", lambda: client)
+    cached = AlarmHistoryPage(
+        "loc",
+        (event(),),
+        AlarmHistoryStatus.UNAVAILABLE,
+        from_cache=True,
+        stale=True,
+        message="Showing previously retrieved events.",
+    )
+    obj._finish(cached, client, 1, obj._cancel, False)
+    assert obj._active and obj._location_id == "loc" and obj._events
+    assert "previously retrieved" in obj._message.text
+    assert "account changed" not in obj._message.text

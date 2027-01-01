@@ -408,7 +408,9 @@ class AlarmHistoryView(Gtk.Box):
                 and not (
                     client.saved_alarm_history_available(page.location_id)
                     if getattr(self, "_saved_mode", False)
-                    else client.alarm_history_result_available(page.location_id)
+                    else client.alarm_history_result_available(
+                        page.location_id, displayed=page.from_cache and page.stale
+                    )
                 )
             )
         ):

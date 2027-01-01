@@ -22,7 +22,6 @@ from halo_gtk.alarm.models import (
     AlarmLockState,
     AlarmMode,
     AlarmPhase,
-    AlarmServiceStatus,
     AlarmSignal,
     AlarmWriteAuthorization,
     TriState,
@@ -826,30 +825,11 @@ class AlarmStateStore:
         self._monotonic_clock = monotonic_clock
         self._generation = generation
         self._revision = 0
-        self._status = AlarmServiceStatus.STOPPED
-        self._error_code: str | None = None
         self._locations: dict[str, _LocationState] = {}
         self._snapshot = empty_alarm_snapshot(generation)
 
     @property
     def snapshot(self) -> AlarmAccountSnapshot:
-        return self._snapshot
-
-    def set_service_status(
-        self,
-        status: AlarmServiceStatus,
-        *,
-        error_code: str | None = None,
-    ) -> AlarmAccountSnapshot:
-        if not isinstance(status, AlarmServiceStatus):
-            raise ValueError("status must be an AlarmServiceStatus")
-        if error_code is not None and (not isinstance(error_code, str) or len(error_code) > 128):
-            raise ValueError("error_code must be a bounded string or None")
-        if self._status is status and self._error_code == error_code:
-            return self._snapshot
-        self._status = status
-        self._error_code = error_code
-        self._publish(self._clock())
         return self._snapshot
 
     def register_location(
@@ -1275,10 +1255,8 @@ class AlarmStateStore:
         self._snapshot = AlarmAccountSnapshot(
             generation=self._generation,
             revision=self._revision,
-            status=self._status,
             locations=locations,
             updated_at=now,
-            error_code=self._error_code,
         )
 
     def _location_snapshot(self, location: _LocationState) -> AlarmLocationSnapshot:
@@ -1408,7 +1386,10 @@ def _validate_store_id(value: str, label: str) -> None:
 def _bounded_text(value: object, limit: int) -> str:
     if not isinstance(value, str):
         return ""
-    cleaned = "".join(character if ord(character) >= 32 else " " for character in value)
+    cleaned = "".join(
+        "�" if 0xD800 <= ord(character) <= 0xDFFF else character if ord(character) >= 32 else " "
+        for character in value
+    )
     return cleaned[:limit]
 
 

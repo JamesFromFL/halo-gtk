@@ -36,6 +36,41 @@ def _log_dir() -> Path:
     return storage_paths.state_dir()
 
 
+class _PrivateLogHandler(RotatingFileHandler):
+    def _open(self):
+        def open_private(path, flags):
+            fd = os.open(path, flags | os.O_NOFOLLOW, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                os.close(fd)
+                raise
+            return fd
+
+        return open(
+            self.baseFilename,
+            self.mode,
+            encoding=self.encoding,
+            errors=self.errors,
+            opener=open_private,
+        )
+
+
+def _private_log_handler(log_dir: Path):
+    log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = os.open(log_dir, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(directory, 0o700)
+    finally:
+        os.close(directory)
+    return _PrivateLogHandler(
+        log_dir / "halo-gtk.log",
+        maxBytes=_LOG_MAX_BYTES,
+        backupCount=_LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
+
+
 def _setup_logging() -> None:
     """Log warnings to stderr and verbose app diagnostics to a rotating file."""
     level = logging.DEBUG if os.environ.get("HALO_DEBUG") == "1" else logging.WARNING
@@ -50,14 +85,7 @@ def _setup_logging() -> None:
     root.addHandler(console)
 
     try:
-        log_dir = _log_dir()
-        log_dir.mkdir(parents=True, exist_ok=True)
-        file_handler = RotatingFileHandler(
-            log_dir / "halo-gtk.log",
-            maxBytes=_LOG_MAX_BYTES,
-            backupCount=_LOG_BACKUP_COUNT,
-            encoding="utf-8",
-        )
+        file_handler = _private_log_handler(_log_dir())
         file_handler.setLevel(level)
         file_handler.setFormatter(formatter)
         root.addHandler(file_handler)

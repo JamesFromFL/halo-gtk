@@ -12,6 +12,11 @@ The file uses hashed keys and mode 0600. The lock gates Halo writes; it does not
 enforce a brightness value against Ring, other applications, or physical users.
 Saving permission never sends a device command.
 
+If Halo cannot verify the account's devices, live reports can still arrive.
+A pending brightness change loses its authorization. Halo rejects it before
+handoff or reports an unknown outcome if it was already sent. Restoring
+access never resends the request.
+
 The command uses the existing authenticated Alarm socket and the exact CLAP
 `DeviceInfoSet` body `[{"zid": "…", "device": {"v1": {"brightness": 0.5}}}]`.
 Current owner authorization, exact `base_station_v1` identity, connection epoch, complete

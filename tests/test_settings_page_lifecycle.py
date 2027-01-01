@@ -232,6 +232,17 @@ def test_delayed_account_email_result_does_not_overwrite_new_account(monkeypatch
     assert page._account_email_loading is True
 
 
+def test_successful_sign_out_explains_local_scope():
+    page = SettingsPage.__new__(SettingsPage)
+    messages = []
+    page._set_account_buttons_sensitive = lambda *_: None
+    page._set_account_message = messages.append
+    page.refresh = lambda: None
+    page._refresh_main_window = lambda: None
+    page._finish_logout(None)
+    assert "this computer" in messages[0] and "Control Center" in messages[0]
+
+
 def test_portalless_choosers_live_until_response_and_release(monkeypatch, tmp_path):
     import gc
     import weakref

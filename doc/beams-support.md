@@ -29,7 +29,9 @@ implementation and the pinned [Homebridge Ring Beams implementation](https://git
   exact location, and explicit `role: owner`. That positive integer ID must
   match the current ticket asset's unique `doorbot_id`. Missing, ambiguous,
   shared, or stale ownership cannot authorize a write. Owning a base station
-  does not establish ownership of a bridge, or vice versa.
+  does not establish ownership of a bridge, or vice versa. A gap in device
+  discovery clears owner evidence and invalidates pending requests, even
+  if access returns before the socket sends or reports the result.
 - Bridge and light must be online, with a complete current inventory, exact
   boolean `on`, and `commStatus: ok`. Inventory, field receipts, and owner
   evidence expire after 120 seconds, including computer suspend.

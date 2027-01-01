@@ -35,6 +35,7 @@ def refresh_account_windows(app) -> None:
 
     client = get_client()
     if getattr(app, "_tray", None) and client is not None and client.is_authenticated:
+        app._restore_notified = False
         app._tray.set_attention()
         app.withdraw_notification("ring-session")
     main = app.get_main_window()
@@ -58,6 +59,7 @@ class RingApplication(Adw.Application):
         self._quitting = False
         self._restore_thread: threading.Thread | None = None
         self._restore_retry_id = 0
+        self._restore_notified = False
         self._restore_retry_attempt = 0
         self._restore_retry_generation: int | None = None
         self._network_handler = 0
@@ -196,7 +198,21 @@ class RingApplication(Adw.Application):
         from halo_gtk.ring_client import get_client
 
         win = self.get_main_window()
-        if not self._quitting and get_client() is None and win is not None and win.get_visible():
+        if self._quitting or get_client() is not None:
+            return GLib.SOURCE_REMOVE
+        if getattr(self, "_start_background", False) and not (win and win.get_visible()):
+            if not getattr(self, "_restore_notified", False):
+                message = (
+                    "Ring alerts are offline. Retrying automatically."
+                    if self.restore_retry_pending()
+                    else "Open Halo to restore your Ring sign-in."
+                )
+                self._tray.set_attention(message)
+                notice = Gio.Notification.new("Ring alerts are offline")
+                notice.set_body(message)
+                self.send_notification("ring-session", notice)
+                self._restore_notified = True
+        elif win is not None and win.get_visible():
             if account_recovery.cleanup_pending():
                 win.show_toast(
                     "Saved sign-in cleanup is incomplete. Automatic sign-in is paused.",
@@ -228,7 +244,7 @@ class RingApplication(Adw.Application):
             )
             self._restore_retry_id = GLib.timeout_add_seconds(delay, self._retry_restore)
             self._show_restore_error()
-        elif account_recovery.cleanup_pending():
+        elif account_recovery.cleanup_pending() or getattr(self, "_start_background", False):
             self._show_restore_error()
         return GLib.SOURCE_REMOVE
 

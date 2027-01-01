@@ -27,6 +27,7 @@ gi.require_version("Gtk", "4.0")
 from aiortc.mediastreams import MediaStreamError  # noqa: E402
 from gi.repository import GLib, Gst, Gtk  # noqa: E402
 
+from halo_gtk import device_names  # noqa: E402
 from halo_gtk.camera_privacy import PrivacyLease, privacy_time  # noqa: E402
 from halo_gtk.frame_timing import FrameClock  # noqa: E402
 from halo_gtk.power_status import camera_on_battery  # noqa: E402
@@ -860,7 +861,7 @@ class LiveStreamView(Gtk.Box):
             started = True
             _log.debug(
                 "WebRTC stream initiated for %s (session %s)",
-                resources.device.name,
+                device_names.ring_name(resources.device),
                 resources.session_id[:8],
             )
         except asyncio.CancelledError:
@@ -869,7 +870,9 @@ class LiveStreamView(Gtk.Box):
         except Exception as exc:
             terminal_message = f"Failed to connect: {exc}"
             if self._is_current_resources(resources):
-                _log.warning("Stream start failed for %s: %s", resources.device.name, exc)
+                _log.warning(
+                    "Stream start failed for %s: %s", device_names.ring_name(resources.device), exc
+                )
         finally:
             if start_task is not None:
                 resources.tasks.discard(start_task)

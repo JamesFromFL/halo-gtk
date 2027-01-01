@@ -491,6 +491,12 @@ stored through desktop Secret Service.
 
 ### Sign-in and settings recovery
 
+Halo keeps a stable installation identity in Secret Service, separate from
+the saved session. On upgrade, restoring a saved account retains the SDK’s
+current device identity. Logging out clears sign-in on this computer. To
+remove access at Ring, use Authorized Client Devices in Ring Control Center.
+
+A failed background restore shows one desktop notice and marks the tray.
 Temporary startup failures retry automatically with increasing delays of up
 to five minutes. An available network can trigger an earlier retry. Account
 settings show the last recorded event connection. A rejected sign-in needs

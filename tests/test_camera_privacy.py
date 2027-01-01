@@ -658,7 +658,9 @@ async def test_sign_in_and_receipts_are_independent_of_dings_and_groups(monkeypa
         def devices(self):
             return SimpleNamespace(all_devices=[device])
 
+    monkeypatch.setattr(ring_client, "installation_id", lambda legacy: "fixture")
     auth = SimpleNamespace(
+        hardware_id="fixture",
         async_fetch_token=AsyncMock(return_value={}),
         get_hardware_id=lambda: "fixture",
         async_close=AsyncMock(),

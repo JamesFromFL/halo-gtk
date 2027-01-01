@@ -50,7 +50,7 @@ from datetime import datetime
 from functools import partial, wraps
 from typing import Any
 
-from halo_gtk import account_recovery, push_listener
+from halo_gtk import account_recovery, device_names, push_listener
 from halo_gtk.alarm.events import (
     MAX_PENDING_EVENTS,
     AlarmEvent,
@@ -130,6 +130,7 @@ from halo_gtk.secret_store import (
     clear_ring_event_credentials,
     clear_ring_token,
     history_profile_for_account,
+    installation_id,
     load_ring_account_email,
     load_ring_event_credentials,
     load_ring_token,
@@ -920,16 +921,15 @@ class RingClient:
 
         try:
             ring = _prepare_ring(auth)
+            auth.hardware_id = await asyncio.wrap_future(
+                _credential_worker.submit(installation_id, None)
+            )
             # May raise Requires2FAError or AuthenticationError — let propagate.
             token = await auth.async_fetch_token(username, password, otp_code)
             if self._pending_auth_token is None:
                 self._capture_auth_token(token)
 
-            _log.debug(
-                "OAuth token obtained — hardware_id=%s user_agent=%s",
-                auth.get_hardware_id(),
-                _APP_USER_AGENT,
-            )
+            _log.debug("OAuth token obtained")
             await self._async_read_devices(ring)
             self._finish_authentication(auth, ring)
             self._schedule_ancillary_refresh(ring)
@@ -953,6 +953,9 @@ class RingClient:
 
         try:
             ring = _prepare_ring(auth)
+            auth.hardware_id = await asyncio.wrap_future(
+                _credential_worker.submit(installation_id, auth.hardware_id)
+            )
 
             # A cached token that expired (and whose refresh failed) raises
             # AuthenticationError here — let it propagate so init_client_from_cache()
@@ -2219,7 +2222,9 @@ class RingClient:
         try:
             history = await device.async_history(limit=1)
             if not history:
-                _log.debug("No history for %s; using cached snapshot", device.name)
+                _log.debug(
+                    "No history for %s; using cached snapshot", device_names.ring_name(device)
+                )
                 return await self._async_cached_snapshot_bytes(device.id)
 
             event_id = history[0].get("id")
@@ -2228,7 +2233,9 @@ class RingClient:
 
             history_snapshot = await self._async_history_snapshot_bytes(history[0])
             if history_snapshot:
-                _log.debug("Fetched history snapshot preview for %s", device.name)
+                _log.debug(
+                    "Fetched history snapshot preview for %s", device_names.ring_name(device)
+                )
                 return history_snapshot
 
             url = await device.async_recording_url(event_id)
@@ -2237,10 +2244,12 @@ class RingClient:
                 return await self._async_cached_snapshot_bytes(device.id)
 
             png_bytes = await self._preview.recording(url)
-            _log.debug("Decoded first frame from recording for %s", device.name)
+            _log.debug("Decoded first frame from recording for %s", device_names.ring_name(device))
             return png_bytes if self._preview_is_current() else None
         except Exception as exc:
-            _log.debug("Latest event preview failed for %s: %s", device.name, exc)
+            _log.debug(
+                "Latest event preview failed for %s: %s", device_names.ring_name(device), exc
+            )
             return await self._async_cached_snapshot_bytes(device.id)
 
     def event_history(
@@ -2476,7 +2485,9 @@ class RingClient:
                 frame = await asyncio.to_thread(session.get_current_frame_png)
                 if frame is not None and self._preview_is_current():
                     return frame
-            return await self._async_cached_snapshot_bytes(device.id, device_name=device.name)
+            return await self._async_cached_snapshot_bytes(
+                device.id, device_name=device_names.ring_name(device)
+            )
 
         session = active_session_for_device(device)
         if session is not None:
@@ -2517,9 +2528,13 @@ class RingClient:
                         image = await self._preview.normalize_image(data)
                         return image if self._preview_is_current() else None
         except Exception as exc:
-            _log.debug("Notification snapshot fetch failed for %s: %s", device.name, exc)
+            _log.debug(
+                "Notification snapshot fetch failed for %s: %s", device_names.ring_name(device), exc
+            )
 
-        return await self._async_cached_snapshot_bytes(device.id, device_name=device.name)
+        return await self._async_cached_snapshot_bytes(
+            device.id, device_name=device_names.ring_name(device)
+        )
 
     @_bounded_preview
     async def _async_cached_snapshot_bytes(

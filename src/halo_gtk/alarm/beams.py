@@ -271,6 +271,9 @@ class BeamsController:
         if self._pending is not None:
             return BeamsResult("rejected", "lighting-busy")
         key = (location_id, asset_id, zid)
+        if self._service._discovery_incomplete:
+            return BeamsResult("rejected", "discovery-unavailable")
+        discovery_epoch = self._service._discovery_epoch
         runtime = self._service._runtimes.get(location_id)
         observed = self._observed.get(key)
         if runtime is None or observed is None:
@@ -283,7 +286,7 @@ class BeamsController:
 
         @contextlib.contextmanager
         def admission():
-            with self._service._command_admission():
+            with self._service._device_command_admission(discovery_epoch):
                 self._lighting.admission(reservation)
                 _, _, device = self._device(key)
                 if (
@@ -306,7 +309,7 @@ class BeamsController:
                     asset_id, zid, duration, epoch=runtime.epoch, admission=admission
                 )
                 if await asyncio.shield(pending[3]):
-                    with self._service._command_admission():
+                    with self._service._device_command_admission(discovery_epoch):
                         self._lighting.admission(reservation)
                         _, _, device = self._device(key)
                         current = (

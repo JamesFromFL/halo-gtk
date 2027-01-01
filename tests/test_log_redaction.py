@@ -53,3 +53,28 @@ def test_redacting_formatter_sanitizes_rendered_log_arguments():
     rendered = formatter.format(record)
 
     assert rendered == "WARNING request failed: https://example.test/path?<redacted>"
+
+
+def test_redaction_hides_email_hardware_and_push_credentials():
+    result = redact_text(
+        'user@host.test hardware_id=sensitive1 {"p256dh":"sensitive2",'
+        '"auth":"sensitive3","private_key":"sensitive4","security_token":"sensitive5"}'
+    )
+    assert "sensitive" not in result
+    assert "user@" not in result
+
+
+def test_log_rotation_keeps_the_directory_and_files_private(tmp_path):
+    import stat
+
+    from halo_gtk import __main__ as entry
+
+    directory = tmp_path / "state"
+    directory.mkdir(mode=0o755)
+    handler = entry._private_log_handler(directory)
+    try:
+        handler.doRollover()
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+        assert [stat.S_IMODE(file.stat().st_mode) for file in directory.iterdir()] == [0o600, 0o600]
+    finally:
+        handler.close()

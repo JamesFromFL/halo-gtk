@@ -541,7 +541,9 @@ class FocusedLivePage(Gtk.Box):
                             device, cancel_event=cancel_event
                         )
             except Exception as exc:
-                _log.debug("Focused still snapshot failed for %s: %s", device.name, exc)
+                _log.debug(
+                    "Focused still snapshot failed for %s: %s", device_names.ring_name(device), exc
+                )
             if png_bytes and not cancel_event.is_set():
                 GLib.idle_add(
                     self._set_loaded_still, device_id, bytes(png_bytes), generation, lease
@@ -916,7 +918,7 @@ class FocusedLivePage(Gtk.Box):
         return GLib.SOURCE_REMOVE
 
     def _present_device_command_error(self, heading: str, device, error: Exception) -> None:
-        _log.warning("%s for %s: %s", heading, device.name, error)
+        _log.warning("%s for %s: %s", heading, device_names.ring_name(device), error)
         summary = device_commands.command_failure_summary(device_names.display_name(device), error)
         dialog = Adw.AlertDialog(
             heading=heading,

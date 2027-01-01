@@ -109,6 +109,13 @@ async def request(service, lighting, duration=60, *, intent=None, revision=None)
     )
 
 
+async def discovery_gap(service, *, restore):
+    await service.reconcile(None)
+    if restore:
+        await service.reconcile((AlarmLocationSeed(IDENTITY[0]),))
+        service.beams.update_owners(OWNER)
+
+
 def test_bridge_only_discovery_and_alarm_ownership_are_separate():
     bridge = {"id": 123, "location_id": "home", "role": "owner", "owned": True}
     seeds = location_seeds_from_hubs(
@@ -239,7 +246,17 @@ async def test_unknown_model_or_unqualified_report_is_read_only(fields):
 
 
 @pytest.mark.parametrize(
-    "mutation", ["age", "global-write", "local-revoke", "revision", "owner-revoke", "runtime"]
+    "mutation",
+    [
+        "age",
+        "global-write",
+        "local-revoke",
+        "revision",
+        "owner-revoke",
+        "runtime",
+        "discovery",
+        "restored",
+    ],
 )
 async def test_each_send_boundary_fence(mutation):
     service, transport, lighting, clock, stop, task = await start()
@@ -257,6 +274,8 @@ async def test_each_send_boundary_fence(mutation):
             await transport.on_message(DeviceInfoDocUpdate("asset-1", (lamp(name="New name"),)))
         elif mutation == "owner-revoke":
             service.beams.update_owners([])
+        elif mutation in ("discovery", "restored"):
+            await discovery_gap(service, restore=mutation == "restored")
         else:
             service._runtimes["location-1"].epoch += 1
         await original(*args, **kwargs)
@@ -270,7 +289,8 @@ async def test_each_send_boundary_fence(mutation):
 
 
 @pytest.mark.parametrize(
-    "mutation", ["offline", "owner", "epoch", "account", "contradiction", "lighting"]
+    "mutation",
+    ["offline", "owner", "epoch", "account", "contradiction", "lighting", "discovery", "restored"],
 )
 async def test_report_wakeup_cannot_confirm_retired_or_contradicted_state(mutation):
     admitted = [True]
@@ -291,6 +311,8 @@ async def test_report_wakeup_cannot_confirm_retired_or_contradicted_state(mutati
             await transport.on_message(DeviceInfoDocUpdate("asset-1", (lamp(commStatus="down"),)))
         elif mutation == "owner":
             service.beams.update_owners([])
+        elif mutation in ("discovery", "restored"):
+            await discovery_gap(service, restore=mutation == "restored")
         elif mutation == "epoch":
             service._runtimes["location-1"].epoch += 1
         elif mutation == "account":
@@ -426,3 +448,18 @@ def test_malformed_local_policy_fails_disabled(tmp_path, text):
     path = tmp_path / "beams.json"
     path.write_text(text)
     assert not BeamsPreferences(path).get("owner", *IDENTITY).enabled
+
+
+async def test_failed_discovery_clears_beams_owner_until_an_explicit_owner_read():
+    service, transport, lighting, _, stop, task = await start()
+    try:
+        await service.reconcile(None)
+        assert light(service).reason == "owner-unavailable"
+        await service.reconcile((AlarmLocationSeed(IDENTITY[0]),))
+        assert light(service).reason == "owner-unavailable"
+        assert (await request(service, lighting)).status == "rejected"
+        assert not transport.send_calls
+        service.beams.update_owners(OWNER)
+        assert light(service).reason is None
+    finally:
+        await _stop(stop, task)

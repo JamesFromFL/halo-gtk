@@ -54,6 +54,14 @@ async def request(service, value=75, *, intent=None, revision=None):
     )
 
 
+async def discovery_gap(service, *, restore):
+    await service.reconcile(None)
+    if restore:
+        await service.reconcile(
+            (AlarmLocationSeed(IDENTITY[0], write_authorization=AlarmWriteAuthorization.ALLOWED),)
+        )
+
+
 def motion_frame(*, list_message=False, general_zid="keypad-1", impulses=None):
     return json.dumps(
         {
@@ -261,7 +269,8 @@ async def test_matching_brightness_with_offline_or_unknown_communication_never_c
 
 
 @pytest.mark.parametrize(
-    "change", ["account", "runtime", "authorization", "brightness", "local-lock"]
+    "change",
+    ["account", "runtime", "authorization", "brightness", "local-lock", "discovery", "restored"],
 )
 async def test_confirmation_rechecks_current_account_runtime_and_report_after_wakeup(change):
     current = [True]
@@ -290,6 +299,8 @@ async def test_confirmation_rechecks_current_account_runtime_and_report_after_wa
             service._store.register_location(
                 "location-1", write_authorization=AlarmWriteAuthorization.UNKNOWN
             )
+        elif change in ("discovery", "restored"):
+            await discovery_gap(service, restore=change == "restored")
         elif change == "brightness":
             await transport.on_message(DeviceInfoDocUpdate(asset, (keypad(brightness=0.1),)))
         else:
@@ -339,7 +350,7 @@ async def test_unqualified_requests_never_reach_socket(condition):
         await _stop(stop, task)
 
 
-@pytest.mark.parametrize("change", ["cancel", "stale", "epoch"])
+@pytest.mark.parametrize("change", ["cancel", "stale", "epoch", "discovery", "restored"])
 async def test_queued_command_rechecks_intent_freshness_and_epoch_before_send(change):
     now = [100.0]
     service, transport, stop, task = await _start_service(
@@ -354,6 +365,7 @@ async def test_queued_command_rechecks_intent_freshness_and_epoch_before_send(ch
         await release.wait()
         with admission():
             sent.append(True)
+            raise RuntimeError("unexpected socket handoff")
 
     transport.send_keypad_brightness = send
     try:
@@ -364,6 +376,8 @@ async def test_queued_command_rechecks_intent_freshness_and_epoch_before_send(ch
             intent.cancel()
         elif change == "stale":
             now[0] += 121
+        elif change in ("discovery", "restored"):
+            await discovery_gap(service, restore=change == "restored")
         else:
             service._runtimes["location-1"].epoch += 1
         release.set()
@@ -438,3 +452,40 @@ async def test_typed_transport_requires_base_station_and_final_admission(unquali
         {"zid": "keypad", "device": {"v1": {"brightness": 0.25}}}
     ]
     await transport.close()
+
+
+async def test_old_connection_cannot_block_next_keypad_brightness():
+    service, transport, stop, task = await _start_service((_panel(), full_keypad()))
+
+    async def send(asset, zid, value, *, epoch, admission):
+        with admission():
+            service._runtimes["location-1"].epoch += 1
+            raise RuntimeError("connection lost")
+
+    transport.send_keypad_brightness = send
+    try:
+        result = await request(service)
+        assert result.possibly_sent
+        assert not service.keypads._uncertain
+    finally:
+        await _stop(stop, task)
+
+
+async def test_missing_discovery_revokes_keypad_permission_but_keeps_live_reports():
+    service, transport, stop, task = await _start_service((_panel(), full_keypad()))
+    try:
+        await service.reconcile(None)
+        await transport.on_message(parse_clap_frame(motion_frame()))
+        assert device(service).keypad_proximity is TriState.ACTIVE
+        location = service.snapshot.find_location(IDENTITY[0])
+        assert location.write_authorization is AlarmWriteAuthorization.UNKNOWN
+        result = await request(service)
+        assert result.status == "rejected" and not result.possibly_sent
+        assert result.code == "discovery-unavailable"
+        await service.reconcile(
+            (AlarmLocationSeed(IDENTITY[0], write_authorization=AlarmWriteAuthorization.ALLOWED),)
+        )
+        location = service.snapshot.find_location(IDENTITY[0])
+        assert location.write_authorization is AlarmWriteAuthorization.ALLOWED
+    finally:
+        await _stop(stop, task)

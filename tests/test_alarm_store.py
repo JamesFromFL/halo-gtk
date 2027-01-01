@@ -11,7 +11,6 @@ from halo_gtk.alarm.models import (
     AlarmLockState,
     AlarmMode,
     AlarmPhase,
-    AlarmServiceStatus,
     AlarmSignal,
     AlarmWriteAuthorization,
     TriState,
@@ -37,7 +36,6 @@ def _device(zid, device_type, **data):
 
 def _registered_store(*assets):
     store = AlarmStateStore(generation=3, clock=lambda: 1_700_000_000.0)
-    store.set_service_status(AlarmServiceStatus.SYNCING)
     store.register_location(
         "location-1",
         "Home",
@@ -1303,3 +1301,12 @@ def test_lost_connection_preserves_last_report_time_without_replaying_alert(alar
     )
     fresh = store.apply_message("location-1", DeviceInfoDocList("hub", (clear,)), epoch)
     assert "Last reported" not in _location_state_title(fresh.locations[0])
+
+
+def test_truncated_emoji_does_not_discard_a_panel_inventory():
+    store, epoch = _registered_store("hub")
+    panel = _device("panel", "security-panel", mode="all", name="Panel\ud800")
+    location = store.apply_message(
+        "location-1", DeviceInfoDocList("hub", (panel,)), epoch
+    ).locations[0]
+    assert location.security_panel.name == "Panel�"

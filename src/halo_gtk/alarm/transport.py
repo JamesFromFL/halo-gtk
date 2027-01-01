@@ -123,7 +123,13 @@ class RingAlarmTransport:
 
     @staticmethod
     def _new_session() -> aiohttp.ClientSession:
+        async def reject_redirect(*_args):
+            raise AlarmTransportError("websocket-redirect")
+
+        trace = aiohttp.TraceConfig()
+        trace.on_request_redirect.append(reject_redirect)
         return aiohttp.ClientSession(
+            trace_configs=[trace],
             timeout=aiohttp.ClientTimeout(total=None, connect=20, sock_connect=20),
             raise_for_status=True,
             cookie_jar=aiohttp.DummyCookieJar(),
@@ -466,6 +472,7 @@ def _build_wss_url(host: str, ticket: str) -> str:
     if (
         parsed.scheme != "wss"
         or parsed.hostname is None
+        or not parsed.hostname.endswith((".ring.com", ".rings.solutions"))
         or parsed.username is not None
         or parsed.password is not None
         or parsed.path

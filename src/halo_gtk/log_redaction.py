@@ -11,7 +11,9 @@ _URL_TRAILING_PUNCTUATION = ".,;:!?)]}"
 _SENSITIVE_KEY = (
     r"(?:authorization|access[_-]?token|refresh[_-]?token|oauth[_-]?token|"
     r"id[_-]?token|session[_-]?token|token|password|passwd|client[_-]?secret|"
-    r"api[_-]?key|authcode|ticket)"
+    r"api[_-]?key|authcode|ticket|hardware[_-]?id|email|security[_-]?token|"
+    r"private[_-]?key|public[_-]?key|p256dh|auth|auth[_-]?secret|"
+    r"registration[_-]?token|push[_-]?token|android[_-]?id|fcm[_-]?token)"
 )
 _AUTHORIZATION_RE = re.compile(
     rf"(?i)(\b{_SENSITIVE_KEY}\b\s*[:=]\s*)"
@@ -25,6 +27,7 @@ _QUOTED_VALUE_RE = re.compile(
     \2
     """
 )
+_EMAIL_RE = re.compile(r"[^\s@<>\"',;:=]+@[^\s@<>\"',;:=]+")
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+[a-z0-9._~+/=-]+")
 _JWT_RE = re.compile(r"\beyJ[a-zA-Z0-9_-]*\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\b")
 
@@ -36,6 +39,7 @@ def redact_text(value: object) -> str:
     text = _QUOTED_VALUE_RE.sub(r"\1\2<redacted>\2", text)
     text = _AUTHORIZATION_RE.sub(r"\1<redacted>", text)
     text = _BEARER_RE.sub("Bearer <redacted>", text)
+    text = _EMAIL_RE.sub("<redacted>", text)
     return _JWT_RE.sub("<redacted>", text)
 
 

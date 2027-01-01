@@ -19,7 +19,7 @@ from halo_gtk.alarm.provider import (
 from halo_gtk.alarm.transport import AlarmTransportError, RingAlarmTransport
 
 
-def _ticket(*, token="short-lived-ticket", host="alarm.example.test", assets=None):
+def _ticket(*, token="short-lived-ticket", host="fixture.prd.rings.solutions", assets=None):
     return {
         "ticket": token,
         "host": host,
@@ -248,7 +248,7 @@ async def test_transport_uses_authenticated_ticket_and_owned_wss_session():
     parsed = urlsplit(wss_url)
     assert (parsed.scheme, parsed.hostname, parsed.path) == (
         "wss",
-        "alarm.example.test",
+        "fixture.prd.rings.solutions",
         "/ws",
     )
     assert parse_qs(parsed.query) == {"authcode": ["short-lived-ticket"], "ack": ["false"]}
@@ -546,6 +546,24 @@ async def test_default_wss_session_has_no_auth_cookies_or_proxy_environment():
         assert not session.headers and session._default_auth is None
         assert session.trust_env is False
         session.cookie_jar.update_cookies({"private": "must-not-be-forwarded"})
-        assert not session.cookie_jar.filter_cookies("https://alarm.example.test")
+        assert not session.cookie_jar.filter_cookies("https://fixture.prd.rings.solutions")
     finally:
         await session.close()
+
+
+@pytest.mark.parametrize(
+    "host", ["example.test", "evilring.com", "ring.com.example.test", "127.0.0.1"]
+)
+def test_ticket_must_stay_on_a_ring_domain(host):
+    from halo_gtk.alarm.transport import _parse_ticket
+
+    with pytest.raises(AlarmTransportError):
+        _parse_ticket(_ticket(host=host))
+
+
+@pytest.mark.asyncio
+async def test_alarm_websocket_disallows_redirects():
+    async with RingAlarmTransport._new_session() as session:
+        assert session.trace_configs
+        with pytest.raises(AlarmTransportError):
+            await session.trace_configs[0].on_request_redirect.send(session, None, None)

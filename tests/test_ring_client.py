@@ -16,6 +16,11 @@ from halo_gtk.ring_client import RingClient, _extract_event_description, is_ring
 from tests.privacy_helpers import grant
 
 
+@pytest.fixture(autouse=True)
+def isolate_installation_identity(monkeypatch):
+    monkeypatch.setattr(ring_client, "installation_id", lambda legacy: legacy or "fixture")
+
+
 class _AncillaryUpdates:
     async def async_update_dings(self):
         pass
@@ -342,6 +347,8 @@ async def test_explicit_auth_closes_auth_when_two_factor_is_required(monkeypatch
     auth_instances = []
 
     class FakeAuth:
+        hardware_id = "fixture"
+
         def __init__(self, _user_agent, _token, token_updater):
             self.token_updater = token_updater
             self.closed = False
@@ -370,6 +377,8 @@ async def test_explicit_auth_persists_token_after_account_validation(monkeypatch
     saved_during_update = None
 
     class FakeAuth:
+        hardware_id = "fixture"
+
         def __init__(self, _user_agent, _token, token_updater):
             self.token_updater = token_updater
             self._token = {}
@@ -415,6 +424,8 @@ async def test_explicit_auth_closes_auth_when_account_validation_fails(monkeypat
     auth_instances = []
 
     class FakeAuth:
+        hardware_id = "fixture"
+
         def __init__(self, _user_agent, _token, token_updater):
             self.token_updater = token_updater
             self.closed = False
@@ -455,6 +466,8 @@ async def test_explicit_auth_closes_auth_when_token_persistence_fails(monkeypatc
     auth_instances = []
 
     class FakeAuth:
+        hardware_id = "fixture"
+
         def __init__(self, _user_agent, _token, token_updater):
             self.token_updater = token_updater
             self.closed = False
@@ -501,6 +514,8 @@ async def test_cached_auth_closes_auth_when_account_validation_fails(monkeypatch
     auth_instances = []
 
     class FakeAuth:
+        hardware_id = "fixture"
+
         def __init__(self, _user_agent, _token, token_updater):
             self.token_updater = token_updater
             self.closed = False

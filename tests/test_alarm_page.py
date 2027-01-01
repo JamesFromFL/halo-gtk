@@ -372,6 +372,8 @@ def test_client_binding_is_idempotent_and_replaces_subscription():
     callback = object()
     page = SimpleNamespace(
         _alarm_client=None,
+        _refresh_future=None,
+        _refresh_button=_ModeWidget(),
         _alarm_callback=callback,
         _invalidate_command_state=lambda: invalidations.append(True),
     )
@@ -623,7 +625,6 @@ def test_sensor_alarms_precede_mode_in_both_views_and_notifications(mode, signal
     from tests.test_alarm_store import DeviceInfoDocList, _device, _registered_store
 
     store, epoch = _registered_store(("base", "base_station_v1"))
-    store.set_service_status(AlarmServiceStatus.ONLINE)
     reducer = AlarmEventReducer()
     panel = _device("panel", "security-panel", mode=mode)
 
@@ -760,3 +761,37 @@ def test_entry_delay_takes_priority_over_previous_arming():
     )
     AlarmPage._refresh_mode_controls(page, location)
     assert "delay" in page._command_status.label
+
+
+def test_switching_accounts_reenables_alarm_refresh():
+    from unittest.mock import Mock
+
+    old, new = _Client(), _Client()
+    refresh = Mock()
+    page = SimpleNamespace(
+        _alarm_client=old,
+        _alarm_callback=object(),
+        _invalidate_command_state=lambda: None,
+        _refresh_future=refresh,
+        _refresh_button=_ModeWidget(),
+        _closed=False,
+    )
+    page._refresh_button.set_sensitive(False)
+    AlarmPage._bind_alarm_client(page, new)
+    assert page._refresh_future is None and page._refresh_button.sensitive
+    refresh.cancel.assert_called_once()
+    assert not AlarmPage._finish_refresh(page, old, "home", refresh)
+
+
+def test_forced_alarm_location_switch_retires_old_confirmation():
+    from unittest.mock import Mock
+
+    page = SimpleNamespace(
+        _selected_location_id="gone",
+        _location_model=Mock(),
+        _location_selector=Mock(),
+        _invalidate_command_state=Mock(),
+    )
+    AlarmPage._rebuild_location_selector(page, (_location(),))
+    assert page._selected_location_id == "home"
+    page._invalidate_command_state.assert_called_once()

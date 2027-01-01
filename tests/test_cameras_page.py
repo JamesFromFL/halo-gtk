@@ -759,6 +759,29 @@ def test_dragging_writes_only_on_save_and_failed_save_restores_wall(monkeypatch)
     assert len(errors) == 1 and "Could not save" in errors[0]
 
 
+def test_removed_camera_name_cannot_hide_command_error(monkeypatch):
+    from unittest.mock import Mock
+
+    from halo_gtk import cameras_page
+
+    class Removed:
+        id = 4
+
+        @property
+        def name(self):
+            raise KeyError("removed")
+
+    display = Mock()
+    monkeypatch.setattr(cameras_page.Adw, "AlertDialog", display)
+    CamerasPage._present_device_command_error(
+        SimpleNamespace(get_root=lambda: None),
+        "Could not update",
+        Removed(),
+        RuntimeError("offline"),
+    )
+    assert "offline" in display.call_args.kwargs["body"]
+
+
 def test_return_from_focus_restarts_cancelled_first_inventory_only(monkeypatch):
     from halo_gtk import cameras_page
 

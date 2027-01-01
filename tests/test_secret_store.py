@@ -8,6 +8,12 @@ from halo_gtk import secret_store
 
 
 class _FakeSecret:
+    class SearchFlags:
+        ALL = 2
+
+    def password_search_sync(self, *args):
+        return []
+
     COLLECTION_DEFAULT = "default"
 
     class SchemaFlags:
@@ -191,3 +197,24 @@ def test_save_event_credentials_rejects_cycles(monkeypatch):
 
     with pytest.raises(secret_store.SecretStoreError, match="invalid format"):
         secret_store.save_ring_event_credentials(credentials)
+
+
+@pytest.mark.parametrize("cached", [True, False])
+def test_installation_id_survives_changes_to_the_network_adapter(monkeypatch, cached):
+    fake = _FakeSecret()
+    monkeypatch.setattr(secret_store, "_secret_module", lambda: fake)
+    legacy = "506bc2d7-6d32-5111-b077-b905989882bf" if cached else None
+    first = secret_store.installation_id(legacy)
+    if cached:
+        assert first == legacy
+    assert first and first == secret_store.installation_id("f22ff4d6-82f5-5842-b586-a22b034d8607")
+    assert first == secret_store.installation_id(None)
+
+
+def test_locked_token_is_distinct_from_a_missing_token(monkeypatch, tmp_path):
+    fake = _FakeSecret()
+    monkeypatch.setattr(secret_store, "_secret_module", lambda: fake)
+    monkeypatch.setattr(secret_store, "LEGACY_TOKEN_CACHE_PATH", tmp_path / "token.cache")
+    fake.password_search_sync = lambda *_: [object()]
+    with pytest.raises(secret_store.SecretStoreError, match="locked"):
+        secret_store.load_ring_token()

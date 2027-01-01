@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import random
 import secrets
 import time
@@ -61,6 +62,8 @@ from halo_gtk.alarm.transport import (
     RingAlarmTransport,
 )
 
+_log = logging.getLogger(__name__)
+
 
 @dataclass(slots=True)
 class _LocationRuntime:
@@ -69,6 +72,7 @@ class _LocationRuntime:
     phase: str = "connecting"
     epoch: int = 0
     backoff: float = 1.0
+    refresh_revision: int = 0
     task: asyncio.Task[None] | None = None
     sync_task: asyncio.Task[None] | None = None
     stable_task: asyncio.Task[None] | None = None
@@ -192,9 +196,9 @@ class RingAlarmService:
             generation=generation, clock=wall_clock, monotonic_clock=monotonic_clock
         )
         self._discovery_incomplete = locations is None
+        self._discovery_epoch = 0
         self._seeds = _index_seeds(locations or ())
         self._runtimes: dict[str, _LocationRuntime] = {}
-        self._mode_locks: dict[str, asyncio.Lock] = {}
         self._pending: dict[str, _PendingCommand] = {}
         self._refresh_tasks: dict[tuple[str, bool], asyncio.Task[AlarmRefreshResult]] = {}
         self._refresh_started: dict[str, float] = {}
@@ -205,9 +209,8 @@ class RingAlarmService:
         self._operation_counter = 0
         self._uncertain_inventory: dict[str, tuple[str, int, int]] = {}
         self._last_emitted = empty_alarm_snapshot(generation)
-        self._change_event = asyncio.Event()
+        self._publication_failed = False
         self._stop_event: Any | None = None
-        self._reconcile_revision = 0
         self._running = False
         self._closed = False
         self.keypads = KeypadController(self)
@@ -302,9 +305,10 @@ class RingAlarmService:
             return
         self._discovery_incomplete = locations is None
         if locations is None:
-            # A failed inventory read revokes approval, not a live connection.
+            # Keep monitoring. Even a brief discovery gap retires queued approvals.
+            self._discovery_epoch += 1
             self._approvals.clear()
-            self._publish()
+            self.beams.update_owners(None)  # Also publishes the lost write permission.
             return
         updated = _index_seeds(locations)
         retired = []
@@ -315,7 +319,6 @@ class RingAlarmService:
                 retired.append(runtime)
             self._store.remove_location(location_id)
             self._fail_pending(location_id)
-            self._mode_locks.pop(location_id, None)
             self._approvals.pop(location_id, None)
             self._operations.pop(location_id, None)
             self._uncertain_inventory.pop(location_id, None)
@@ -337,23 +340,20 @@ class RingAlarmService:
             )
             if runtime is None and self._running:
                 self._start_runtime(seed)
-            elif runtime is not None:
+            elif runtime is not None and runtime.seed != seed:
                 runtime.seed = seed
-        self._reconcile_revision += 1
+                runtime.refresh_revision += 1
         self._publish()
         if retired:
             await asyncio.gather(*(self._stop_runtime(runtime) for runtime in retired))
 
-    async def request_refresh(
-        self,
-        locations: Iterable[AlarmLocationSeed] | None = None,
-    ) -> None:
-        """Wake offline retries, optionally with refreshed discovery data."""
-
-        if locations is not None:
-            await self.reconcile(locations)
-            return
-        self._reconcile_revision += 1
+    @contextlib.contextmanager
+    def _device_command_admission(self, discovery_epoch: int):
+        """Recheck keypad and Beams authority at handoff and confirmation."""
+        with self._command_admission():
+            if self._discovery_incomplete or self._discovery_epoch != discovery_epoch:
+                raise AlarmCommandSupersededError("discovery-unavailable")
+            yield
 
     async def refresh(
         self, location_id: str | None = None, *, force: bool = False, panel_only: bool = False
@@ -402,7 +402,7 @@ class RingAlarmService:
             return AlarmRefreshResult(
                 AlarmRefreshStatus.UNAVAILABLE, (location_id,), "connection-unavailable"
             )
-        self._reconcile_revision += 1
+        runtime.refresh_revision += 1
         waiters: list[tuple[tuple[str, str, int, bool], _InventoryWaiter]] = []
         try:
             async with asyncio.timeout(self._refresh_timeout):
@@ -452,6 +452,12 @@ class RingAlarmService:
                     )
                 await asyncio.gather(*(waiter.future for _, waiter in waiters))
                 return AlarmRefreshResult(AlarmRefreshStatus.REFRESHED, (location_id,))
+        except asyncio.CancelledError:
+            if not self._closed and self._runtimes.get(location_id) is not runtime:
+                return AlarmRefreshResult(
+                    AlarmRefreshStatus.UNAVAILABLE, (location_id,), "location-unavailable"
+                )
+            raise
         except TimeoutError:
             self._expire_inventory(runtime)
             location = self.snapshot.find_location(location_id)
@@ -621,22 +627,6 @@ class RingAlarmService:
             self._active_modes.discard(location_id)
             self._publish()
 
-    async def set_mode(
-        self,
-        location_id: str,
-        target: AlarmMode,
-        expected_revision: int,
-        bypass_ids: Iterable[str] = (),
-    ) -> AlarmCommandResult:
-        """Provider-style alias for :meth:`request_mode`."""
-
-        return await self.request_mode(
-            location_id,
-            target,
-            bypass_zids=bypass_ids,
-            expected_revision=expected_revision,
-        )
-
     def _approval_error(
         self, location: AlarmLocationSnapshot, target: AlarmMode, approval_id: str | None
     ) -> str | None:
@@ -709,8 +699,13 @@ class RingAlarmService:
         # preflight retains its separate, shorter deadline.
         deadline = self._monotonic_clock() + self._health_refresh_interval
         retrying = False
+        loop = asyncio.get_running_loop()
+        clock_offset = self._monotonic_clock() - loop.time()
         while not self._should_stop() and self._runtimes.get(runtime.seed.location_id) is runtime:
-            expired = self._expire_inventory(runtime)
+            current_offset = self._monotonic_clock() - loop.time()
+            resumed = current_offset - clock_offset > 1.0
+            clock_offset = current_offset
+            expired = self._expire_inventory(runtime, resumed=resumed)
             remaining = deadline - self._monotonic_clock()
             if remaining > 0 and not expired:
                 # asyncio time may exclude suspend. Recheck boot time after resume.
@@ -724,7 +719,7 @@ class RingAlarmService:
                 delay = min(delay, self._refresh_timeout)
             deadline = self._monotonic_clock() + delay
 
-    def _expire_inventory(self, runtime: _LocationRuntime) -> bool:
+    def _expire_inventory(self, runtime: _LocationRuntime, *, resumed=False) -> bool:
         location_id = runtime.seed.location_id
         if self._closed or self._runtimes.get(location_id) is not runtime:
             return False
@@ -737,7 +732,7 @@ class RingAlarmService:
         for asset in location.assets:
             if asset.stale or asset.inventory_monotonic is None:
                 continue
-            if 0 <= now - asset.inventory_monotonic < max_age:
+            if not resumed and 0 <= now - asset.inventory_monotonic < max_age:
                 continue
             self._store.mark_asset_stale(
                 location_id, asset.asset_id, runtime.epoch, connection=asset.connection
@@ -783,7 +778,7 @@ class RingAlarmService:
             runtime.phase = "connecting" if attempts == 0 else "reconnecting"
             runtime.epoch = self._store.begin_epoch(runtime.seed.location_id)
             self._publish()
-            observed_reconcile = self._reconcile_revision
+            observed_reconcile = (runtime, runtime.refresh_revision)
             try:
                 await runtime.transport.connect_once(
                     epoch=runtime.epoch,
@@ -875,7 +870,6 @@ class RingAlarmService:
             self._mark_connection_stable(runtime, runtime.epoch),
             name="ring-alarm-stability",
         )
-        self._state_changed()
         self._publish()
 
     async def _location_message(
@@ -948,7 +942,6 @@ class RingAlarmService:
         ):
             runtime.backoff = self._reconnect_min
         self._confirm_pending(runtime, message)
-        self._state_changed()
         self._publish()
         if retry_asset is not None:
             await runtime.transport.request_inventory(retry_asset, epoch=runtime.epoch)
@@ -1018,10 +1011,15 @@ class RingAlarmService:
             for asset in location.assets
         )
 
-    async def _wait_for_retry(self, delay: float, reconcile_revision: int | None) -> None:
+    async def _wait_for_retry(
+        self, delay: float, reconcile_revision: tuple[_LocationRuntime, int] | None
+    ) -> None:
         deadline = alarm_monotonic_time() + min(max(delay, 0.0), 300.0)
         while not self._should_stop():
-            if reconcile_revision is not None and reconcile_revision != self._reconcile_revision:
+            if (
+                reconcile_revision is not None
+                and reconcile_revision[0].refresh_revision != reconcile_revision[1]
+            ):
                 return
             remaining = deadline - alarm_monotonic_time()
             if remaining <= 0:
@@ -1433,7 +1431,7 @@ class RingAlarmService:
             revision=self._last_emitted.revision,
             updated_at=self._last_emitted.updated_at,
         )
-        if comparable == self._last_emitted:
+        if not self._publication_failed and comparable == self._last_emitted:
             return
         candidate = replace(
             candidate,
@@ -1441,9 +1439,13 @@ class RingAlarmService:
             updated_at=self._wall_clock(),
         )
         self._last_emitted = candidate
-        self._state_changed()
-        with contextlib.suppress(Exception):
+        try:
             self._on_snapshot(candidate)
+        except Exception as exc:
+            self._publication_failed = True
+            _log.warning("Alarm snapshot publication failed (%s)", type(exc).__name__)
+        else:
+            self._publication_failed = False
 
     def _decorate_location(self, location: AlarmLocationSnapshot) -> AlarmLocationSnapshot:
         runtime = self._runtimes.get(location.location_id)
@@ -1484,6 +1486,9 @@ class RingAlarmService:
                     reason = "faulted-device-unresolved"
         return replace(
             location,
+            write_authorization=AlarmWriteAuthorization.UNKNOWN
+            if self._discovery_incomplete
+            else location.write_authorization,
             can_set_mode=reason is None,
             command_unavailable_reason=reason,
             operation=self._operations.get(location.location_id),
@@ -1527,10 +1532,6 @@ class RingAlarmService:
         if any(runtime.phase == "authentication-required" for runtime in self._runtimes.values()):
             return "authentication-required"
         return None
-
-    def _state_changed(self) -> None:
-        event, self._change_event = self._change_event, asyncio.Event()
-        event.set()
 
     def _should_stop(self) -> bool:
         return self._closed or _event_is_set(self._stop_event)

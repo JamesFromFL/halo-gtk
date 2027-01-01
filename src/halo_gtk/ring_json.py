@@ -27,7 +27,7 @@ from yarl import URL
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_WRITE_REPLY_BYTES = 64 * 1024
 MAX_JSON_DEPTH = 32
-MAX_JSON_NODES = 50_000
+MAX_JSON_NODES = 100_000
 _ORIGINS = frozenset({"api.ring.com", "prd-api-us.prd.rings.solutions"})
 
 
@@ -147,7 +147,7 @@ class RingJsonTransport:
             ).encode()
             if len(encoded) > 4096:
                 raise ValueError
-            payload = _decode_json(encoded, MAX_JSON_DEPTH, MAX_JSON_NODES)
+            payload = _decode_json(encoded, MAX_JSON_DEPTH, MAX_JSON_NODES, display_text=False)
         except (TypeError, ValueError, UnicodeError):
             raise RingJsonError("invalid-request") from None
         return await self._request(
@@ -495,7 +495,7 @@ def _retry_after(value):
     return min(300.0, max(0.0, result)) if math.isfinite(result) else None
 
 
-def _decode_json(data, max_depth, max_nodes):
+def _decode_json(data, max_depth, max_nodes, *, display_text=True):
     try:
         text = data.decode("utf-8")
         depth = 0
@@ -522,6 +522,19 @@ def _decode_json(data, max_depth, max_nodes):
             for key, value in items:
                 if key in result:
                     raise ValueError
+                # Repair display text only. Never alter an identifier, field name,
+                # authenticated request body or other machine-readable value.
+                if (
+                    display_text
+                    and key in {"name", "description", "roomName", "room_name", "location_name"}
+                    and isinstance(value, str)
+                ):
+                    value = "".join(
+                        "�"
+                        if ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF
+                        else char
+                        for char in value
+                    )
                 result[key] = value
             return result
 
