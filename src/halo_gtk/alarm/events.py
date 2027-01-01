@@ -23,6 +23,7 @@ _SIGNAL_LABELS = {
     AlarmSignal.CARBON_MONOXIDE: "Carbon monoxide",
     AlarmSignal.FIRE_OR_CARBON_MONOXIDE: "Fire or carbon monoxide",
     AlarmSignal.PANIC: "Panic",
+    AlarmSignal.UNRECOGNIZED: "Unrecognised alarm state",
 }
 
 
@@ -179,11 +180,19 @@ class AlarmEventReducer:
         old = self._critical.get(location.location_id, set())
         # An absent device/unknown value/offline report cannot prove an
         # emergency cleared. Preserve its deduplication episode across a gap.
-        retained = {key for key in old if key[:2] not in reported}
+        retained = {
+            key
+            for key in old
+            if key[:2] not in reported
+            or (
+                reported[key[:2]] is AlarmSignal.UNRECOGNIZED
+                and key[2] is not AlarmSignal.UNRECOGNIZED
+            )
+        }
         combined = active | retained
         self._critical[location.location_id] = combined
         if not active - old:
-            if old and not combined:
+            if not combined and any(key[2] is not AlarmSignal.UNRECOGNIZED for key in old):
                 return self._event(
                     location, "alarm-cleared", "alarm", "Ring reports alarm signals cleared"
                 )
@@ -197,6 +206,15 @@ class AlarmEventReducer:
         detail = labels(active)
         if retained:
             detail += f". Earlier reports unconfirmed: {labels(retained)}"
+        if all(key[2] is AlarmSignal.UNRECOGNIZED for key in active):
+            return self._event(
+                location,
+                "unknown-alarm-state",
+                "alarm",
+                "Ring reported an unrecognised alarm state",
+                f"Earlier reports unconfirmed: {labels(retained)}" if retained else "",
+                critical=True,
+            )
         return self._event(
             location,
             "active-alarm",

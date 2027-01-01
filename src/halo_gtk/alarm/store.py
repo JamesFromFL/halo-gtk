@@ -655,6 +655,10 @@ def _live_signal(patch, raw_type: str) -> AlarmSignal | None:
             return None
         signal = _signal(data)
         if signal is AlarmSignal.UNKNOWN and _phase(data) is not AlarmPhase.ALARMING:
+            info = _mapping(data.get("alarmInfo"))
+            state = info.get("state") if info else None
+            if isinstance(state, str) and state.strip() and state not in _SAFE_ALARM_STATES:
+                return AlarmSignal.UNRECOGNIZED
             return None
         return signal
     signal = _life_safety_signal(

@@ -38,6 +38,7 @@ class AlarmSignal(StrEnum):
     CARBON_MONOXIDE = "carbon-monoxide"
     FIRE_OR_CARBON_MONOXIDE = "fire-or-carbon-monoxide"
     PANIC = "panic"
+    UNRECOGNIZED = "unrecognized"
     UNKNOWN = "unknown"
 
 
@@ -404,6 +405,9 @@ class AlarmLocationSnapshot:
                 if device.epoch != self.epoch or asset.epoch != self.epoch:
                     continue
                 key = (asset.asset_id, device.zid)
+                if device.live_signal is AlarmSignal.UNRECOGNIZED:
+                    signals[key] = AlarmSignal.UNRECOGNIZED
+                    continue
                 if (
                     asset.stale
                     or device.stale
@@ -426,7 +430,11 @@ class AlarmLocationSnapshot:
     @property
     def active_signals(self) -> frozenset[AlarmSignal]:
         """Include the panel summary even for a provider without individual devices."""
-        values = set(self.reported_signals().values()) - {AlarmSignal.NONE}
+        # An unfamiliar state warrants a warning, not a claim of an active alarm.
+        values = set(self.reported_signals().values()) - {
+            AlarmSignal.NONE,
+            AlarmSignal.UNRECOGNIZED,
+        }
         if self.signal not in (AlarmSignal.NONE, AlarmSignal.UNKNOWN):
             values.add(self.signal)
         if not values and (self.triggered is TriState.ACTIVE or self.phase is AlarmPhase.ALARMING):

@@ -1221,3 +1221,36 @@ def test_live_signals_remain_eligible_during_inventory_gap(connection, full):
     assert not later.locations[0].active_signals
     repeated = send(DeviceInfoDocUpdate, emergency)
     assert repeated.locations[0].active_signals == {AlarmSignal.BURGLAR}
+
+
+@pytest.mark.parametrize("state", ["future-state", "other", None, "", " ", "entry-delay", "idle"])
+def test_explicit_unrecognized_panel_state_warns_once_without_guessing_an_alarm(state):
+    from halo_gtk.alarm.events import AlarmEventReducer
+
+    store, epoch = _registered_store("base-station")
+    reducer = AlarmEventReducer()
+
+    def report(value):
+        return store.apply_message(
+            "location-1",
+            DeviceInfoDocList(
+                "base-station",
+                (_device("panel-1", "security-panel", mode="none", alarmInfo={"state": value}),),
+            ),
+            epoch,
+        )
+
+    observed = report(state)
+    events = reducer.update(observed)
+    if state in ("future-state", "other"):
+        assert len(events) == 1
+        assert events[0].critical
+        assert "unrecognised alarm state" in events[0].title
+        assert state not in events[0].title + events[0].detail
+        assert not observed.locations[0].can_set_mode
+        assert not observed.locations[0].active_signals
+        assert not reducer.update(observed)
+        assert not reducer.update(report("none"))
+        assert reducer.update(report(state))[0].critical
+    else:
+        assert events == ()

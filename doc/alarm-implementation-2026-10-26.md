@@ -49,6 +49,9 @@ camera SDK's device objects. Location names are optional. An incomplete hub read
 blocks new commands and revokes pending approvals while existing connections
 continue monitoring until a complete read confirms membership.
 
+An unrecognised, nonempty panel alarm state raises a critical warning. It
+neither establishes an active emergency nor clears an earlier alarm.
+
 Mode preflight only waits for the panel hub, even during a full inventory refresh.
 Each dialog starts with a fresh inventory read and a sixty-second approval.
 If the panel inventory is over thirty seconds old when confirmed, Halo reads
