@@ -437,7 +437,9 @@ def test_camera_preview_age_and_description_survive_redisplay(isolated_native_ui
     device = SimpleNamespace(id=1, name="Front camera")
     client = grant(SimpleNamespace(), device)
     monkeypatch.setattr(ring_client, "get_client", lambda: client)
-    now = camera_privacy.privacy_time()
+    # Avoid losing a fraction of a second when the simulated clock crosses
+    # a floating-point precision boundary. Keep exact elapsed-time assertions.
+    now = 10_000
     monkeypatch.setattr(camera_privacy, "privacy_time", lambda: now)
     page = CamerasPage(lambda *_: None, embedded=True)
     monkeypatch.setattr(page, "_queue_snapshot_load", lambda *_args, **_kwargs: None)
