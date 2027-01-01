@@ -821,3 +821,38 @@ def test_camera_wall_refresh_and_layout_keep_active_tiles(isolated_native_ui, mo
         page._event_client = None
         page._privacy_watch.close()
         page._clear_grid()
+
+
+@pytest.mark.parametrize("embedded", [False, True])
+def test_initial_camera_failure_allows_retry_and_new_receipt(
+    isolated_native_ui, monkeypatch, embedded
+):
+    from halo_gtk import cameras_page
+    from halo_gtk.view_reads import ReadResult, ReadState
+
+    front = SimpleNamespace(id=1, family="doorbots", name="Camera")
+    client = grant(SimpleNamespace(all_devices=[front], is_authenticated=True), front)
+    monkeypatch.setattr(ring_client, "get_client", lambda: client)
+    monkeypatch.setattr(cameras_page, "get_client", lambda: client)
+    page = CamerasPage(lambda *_: None, show_monitoring_controls=not embedded, embedded=embedded)
+    page._event_client = client
+    pending = []
+    monkeypatch.setattr(page._inventory_reads, "start", lambda _, deliver: pending.append(deliver))
+    monkeypatch.setattr(page, "_queue_snapshot_load", lambda *_a, **_k: None)
+    try:
+        page.refresh()
+        pending.pop()(ReadResult(ReadState.UNAVAILABLE))
+        assert page._inventory_retry.get_visible()
+        page._on_camera_receipt()
+        assert not page._inventory_bound
+        page._inventory_retry.emit("clicked")
+        assert not page._inventory_retry.get_visible()
+        pending.pop()(ReadResult(ReadState.UNAVAILABLE))
+        grant(client, front)
+        page._on_camera_receipt()
+        assert not page._inventory_retry.get_visible()
+        assert page._inventory_bound and page._cards[1].device is front
+    finally:
+        page._event_client = None
+        page._privacy_watch.close()
+        page._clear_grid()

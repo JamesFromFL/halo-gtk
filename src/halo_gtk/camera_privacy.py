@@ -133,6 +133,12 @@ class CameraPrivacy:
         self._listeners = set()
         self._pending = {}
 
+    @property
+    def latest_receipt(self):
+        """Timestamp of the last successful inventory read, never a media grant."""
+        with self._lock:
+            return self._received_at if self._fresh() else None
+
     def _fresh(self):
         stamp = self._received_at
         return (

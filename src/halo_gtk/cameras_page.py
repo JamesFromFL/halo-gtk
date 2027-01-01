@@ -218,13 +218,23 @@ class CamerasPage(Gtk.Box):
     def _on_camera_receipt(self) -> None:
         """Reconcile the visible wall after an inventory change without restarting streams."""
         client = self._event_client
-        if self._inventory_bound and client is not None and client is get_client():
+        if (
+            client is not None
+            and client is get_client()
+            and (self._inventory_bound or self._inventory_retry.get_visible())
+        ):
+            if not self._inventory_bound:
+                receipt = client.camera_privacy.latest_receipt
+                if receipt is None or receipt == self._receipt_at_load:
+                    return
             cameras = [
                 device for device in client.all_devices if device.family in _SNAPSHOT_FAMILIES
             ]
             previous = {device.id: device for device in self._devices}
-            if len(cameras) != len(previous) or any(
-                previous.get(device.id) is not device for device in cameras
+            if (
+                not self._inventory_bound
+                or len(cameras) != len(previous)
+                or any(previous.get(device.id) is not device for device in cameras)
             ):
                 self._populate_devices(cameras, reconcile=True)
                 return
@@ -324,6 +334,9 @@ class CamerasPage(Gtk.Box):
         )
         self._status_page.set_visible(True)
         grid_box.append(self._status_page)
+        self._inventory_retry = Gtk.Button(label="Retry", visible=False, halign=Gtk.Align.CENTER)
+        self._inventory_retry.connect("clicked", lambda *_: self.refresh())
+        grid_box.append(self._inventory_retry)
 
         if self._embedded:
             self._scroll = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, visible=False)
@@ -1420,6 +1433,8 @@ class CamerasPage(Gtk.Box):
             return
 
         self._activate_snapshot_updates(client)
+        self._inventory_retry.set_visible(False)
+        self._receipt_at_load = client.camera_privacy.latest_receipt
         # A settings refresh is not a request to close or reopen any streams.
         reconcile = same_account and self._inventory_bound and self._monitoring_active
         self._devices_request_generation += 1
@@ -1454,6 +1469,7 @@ class CamerasPage(Gtk.Box):
         self._inventory_reads.start(read, deliver)
 
     def _show_signed_out_state(self) -> None:
+        self._inventory_retry.set_visible(False)
         self._inventory_bound = False
         self._devices_request_generation += 1
         self._layout_editing = False
@@ -1484,6 +1500,7 @@ class CamerasPage(Gtk.Box):
         if generation is not None and generation != self._devices_request_generation:
             return GLib.SOURCE_REMOVE
 
+        self._inventory_retry.set_visible(False)
         self._inventory_bound = True
         previous_selected_id = self._selected_device_id
 
@@ -1593,6 +1610,7 @@ class CamerasPage(Gtk.Box):
         if generation is not None and generation != self._devices_request_generation:
             return GLib.SOURCE_REMOVE
 
+        self._inventory_retry.set_visible(True)
         self._status_page.set_title("Failed to load cameras")
         self._status_page.set_description(message)
         self._status_page.set_visible(True)
