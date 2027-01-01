@@ -686,3 +686,56 @@ async def test_reconciliation_never_shortens_server_retry_after():
     finally:
         stop.set()
         await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inventory", [True, False])
+async def test_partial_device_batch_preserves_alarm_then_requires_inventory(inventory):
+    import json
+
+    from halo_gtk.alarm.models import AlarmSignal
+    from halo_gtk.alarm.protocol import parse_clap_frame
+
+    asset = AlarmTicketAsset("asset-1", "base_station_v1", "online")
+    transport = _StreamingTransport((asset,), (DeviceInfoDocList("asset-1", (_panel(),)),))
+    snapshots = []
+    service = RingAlarmService(
+        _Gateway(),
+        (_owned_seed("location-1"),),
+        snapshots.append,
+        transport_factory=lambda *_: transport,
+        poll_interval=0.001,
+    )
+    stop = asyncio.Event()
+    task = asyncio.create_task(service.run(stop))
+    try:
+        await _wait_until(lambda: service.snapshot.status is AlarmServiceStatus.ONLINE)
+        runtime = service._runtimes["location-1"]
+        report = {"zid": "panel-1", "alarmInfo": {"state": "burglar-alarm"}}
+        frame = json.dumps(
+            {
+                "channel": "DataUpdate",
+                "msg": {
+                    "msg": "DeviceInfoDocGetList" if inventory else "DeviceInfoDocUpdate",
+                    "datatype": "DeviceInfoDocType",
+                    "src": "asset-1",
+                    "body": [{"future": {}}, {"device": {"v1": report}}],
+                },
+            }
+        )
+        await service._location_message(runtime, parse_clap_frame(frame))
+        assert any(
+            AlarmSignal.BURGLAR in location.reported_signals().values()
+            for snapshot in snapshots
+            for location in snapshot.locations
+        )
+        location = service.snapshot.find_location("location-1")
+        assert location.inventory is AlarmInventoryStatus.STALE and not location.can_set_mode
+        assert transport.inventory_requests == [("asset-1", runtime.epoch)]
+        await service._location_message(runtime, DeviceInfoDocList("asset-1", (_panel(),)))
+        assert (
+            service.snapshot.find_location("location-1").inventory is AlarmInventoryStatus.COMPLETE
+        )
+    finally:
+        stop.set()
+        await task

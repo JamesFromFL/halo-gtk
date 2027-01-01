@@ -98,6 +98,7 @@ class DeviceInfoDocUpdate:
     asset_id: str
     devices: tuple[DeviceDocument, ...]
     sequence: int | None = None
+    incomplete: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,14 +253,26 @@ def _flatten_device_document(value: object, *, realtime: bool = False) -> Device
 
 def _parse_device_documents(
     message: Mapping[str, Any], *, realtime: bool = False
-) -> tuple[DeviceDocument, ...]:
-    documents = tuple(
-        _flatten_device_document(value, realtime=realtime) for value in _require_body(message)
-    )
-    zids = [document.zid for document in documents]
-    if len(zids) != len(set(zids)):
-        raise AlarmSchemaError("device document batch contains duplicate zids")
-    return documents
+) -> tuple[tuple[DeviceDocument, ...], bool]:
+    documents = {}
+    duplicates = set()
+    body = _require_body(message)
+    for value in body:
+        try:
+            document = _flatten_device_document(value, realtime=realtime)
+        except AlarmSchemaError:
+            continue
+        if document.zid in documents:
+            duplicates.add(document.zid)
+        documents[document.zid] = document
+    # Do not choose between conflicting descriptions of the same device.
+    for zid in duplicates:
+        del documents[zid]
+    if body and not documents:
+        if duplicates:
+            raise AlarmSchemaError("device document batch contains duplicate zids")
+        raise AlarmSchemaError("device document batch has no valid entries")
+    return tuple(documents.values()), len(documents) != len(body)
 
 
 def _parse_session_info(message: Mapping[str, Any], sequence: int | None) -> SessionInfo:
@@ -355,18 +368,16 @@ def parse_clap_frame(
         return HubDisconnection(asset_id=source, sequence=sequence)
     if message_type == "DeviceInfoDocGetList":
         asset_id = _validate_identifier(source, "device-list source")
-        return DeviceInfoDocList(
-            asset_id=asset_id,
-            devices=_parse_device_documents(message),
-            sequence=sequence,
-        )
+        devices, incomplete = _parse_device_documents(message)
+        if not incomplete:
+            return DeviceInfoDocList(asset_id=asset_id, devices=devices, sequence=sequence)
+        # A damaged list may contribute patches but cannot remove devices,
+        # refresh inventory age or satisfy a pending full inventory request.
+        return DeviceInfoDocUpdate(asset_id, devices, sequence, incomplete=True)
     if channel == "DataUpdate" and datatype == "DeviceInfoDocType":
         asset_id = _validate_identifier(source, "device-update source")
-        return DeviceInfoDocUpdate(
-            asset_id=asset_id,
-            devices=_parse_device_documents(message, realtime=True),
-            sequence=sequence,
-        )
+        devices, incomplete = _parse_device_documents(message, realtime=True)
+        return DeviceInfoDocUpdate(asset_id, devices, sequence, incomplete=incomplete)
     if message_type == "SessionInfo":
         return _parse_session_info(message, sequence)
     return UnknownMessage(
