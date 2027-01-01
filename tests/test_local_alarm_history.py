@@ -275,16 +275,16 @@ def test_symlink_paths_are_not_followed(store, tmp_path, boundary):
     assert secret.read_text() == "untouched"
 
 
-def test_nonprivate_file_is_rejected_and_not_deleted(store):
+def test_nonprivate_file_is_rejected_until_explicit_clear(store):
     store.set_retention(7)
     store.save(page())
     path = store._location_path("one")
     path.chmod(0o644)
     with pytest.raises(local.LocalHistoryError):
         store.load("one")
-    with pytest.raises(local.LocalHistoryError):
-        store.clear()
-    assert path.exists()
+    assert store.preferences()["days"] == 7
+    store.clear()
+    assert not path.exists()
 
 
 def test_busy_store_does_not_wait_indefinitely(store):
@@ -319,3 +319,37 @@ def test_invalid_input_location_or_timestamp_cannot_be_saved(store):
     with pytest.raises(local.LocalHistoryError):
         store.load("../bad\nlocation")
     assert not store.load("one").events
+
+
+@pytest.mark.parametrize("damage", ["invalid", "clock", "bad-kind", "null"])
+def test_damage_is_limited_to_one_location_and_controls_stay_available(store, damage):
+    store.set_retention(7)
+    store.save(page())
+    path = store._location_path("one")
+    if damage == "clock":
+        store.clock = lambda: NOW - 3600
+    elif damage == "bad-kind":
+        data = json.loads(path.read_text())
+        data["entries"][0]["event"]["kind"] = []
+        path.write_text(json.dumps(data))
+    else:
+        path.write_text(damage)
+    before = path.read_bytes()
+    assert store.preferences()["days"] == 7
+    store.set_retention(30)
+    store.save(page(location="two", retrieved=store.clock()))
+    assert store.load("two").events
+    with pytest.raises(local.LocalHistoryError):
+        store.load("one")
+    assert path.read_bytes() == before
+    store.clear()
+    assert not path.exists() and store.preferences()["days"] == 30
+
+
+def test_damaged_policy_keeps_explicit_clear_available(store):
+    store.set_retention(7)
+    store.save(page())
+    (store.path / "policy.json").write_text("{")
+    assert store.preferences()["can_clear"]
+    store.clear()
+    assert not store._location_path("one").exists()

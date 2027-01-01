@@ -49,7 +49,10 @@ Normalized typed events are stored under the private state directory in opaque
 profile directories and hashed location filenames. Files use mode 0600 and
 directories 0700. Only allowlisted normalized fields are serialized; raw Ring
 responses, credentials and media URLs are excluded. Reads validate size, schema,
-ownership, paths and timestamps before constructing records.
+ownership, paths and timestamps before constructing records. Damage to one
+location leaves other locations and retention settings usable. Clear can remove
+an unreadable, user-owned regular history file without opening it, even if
+its permissions have changed.
 
 The bounds are 16 account profiles, 20 locations per profile, 500 events per
 location and 1 MiB per file. Files are atomically replaced under a private,

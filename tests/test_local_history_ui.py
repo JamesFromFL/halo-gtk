@@ -134,6 +134,7 @@ def dialog(client):
         _on_changed=None,
         _busy=False,
         _available=True,
+        _can_clear=True,
         _request=0,
     )
     for name in (
@@ -290,3 +291,11 @@ def test_settings_worker_limits_and_start_failure_are_visible(monkeypatch, failu
     assert not obj._busy and ("busy" in obj._message.text or "unavailable" in obj._message.text)
     if failure == "thread-start":
         assert semaphore.acquire(blocking=False)
+
+
+def test_clear_available_when_retention_cannot_be_read(monkeypatch, inline_workers):
+    client = SimpleNamespace(get_alarm_snapshot=lambda: SimpleNamespace(generation=1))
+    obj = dialog(client)
+    monkeypatch.setattr(preferences, "get_client", lambda: client)
+    obj._loaded(True, {"available": False, "days": 0, "can_clear": True})
+    assert not obj._save.sensitive and obj._clear.sensitive

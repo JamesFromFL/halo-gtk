@@ -105,7 +105,7 @@ def _content_key(record: dict) -> str:
 def _event(value) -> AlarmHistoryEvent:
     if not isinstance(value, dict) or set(value) != _FIELDS:
         raise LocalHistoryError("Invalid saved history event schema")
-    if value["kind"] not in {"mode", "alarm", "other"}:
+    if not isinstance(value["kind"], str) or value["kind"] not in {"mode", "alarm", "other"}:
         raise LocalHistoryError("Invalid saved history category")
     impulses = value["impulse_types"]
     if (
@@ -151,7 +151,7 @@ def _directory(path: Path, *, private=False):
 def _read(path: Path):
     if not path.exists() and not path.is_symlink():
         return None
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         info = os.fstat(fd)
         if (
@@ -166,7 +166,10 @@ def _read(path: Path):
         if len(raw) > MAX_BYTES:
             raise LocalHistoryError("Saved history exceeds its size limit")
         try:
-            return json.loads(raw)
+            value = json.loads(raw)
+            if value is None:
+                raise LocalHistoryError("Saved history file is empty")
+            return value
         except (ValueError, RecursionError) as exc:
             raise LocalHistoryError("Saved history file is invalid") from exc
     finally:
@@ -274,8 +277,22 @@ class LocalAlarmHistory:
 
     def preferences(self, *, guard=contextlib.nullcontext) -> dict:
         with self._locked(guard=guard):
-            self._prune(guard=guard)
-            return {"available": True, "days": self._policy()}
+            damaged = self._prune(guard=guard)
+            try:
+                days = self._policy()
+            except (OSError, LocalHistoryError):
+                return {
+                    "available": False,
+                    "days": 0,
+                    "can_clear": True,
+                    "reason": "Retention is unavailable. You can still clear saved history.",
+                }
+            result = {"available": True, "days": days}
+            if damaged:
+                result["reason"] = (
+                    "Some saved history is unreadable. Check your clock or clear saved history."
+                )
+            return result
 
     def set_retention(self, days: int, *, guard=contextlib.nullcontext) -> None:
         if type(days) is not int or days not in DAYS:
@@ -329,15 +346,23 @@ class LocalAlarmHistory:
         return result
 
     def _prune(self, *, guard=contextlib.nullcontext):
+        damaged = False
         for path in self._locations():
-            value = _read(path)
-            entries, limited = self._entries(path)
+            # Preserve unreadable copies. The selected location is validated
+            # independently before use, and Clear never has to parse it.
+            try:
+                value = _read(path)
+                entries, limited = self._entries(path)
+            except (OSError, ValueError, OverflowError, LocalHistoryError):
+                damaged = True
+                continue
             if not entries:
                 with guard():
                     path.unlink()
                 _sync(self.path)
             elif len(entries) != len(value["entries"]):
                 _write(path, {**value, "entries": entries, "limited": limited}, guard=guard)
+        return damaged
 
     def save(self, page: AlarmHistoryPage, *, guard=contextlib.nullcontext) -> None:
         if (
@@ -448,12 +473,8 @@ class LocalAlarmHistory:
                 if not path.exists() and not path.is_symlink():
                     continue
                 info = path.lstat()
-                if (
-                    not stat.S_ISREG(info.st_mode)
-                    or info.st_uid != os.getuid()
-                    or stat.S_IMODE(info.st_mode) != 0o600
-                ):
-                    raise LocalHistoryError("Refusing to clear a file without private ownership")
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                    raise LocalHistoryError("Refusing to clear a file without ownership")
                 with guard():
                     path.unlink()
             _sync(self.path)

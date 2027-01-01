@@ -28,6 +28,7 @@ class LocalHistoryPreferences(Adw.PreferencesDialog):
         self._busy = False
         self._request = 0
         self._available = False
+        self._can_clear = False
         page = Adw.PreferencesPage()
         self.add(page)
         group = Adw.PreferencesGroup(
@@ -105,6 +106,7 @@ class LocalHistoryPreferences(Adw.PreferencesDialog):
             return
         self._busy = False
         self._set_sensitive(self._available)
+        self._clear.set_sensitive(self._can_clear or self._available)
         completed(succeeded, value)
 
     def _loaded(self, succeeded, value):
@@ -112,9 +114,11 @@ class LocalHistoryPreferences(Adw.PreferencesDialog):
             self._message.set_label("Local history settings are unavailable. Reopen to try again.")
             return
         self._available = value["available"]
+        self._can_clear = value.get("can_clear", self._available)
         self._retention.set_selected(DAYS.index(value["days"]))
         self._message.set_label(value.get("reason", "Applies only to local copies."))
         self._set_sensitive(self._available)
+        self._clear.set_sensitive(self._can_clear)
 
     def _set_sensitive(self, value):
         for widget in (self._retention, self._save, self._clear):
